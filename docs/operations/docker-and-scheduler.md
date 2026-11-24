@@ -34,11 +34,16 @@ docker compose run --rm rss-ai-news --config-dir /app/configs migrate run
 # 验证
 docker compose run --rm rss-ai-news --config-dir /app/configs doctor
 
-# 后续靠宿主 cron / systemd timer 调度
-# 例如 crontab -e：
-# 0 */3 * * *  docker compose -f /path/to/docker-compose.yml run --rm rss-ai-news --config-dir /app/configs ingest && \
-#              docker compose -f /path/to/docker-compose.yml run --rm rss-ai-news --config-dir /app/configs ai-run
-# 30 21 * * *  docker compose -f /path/to/docker-compose.yml run --rm rss-ai-news --config-dir /app/configs publish-all
+# 后续靠宿主 cron / systemd timer 调度。cron 的每个任务只能写在一行：crontab(5) 不支持反斜杠续行，
+# 跨行写的第二行会被当成另一条（无效的）任务。多条命令放进脚本，例如 /opt/rss-ai-news/ingest-and-ai.sh：
+#   #!/bin/sh
+#   set -e
+#   cd /opt/rss-ai-news
+#   docker compose run --rm rss-ai-news --config-dir /app/configs ingest
+#   docker compose run --rm rss-ai-news --config-dir /app/configs ai-run
+# 然后 crontab -e（多分类的推送用 publish-all）：
+# 0 */3 * * *  /opt/rss-ai-news/ingest-and-ai.sh
+# 30 21 * * *  cd /opt/rss-ai-news && docker compose run --rm rss-ai-news --config-dir /app/configs publish-all
 ```
 
 ## 常驻 scheduler compose（容器内置 cron）
@@ -149,16 +154,25 @@ docker run --rm --env-file .env \
    `docker compose -f docker-compose.scheduler.yml config --images`，输出应只有一行
    `ghcr.io/develata/rss-ai-news:<version>-scheduler`，`<version>` 为目标版本。较早版本随附的 compose 把 `image:` 写死
    （v0.10.4 随附的文件写的是 `0.7.0-scheduler`），不读 `RSS_AI_NEWS_VERSION`，只改 `.env` 无效；输出不对就先换成新版 compose。
-   第 4 步的一次性 migrate 也经同一个 compose 服务解析镜像，所以核对放在 migrate 之前。
-2. **先处理活动 reindex job**。有 `pending` / `running` 的 reindex job（查
+   第 5 步的一次性 migrate 也经同一个 compose 服务解析镜像，所以核对放在 migrate 之前。
+2. **核对实际挂载的 crontab**。外挂 crontab（`RSS_CRONTAB_FILE`，默认 `/app/crontab`）是非空普通文件时 entrypoint
+   直接交给 supercronic，新镜像和新示例都改不了宿主上的这份文件。从 `docker compose -f docker-compose.scheduler.yml config`
+   的 `volumes` 找到挂到 `/app/crontab` 的宿主文件（scheduler 还在运行时也可
+   `docker exec rss-ai-news-scheduler sh -c 'cat "${RSS_CRONTAB_FILE:-/app/crontab}"'`），逐行核对推送行：配置了多个分类时
+   必须是 `publish-all`；只发一个分类时写 `--category <KEY> publish`。裸 `publish` 在多分类配置下 exit 1，当天不会发出报告。
+   `grep -nE '[[:space:]]publish([[:space:]]|$)' <宿主 crontab>` 列出要核对的行（`publish-all` 不会命中），命中的每一行都必须带
+   `--category <KEY>`。每个任务只能写在一行（cron 不支持反斜杠续行）。
+3. **先处理活动 reindex job**。有 `pending` / `running` 的 reindex job（查
    `SELECT id, target, state FROM reindex_jobs WHERE state IN ('pending', 'running')`）时，要么现在用**旧版**二进制把它跑完，
    要么接受中止：升级后有待应用迁移，新二进制不能续跑它，只能 `reindex --abort <id>`。
-3. **停止并排空所有写者**。`docker compose -f docker-compose.scheduler.yml stop`（或 `down`），确认 scheduler 容器已退出、
+4. **停止并排空所有写者**。`docker compose -f docker-compose.scheduler.yml stop`（或 `down`），确认 scheduler 容器已退出、
    `docker ps` 里没有其它 `rss-ai-news` 容器仍在跑 job；同时停掉宿主 cron / systemd timer，以及任何手工 writer
    （手工 `run`、`backfill`、`reindex`、`decision-run` 等）。
-4. **只跑一次显式迁移**：上面的 compose 一次性 `migrate run`，之后 `migrate check` 应 exit 0。若仍报活动 reindex job，
+5. **只跑一次显式迁移**：先按 [./troubleshooting.md](./troubleshooting.md) §升级 / 回滚清单 备份数据库并用 `migrate check`
+   预检（回滚只能靠这份备份，CLI 没有 down 迁移）；再用上面的 compose 一次性 `migrate run`，之后 `migrate check` 应 exit 0。
+   各步逐条执行，任一步失败即停。若仍报活动 reindex job，
    写者已停、新二进制又不能续跑它，只能用新二进制 `reindex --abort <id>` 中止后再 `migrate run`。
-5. **启动第 1 步核对过的镜像**：`docker compose -f docker-compose.scheduler.yml up -d`，再按需恢复宿主 cron。
+6. **启动第 1 步核对过的镜像**：`docker compose -f docker-compose.scheduler.yml up -d`，再按需恢复宿主 cron。
 
 宿主 cron + 一次性容器的部署同理：先停宿主 cron 并等正在跑的容器退出，跑一次 `migrate run`，再恢复 cron。
 

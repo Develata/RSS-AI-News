@@ -154,21 +154,39 @@ WHERE target_kind = 'article' AND target_id = ?;
 
 ## 升级 / 回滚清单
 
-升级（详见 [./docker-and-scheduler.md](./docker-and-scheduler.md) §升级顺序）：
-1. 核对镜像：`docker compose -f docker-compose.scheduler.yml config --images` 只输出目标 `<version>-scheduler`。
-   compose 把镜像写死时只改 `.env` 无效，这一步会暴露出来；一次性 migrate 经同一服务解析镜像，所以放在 migrate 之前
-2. 有活动 reindex job 时先决定：用旧版二进制把它跑完，或准备升级后用新二进制 `reindex --abort <id>` 中止
+升级（详见 [./docker-and-scheduler.md](./docker-and-scheduler.md) §升级顺序）。**逐条执行，任何一步失败就停下**：不要把
+整段命令一次粘贴进终端（前一条失败后后面照样会跑），写成脚本时以 `set -e` 开头。
+1. 核对镜像：`docker compose -f docker-compose.scheduler.yml config --images` 显示 compose **实际生效**的镜像，应只输出目标
+   `<version>-scheduler`。插值时宿主 shell 里 `export` 过的 `RSS_AI_NEWS_VERSION` 优先于 `.env`，compose 把 `image:` 写死时只改
+   `.env` 也无效，这两种情况这里都会暴露；一次性 migrate 经同一服务解析镜像，所以放在 migrate 之前
+2. **核对实际挂载的 crontab**。外挂 crontab（`RSS_CRONTAB_FILE`，默认 `/app/crontab`）是非空普通文件时 entrypoint
+   直接交给 supercronic，新镜像和新示例都改不了宿主上的这份文件。从 `docker compose -f docker-compose.scheduler.yml config`
+   的 `volumes` 找到挂到 `/app/crontab` 的宿主文件（scheduler 还在运行时也可
+   `docker exec rss-ai-news-scheduler sh -c 'cat "${RSS_CRONTAB_FILE:-/app/crontab}"'`），逐行核对推送行：配置了多个分类时
+   必须是 `publish-all`；只发一个分类时写 `--category <KEY> publish`。裸 `publish` 在多分类配置下 exit 1，当天不会发出报告。
+   `grep -nE '[[:space:]]publish([[:space:]]|$)' <宿主 crontab>` 列出要核对的行（`publish-all` 不会命中），命中的每一行都必须带
+   `--category <KEY>`。每个任务只能写在一行（cron 不支持反斜杠续行）。
+3. 有活动 reindex job 时先决定：用旧版二进制把它跑完，或准备升级后用新二进制 `reindex --abort <id>` 中止
    （有待应用迁移时新二进制不能续跑它）
-3. 停 scheduler 并排空：确认没有 job 还在跑；同时停宿主 cron / systemd timer 和所有手工 writer（手工 `run`、`backfill` 等）
-4. 只跑**一次**显式 `migrate run`（单进程）。SQLite 上 sqlx 0.9.1 的迁移锁是空操作，两个新版进程同时从旧 schema 启动会重做
+4. 停 scheduler 并排空：确认没有 job 还在跑；同时停宿主 cron / systemd timer 和所有手工 writer（手工 `run`、`backfill` 等）
+5. **备份数据库**（回滚只能靠它）：SQLite 在写者全部停止后复制库文件，连同同目录的 `-wal` / `-shm`（存在时）；PostgreSQL 用
+   `pg_dump`（例如 `pg_dump --format=custom --file=rss-ai-news-pre-<version>.dump "$DATABASE_URL"`）。确认备份文件非空再继续
+6. 预检：用新镜像跑 `migrate check`。预期 exit 1 且是 `migrate_check_pending`（列出本次要应用的版本，核对与发布说明一致）；
+   若是 `migrate_check_drift`（checksum 不同 / 有本镜像不认识的版本）立即停下排查，不要 `migrate run`
+7. 只跑**一次**显式 `migrate run`（单进程）。SQLite 上 sqlx 0.9.1 的迁移锁是空操作，两个新版进程同时从旧 schema 启动会重做
    同一迁移（从 0007 升级时报 `duplicate column name: stage_attempt_count`）；旧版进程遇到新迁移则因未知版本失败。
    之后 `migrate check` 应 exit 0；若仍报活动 reindex job，只能用新二进制 `reindex --abort <id>` 中止后再迁移
-5. 启动第 1 步核对过的镜像（`docker compose ... up -d`），再恢复宿主 cron
+8. 启动第 1 步核对过的镜像（`docker compose ... up -d`），再恢复宿主 cron
 
-回滚（仅 minor patch 间）：
-1. 关 scheduler
-2. 用旧版镜像启
-3. 若 schema 变更**不**支持 down，先备份 DB 再 `migrate` down（注意 down 文件存在性）
+回滚（仅 minor patch 间）：**回滚就是恢复升级前的备份**（第 5 步）。CLI 没有 down 迁移（`migrate` 只有 `run` / `check`），
+而旧版二进制拒绝含有它不认识的迁移版本的库：写命令打开库时 sqlx 报版本缺失，只读命令报迁移历史不一致。所以只换回旧镜像不行。
+1. 停 scheduler、宿主 cron 和所有手工 writer，确认没有 job 在跑
+2. 恢复备份：SQLite 把备份的库文件（及 `-wal` / `-shm`）放回原路径；PostgreSQL 用
+   `pg_restore --clean --if-exists --dbname "$DATABASE_URL" rss-ai-news-pre-<version>.dump`（先删除同名对象再按备份重建）
+3. 把 `.env` / compose 改回旧版本，`docker compose -f docker-compose.scheduler.yml config --images` 确认显示的是旧镜像，再用旧镜像
+   跑 `migrate check`（应 exit 0）
+4. 启动旧镜像。升级之后写入的数据（新抓的条目、AI 结果、发布记录）随备份一起回退；已推送到 GitHub 的报告不会被撤回，
+   而恢复后的库不知道这些推送，同日报告或同一文章可能再被发布一次，恢复前先记下升级期间发布过哪些日期
 
 > 当前不保证跨 minor 的向下兼容。回滚跨 minor 视为重大事件，写 handoff。
 
