@@ -310,7 +310,7 @@
       :path "crates/feed/src/lib.rs"
       :kind module
       :state active
-      :notes "parse_feed(bytes, FeedKind) / parse_feed_with_charset(bytes, FeedKind, Option<TransportCharset>)（DR-S5：BOM > HTTP charset > XML 声明，charset.rs）+ FeedClient。")
+      :notes "parse_feed(bytes, FeedKind) / parse_feed_with_charset(bytes, FeedKind, Option<TransportCharset>)（DR-S5：XML 按 BOM > HTTP charset > XML 声明，charset.rs；DR-S5b：JSON 一律 UTF-8，detect_feed_kind 按内容判断 JSON/XML）+ FeedClient。")
 
 (node :id extractor-crate
       :label "extractor crate"
