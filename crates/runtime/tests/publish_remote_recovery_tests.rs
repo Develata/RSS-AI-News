@@ -4002,6 +4002,39 @@ async fn settle_reports_a_legacy_record_as_operator_required() {
     );
 }
 
+/// R7 L2: when the current path of a legacy record cannot be rendered, the
+/// `operator_required` event says why in its reason instead of silently
+/// leaving the path out.
+#[tokio::test]
+async fn settle_reports_why_a_legacy_current_path_is_missing() {
+    let (_dir, pool) = make_test_pool().await;
+    let id = seed_stored_local(&pool).await;
+    make_failed_unknown(&pool, id, None, None).await;
+    sqlx::query("UPDATE publish_records SET report_date = 'not-a-date' WHERE id = ?")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let next = pending_record(&pool, id).await;
+    let target = SettleTarget::new(vec!["reports/AI/"], vec![]);
+
+    flow_for(&pool, target, None, 3, 30)
+        .freeze_record(next, settle_freeze_opts())
+        .await;
+
+    let events = settle_events(&pool).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["outcome"], "operator_required");
+    assert!(events[0]["current_path"].is_null(), "{}", events[0]);
+    assert!(
+        events[0]["reason"].as_str().is_some_and(
+            |reason| reason.contains("publish-audit") && reason.contains("; current path: ")
+        ),
+        "{}",
+        events[0]
+    );
+}
+
 /// R7 N2: an absent write authorised within the quiet period (the lease
 /// plus an hour) may still be on its way: unsettled (`quiet_period`),
 /// touched, the articles held. After the quiet period the same lookup rules

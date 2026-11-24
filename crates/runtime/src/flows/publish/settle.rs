@@ -103,12 +103,16 @@ impl PublishFlow {
         match repo.list_settle_legacy(&scope, REPORT_LIMIT).await {
             Ok(legacy) => {
                 for record in &legacy {
-                    let current_path = render_relative_path(
+                    // The current path is a hint for the operator; when it does
+                    // not render (an unparseable report date), the reason says why.
+                    let (current_path, path_note) = match render_relative_path(
                         path_template,
                         &record.category_key,
                         &record.report_date,
-                    )
-                    .ok();
+                    ) {
+                        Ok(path) => (Some(path), String::new()),
+                        Err(error) => (None, format!("; current path: {}", error.display_user())),
+                    };
                     self.emit_settle(
                         emitter,
                         record,
@@ -116,7 +120,7 @@ impl PublishFlow {
                         format!(
                             "no recorded write to check (recorded before this release); \
                              confirm with `rss-ai-news --category {category_key} publish-audit` \
-                             and `publish-audit --found {id}` or `--absent {id}`",
+                             and `publish-audit --found {id}` or `--absent {id}`{path_note}",
                             id = record.id
                         ),
                         None,
