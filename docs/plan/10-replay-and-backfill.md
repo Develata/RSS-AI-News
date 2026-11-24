@@ -99,7 +99,7 @@ rss-ai-news replay --kind feed   --id 678
 
 | kind | 解析路径 | 输出 |
 |---|---|---|
-| `feed` | `rss_ai_news_feed::parse_feed_with_charset(bytes, FeedKind::Rss, charset)`，`charset` 读自 artifact 的 `content_encoding`（见下） | `parsed = { "entry_count": N, "entries": [{ "uid", "title", "link" }, …] }`（前 5 条，`REPLAY_FEED_SAMPLE_LIMIT`） |
+| `feed` | `rss_ai_news_feed::parse_feed_with_charset(bytes, detect_feed_kind(bytes), charset)`：artifact 不记来源的 kind，按内容判断（DR-S5b，JSON 不转码）；`charset` 读自 artifact 的 `content_encoding`（见下，只对 XML 生效） | `parsed = { "entry_count": N, "entries": [{ "uid", "title", "link" }, …] }`（前 5 条，`REPLAY_FEED_SAMPLE_LIMIT`） |
 | `html` | 线上同一条策略链：`extractor.strategy_order` 启用的 HTML 策略（当前只有 Readability），由 `context_factory::configured_html_strategies` 为 extract 与 replay 共同构造；base URI 见下 | 抽取出的 title / word_count / content_quality / body_preview，以及所用 `base_uri` |
 | `ai` | `rss_ai_news_ai::parse_response(raw)` | 解析后的 `ParsedResponse`（含 schema 校验） |
 
@@ -177,7 +177,8 @@ rss-ai-news --category ai backfill --target ai --date-from 2026-05-01 \
   不带窗口的 backfill 把大量旧链接重新抓取并送进 AI）。恢复同样清 lease / 错误 / `attempt_count` / `next_attempt_at`，且只限 extract
   可以安全领取的行：
   `article_id IS NULL`、没有以它为 `origin_feed_entry_id` 的文章、`lease_owner IS NULL`、是该链接的 canonical 行
-  （`link_dedup_shadow = FALSE`），且同 `link_hash` 的其它行都没有文章。其余 `discovered` 行（shadow、已有文章、持有 lease、
+  （`link_dedup_shadow = FALSE`），且同 `link_hash` 的其它行都没有文章——既看其它行的 `article_id`，也看是否有文章以它为
+  `origin_feed_entry_id`（DR-S4b：v0.10.4 先插文章、后回写条目，崩溃可能只留下后者）。其余 `discovered` 行（shadow、已有文章、持有 lease、
   同链接已入库）原样保留并计数，由运维人工判断。两方言同一谓词；与 `failed` 的重置一样受时间窗与 `--category` 约束
 
 `BackfillExtractSummary { examined, reset, discovered_reset, discovered_skipped }` 返回审计计数：`reset` 为重置回
@@ -207,6 +208,9 @@ rss-ai-news --category ai backfill --target ai --date-from 2026-05-01 \
    这类存量由 ai-run task_gen 的冲突对账收敛（[./03-ai.md](./03-ai.md) §5.1）。
 
 返回 `BackfillAiSummary { new_prompt_version_id, articles_scanned, ai_tasks_inserted, ai_tasks_conflict }`。
+
+`--repair-publish-skipped` 是 `--target ai` 的另一种模式：不执行上面的步骤 2–4，只按已有结果修复所选分类、窗内的历史
+`publish_skipped` 文章，见 [./03-ai.md](./03-ai.md) §8.1（DR-S6b）。
 
 后续该分类的 `ai-run` 按 `feed_sources.category_key` claim 这些行，使用该分类**当前**的模板
 与凭证，链首模型为行内 `model_id`。不覆盖已有结果；成功后推进处于 `ai_pending` / `ai_done` 的 article，

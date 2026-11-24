@@ -138,9 +138,13 @@ ReindexJob 无 retry 预算：claim 不过滤 attempt_count，失败经 `mark_fa
 - 任何 `articles.state` 变更必须发生在 `article_ai_results` 或 `publish_records` 状态变化的**同一事务**内
 - **`articles` 不承载阶段错误**：失败信息写在对应真相源行，`articles` 表本身无 `last_error*` 列
 
-例外：**AI 关闭直通模式**（`config.ai.enabled = false` + `config.publish.include_unscored = true`）
-时，`publish::freeze` 在选稿事务内直接把 `Persisted → ReadyForPublish` 升格，不经过 AI 路径。
-详见 [./03-ai.md](./03-ai.md) §AI-off 直通 与 [./06-config.md](./06-config.md) ai/publish 真值表。
+例外：
+- **AI 关闭直通模式**（`config.ai.enabled = false` + `config.publish.include_unscored = true`）
+  时，`publish::freeze` 在选稿事务内直接把 `Persisted → ReadyForPublish` 升格，不经过 AI 路径。
+  详见 [./03-ai.md](./03-ai.md) §AI-off 直通 与 [./06-config.md](./06-config.md) ai/publish 真值表。
+- **历史 `publish_skipped` 的一次性修复**（DR-S6b，`backfill --target ai --repair-publish-skipped`）：只改 `articles`，
+  不改任何 `article_ai_results` 行。它不引入新状态来源，只按已提交的 AI 结果重新推导（§5.2 的联合规则），在单个事务内
+  `PublishSkipped → ReadyForPublish / AiDone`。详见 [./03-ai.md](./03-ai.md) §8.1。
 
 ### 4.3 `include_unscored` 不是 AI failure fallback
 

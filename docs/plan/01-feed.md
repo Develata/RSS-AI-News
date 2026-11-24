@@ -122,6 +122,9 @@ fetcher 把响应 `Content-Type` 原样放进 `RawFeedFetch.content_type`；inge
 （且让声明覆盖 BOM），所以 `crates/feed/src/charset.rs` 先自己处理前两项：按 BOM、否则按 header charset 把整篇严格解码成
 UTF-8，并把声明里写的其它编码改写成 `UTF-8`（否则 quick-xml 会把已转好的文本按声明再解一次）；后两项照旧交给 quick-xml。
 
+- **只对 XML 生效**（DR-S5b）：JSON 按 RFC 8259 §8.1 与 JSON Feed 1.1 一律是 UTF-8，也没有声明，所以 JSON Feed 原样以 UTF-8
+  字节交给解析器（只去掉 UTF-8 BOM，否则 JSON 解析器会拒绝），无论 header 写什么 charset。JSON 还是 XML 按内容判断，与 feed-rs
+  的判断完全一致（`detect_feed_kind`：第一个 `<` 或 `{` 字节），不看配置里的 `feed_kind`——配置可能写错，replay 也不知道它。
 - header charset 由 `TransportCharset::from_content_type` 解析（与 HTML 共用 `rss_ai_news_domain::media_type::charset_param`），
   只认 encoding_rs 知道的标签，WHATWG "replacement" 编码不用；未知标签忽略。
 - 严格解码：BOM 或 header 指定的编码解不干净（有非法序列）时原字节交给 parser，由声明 / UTF-8 决定。所以服务器默认的
@@ -138,7 +141,9 @@ UTF-8，并把声明里写的其它编码改写成 `UTF-8`（否则 quick-xml �
 测试：`crates/feed/tests/charset_tests.rs`（GBK fixture `fixtures/rss_2.0_gbk_no_declaration.xml` 由 `iconv` 生成，无 BOM、无声明；
 header 胜过冲突声明、BOM 胜过 header、header 解不开时退回声明、wiremock 端到端；误标例外
 `utf8_feed_mislabelled_latin1_with_a_utf8_declaration_reads_as_utf8` 与三个 `near_miss_*`：windows-1252 header 配 GBK 声明、
-ISO-8859-1 header 无声明、纯 ASCII）、`charset::tests::mislabelled_utf8_needs_every_condition`、
+ISO-8859-1 header 无声明、纯 ASCII；JSON Feed 在误标 Latin-1 header 下保持 UTF-8、带 BOM 的 JSON、`detect_feed_kind`）、
+`charset::tests::mislabelled_utf8_needs_every_condition`、`ingest_tests::json_feed_title_stays_utf8_under_a_mislabelled_latin1_header`、
+`flows::replay::tests::json_feed_replay_ignores_a_recorded_latin1_charset`、
 `crates/runtime/tests/ingest_tests.rs::gbk_feed_decodes_by_the_response_charset_and_records_it`、
 `flows::replay::tests::feed_replay_decodes_by_the_recorded_transport_charset`。
 

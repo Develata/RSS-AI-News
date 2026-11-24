@@ -15,10 +15,10 @@ use rss_ai_news_domain::{
         feed::FeedEntryMeta,
     },
     model::RawArtifact,
-    state::{ArtifactKind, FeedKind},
+    state::ArtifactKind,
 };
 use rss_ai_news_extractor::{ContentStrategy, decode_html};
-use rss_ai_news_feed::{TransportCharset, parse_feed_with_charset};
+use rss_ai_news_feed::{TransportCharset, detect_feed_kind, parse_feed_with_charset};
 use rss_ai_news_storage::{HtmlReplaySource, ReplayProjectionRepository};
 
 use crate::error::RuntimeError;
@@ -192,7 +192,9 @@ impl ReplayFlow {
                 // DR-S5: the transport charset ingest recorded with the payload.
                 let charset =
                     TransportCharset::from_artifact_content_encoding(&artifact.content_encoding);
-                let entries = parse_feed_with_charset(bytes, FeedKind::Rss, charset)?;
+                // DR-S5b: the artifact does not record the source's kind;
+                // detect it as the parser does (JSON is never transcoded).
+                let entries = parse_feed_with_charset(bytes, detect_feed_kind(bytes), charset)?;
                 let entry_count = entries.len();
                 let mut samples = entries;
                 samples.truncate(REPLAY_FEED_SAMPLE_LIMIT);
@@ -551,6 +553,33 @@ mod tests {
                 .await
                 .expect("artifact")
         }
+    }
+
+    /// DR-S5b: a JSON Feed payload recorded with a mislabelled Latin-1
+    /// charset replays as UTF-8: JSON is never transcoded.
+    #[tokio::test]
+    async fn json_feed_replay_ignores_a_recorded_latin1_charset() {
+        let body = "{\"version\":\"https://jsonfeed.org/version/1.1\",\"title\":\"t\",\
+                    \"items\":[{\"id\":\"j-1\",\"url\":\"https://example.test/j/1\",\
+                    \"title\":\"Café 咖啡\"}]}";
+        let fixture = Fixture::new().await;
+        let id = fixture
+            .feed_artifact("3", body.as_bytes(), "charset=windows-1252")
+            .await;
+        let flow = fixture.flow(Arc::new(RecordingStrategy::default()));
+        let outcome = flow
+            .execute(&ReplayOptions {
+                kind: ReplayKind::Feed,
+                selector: ReplaySelector::Id(id),
+                diff: false,
+            })
+            .await
+            .expect("replay")
+            .expect("found");
+        let ReplayParsed::Feed { samples, .. } = outcome.parsed else {
+            panic!("feed replay");
+        };
+        assert_eq!(samples[0].title_raw, "Café 咖啡");
     }
 
     /// DR-S5: a feed payload whose response declared `charset=GBK` (no BOM,

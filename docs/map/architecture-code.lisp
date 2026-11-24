@@ -227,7 +227,7 @@
       :upstream (cli-commands)
       :downstream (backfill-deps repo-feed-entry repo-article-ai-result repo-rule-version)
       :state active
-      :notes "extract / ai 两个方法。详见 plan/10-replay-and-backfill.md。")
+      :notes "extract / ai / repair_publish_skipped（DR-S6b 一次性修复）三个方法。详见 plan/10-replay-and-backfill.md、plan/03-ai.md §8.1。")
 
 (node :id flow-rebuild-report
       :label "RebuildReportFlow"
@@ -310,7 +310,7 @@
       :path "crates/feed/src/lib.rs"
       :kind module
       :state active
-      :notes "parse_feed(bytes, FeedKind) / parse_feed_with_charset(bytes, FeedKind, Option<TransportCharset>)（DR-S5：BOM > HTTP charset > XML 声明，charset.rs）+ FeedClient。")
+      :notes "parse_feed(bytes, FeedKind) / parse_feed_with_charset(bytes, FeedKind, Option<TransportCharset>)（DR-S5：XML 按 BOM > HTTP charset > XML 声明，charset.rs；DR-S5b：JSON 一律 UTF-8，detect_feed_kind 按内容判断 JSON/XML）+ FeedClient。")
 
 (node :id extractor-crate
       :label "extractor crate"
@@ -402,7 +402,8 @@
       :crate storage
       :path "crates/storage/src/repo/article_ai_result.rs"
       :kind trait
-      :state active)
+      :state active
+      :notes "含 repair_publish_skipped（RepairPublishSkippedRequest / Outcome，DR-S6b）。")
 
 (node :id repo-publish-record
       :label "PublishRecordRepository"

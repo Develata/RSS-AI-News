@@ -175,6 +175,27 @@ async fn args_parsing_parses_backfill_with_target_extract() {
 }
 
 #[tokio::test]
+async fn args_parsing_backfill_repair_publish_skipped_flag() {
+    // DR-S6b: opt-in repair mode of `--target ai`, off by default.
+    let off = Cli::try_parse_from(["rss-ai-news", "backfill", "--target", "ai"]).expect("parse");
+    let on = Cli::try_parse_from([
+        "rss-ai-news",
+        "backfill",
+        "--target",
+        "ai",
+        "--repair-publish-skipped",
+    ])
+    .expect("parse");
+    match (off.command, on.command) {
+        (Command::Backfill(off), Command::Backfill(on)) => {
+            assert!(!off.repair_publish_skipped);
+            assert!(on.repair_publish_skipped);
+        }
+        other => panic!("unexpected commands: {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn args_parsing_backfill_include_legacy_discovered_flag() {
     let cli = Cli::try_parse_from([
         "rss-ai-news",

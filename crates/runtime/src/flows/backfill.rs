@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use rss_ai_news_storage::{NewAiResult, ResetFailedFilter};
+use rss_ai_news_storage::{
+    NewAiResult, RepairPublishSkippedOutcome, RepairPublishSkippedRequest, ResetFailedFilter,
+};
 use serde_json::json;
 use time::OffsetDateTime;
 
@@ -43,6 +45,16 @@ pub struct BackfillAiOptions {
     pub new_prompt_version_description: String,
     pub model_id: String,
     pub output_schema_version: i64,
+}
+
+/// DR-S6b: `backfill --target ai --repair-publish-skipped`.
+#[derive(Debug, Clone)]
+pub struct RepairPublishSkippedOptions {
+    pub category_key: String,
+    pub date_from: Option<OffsetDateTime>,
+    pub date_to: Option<OffsetDateTime>,
+    /// The category's effective `min_importance_score`.
+    pub min_importance_score: i32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -118,6 +130,61 @@ impl BackfillFlow {
             discovered_reset: outcome.discovered_reset,
             discovered_skipped: outcome.discovered_skipped,
         })
+    }
+
+    /// DR-S6b one-time repair: re-derive the category's historical
+    /// `publish_skipped` articles that already have a kept result (no AI
+    /// call, no new task). See `ArticleAiResultRepository::repair_publish_skipped`.
+    pub async fn repair_publish_skipped(
+        &self,
+        opts: RepairPublishSkippedOptions,
+    ) -> Result<RepairPublishSkippedOutcome, RuntimeError> {
+        let emitter = RunEventEmitter {
+            run_id: &self.ctx.run.run_id,
+            stage: "backfill",
+            repo: self.ctx.event_repo.as_ref(),
+        };
+        emitter
+            .emit(
+                "run_started",
+                "info",
+                None,
+                None,
+                "backfill ai repair-publish-skipped started",
+                Some(json!({
+                    "target": "ai",
+                    "repair_publish_skipped": true,
+                    "category": opts.category_key,
+                    "min_importance_score": opts.min_importance_score,
+                })),
+            )
+            .await;
+        let outcome = self
+            .ctx
+            .ai_result_repo
+            .repair_publish_skipped(&RepairPublishSkippedRequest {
+                category_key: opts.category_key,
+                date_from: opts.date_from,
+                date_to: opts.date_to,
+                min_importance_score: opts.min_importance_score,
+                now: OffsetDateTime::now_utc(),
+            })
+            .await?;
+        emitter
+            .emit(
+                "run_completed",
+                "info",
+                None,
+                None,
+                "backfill ai repair-publish-skipped completed",
+                Some(json!({
+                    "examined": outcome.examined,
+                    "to_ready_for_publish": outcome.to_ready_for_publish,
+                    "to_ai_done": outcome.to_ai_done,
+                })),
+            )
+            .await;
+        Ok(outcome)
     }
 
     pub async fn ai(&self, opts: BackfillAiOptions) -> Result<BackfillAiSummary, RuntimeError> {

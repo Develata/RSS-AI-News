@@ -60,6 +60,7 @@
 | `missing_selector_is_reported_before_the_database_is_opened` | 同上 | 缺 selector 先于打开数据库报错 |
 | `sqlite_html_replay_source_reaches_entry_link_and_article` / `pg_…`（ignored） | `crates/storage/tests/replay_projection_tests.rs` | 双方言 projection |
 | `feed_replay_decodes_by_the_recorded_transport_charset` | `crates/runtime/src/flows/replay.rs` | DR-S5 按记录的 charset 重放 GBK feed |
+| `json_feed_replay_ignores_a_recorded_latin1_charset` | 同上 | DR-S5b JSON Feed 重放按内容识别、不转码 |
 
 ## 当前状态
 

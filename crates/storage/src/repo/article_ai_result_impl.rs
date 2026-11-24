@@ -15,15 +15,17 @@ use super::{sqlite_instant_cutoff, sqlite_stored_deadline, sqlite_window_bounds}
 use super::article_ai_result::{
     AiCompleteArticleAdvance, AiSuccessOutcome, ArticleAiResultRepo, ArticleAiResultRepository,
     ClaimedAiResult, FreshWindow, InsertPendingOutcome, NewAiResult, ReleaseSuccessOutcome,
-    ShareMark, ShareSide, ShareStage,
+    RepairPublishSkippedOutcome, RepairPublishSkippedRequest, ShareMark, ShareSide, ShareStage,
 };
 use super::article_ai_result_sql::{
     ADVANCE_ARTICLE_FROM_AI_PHASE_SQL, ADVANCE_ARTICLE_TO_AI_PENDING_SQL,
     ADVANCE_PERSISTED_ARTICLE_SQL, BEST_OTHER_KEPT_SCORE_SQL, CLAIM_AI_BY_ID_SQL,
-    CLAIM_AI_PENDING_PG_SQL, CLAIM_AI_PENDING_SQLITE_SQL, INSERT_AI_PENDING_SQL,
-    OTHER_SUCCEEDED_AI_EXISTS_SQL, RECLAIM_AI_LEASES_SQL, RECLAIM_AI_LEASES_SQLITE_SQL,
-    RELEASE_AI_FAILURE_SQL, RELEASE_AI_RETRYABLE_FAILURE_SQL, RELEASE_AI_SUCCESS_SQL,
-    SELECT_AI_IDENTITY_ROW_PG_SQL, SELECT_AI_IDENTITY_ROW_SQLITE_SQL, SELECT_ARTICLE_STATE_SQL,
+    CLAIM_AI_PENDING_PG_SQL, CLAIM_AI_PENDING_SQLITE_SQL, COUNT_PUBLISH_SKIPPED_PG_SQL,
+    COUNT_PUBLISH_SKIPPED_SQLITE_SQL, INSERT_AI_PENDING_SQL, OTHER_SUCCEEDED_AI_EXISTS_SQL,
+    RECLAIM_AI_LEASES_SQL, RECLAIM_AI_LEASES_SQLITE_SQL, RELEASE_AI_FAILURE_SQL,
+    RELEASE_AI_RETRYABLE_FAILURE_SQL, RELEASE_AI_SUCCESS_SQL, REPAIR_PUBLISH_SKIPPED_PG_SQL,
+    REPAIR_PUBLISH_SKIPPED_SQLITE_SQL, SELECT_AI_IDENTITY_ROW_PG_SQL,
+    SELECT_AI_IDENTITY_ROW_SQLITE_SQL, SELECT_ARTICLE_STATE_SQL,
     SELECT_BACKLOG_CLAIM_CANDIDATES_PG_SQL, SELECT_BACKLOG_CLAIM_CANDIDATES_SQLITE_SQL,
     SELECT_FRESH_CLAIM_CANDIDATES_PG_SQL, SELECT_FRESH_CLAIM_CANDIDATES_SQLITE_SQL,
     SELECT_SHARE_SIDE_SQL, TERMINALIZE_EXHAUSTED_AI_SQL, TERMINALIZE_EXHAUSTED_AI_SQLITE_SQL,
@@ -190,6 +192,16 @@ impl SharedClaimPlan {
 
 #[async_trait]
 impl ArticleAiResultRepository for ArticleAiResultRepo {
+    async fn repair_publish_skipped(
+        &self,
+        request: &RepairPublishSkippedRequest,
+    ) -> Result<RepairPublishSkippedOutcome, StorageError> {
+        match &self.pool {
+            StoragePool::Sqlite(p) => sqlite_repair_publish_skipped(p, request).await,
+            StoragePool::Postgres(p) => pg_repair_publish_skipped(p, request).await,
+        }
+    }
+
     async fn insert_pending(&self, item: &NewAiResult) -> Result<Option<i64>, StorageError> {
         match &self.pool {
             StoragePool::Sqlite(p) => sqlite_insert_pending(p, item).await,
@@ -1477,6 +1489,71 @@ async fn pg_compute_article_advance(
         None => Ok(AiCompleteArticleAdvance::NoChange),
     }
 }
+// ── DR-S6b repair ──────────────────────────────────────────────────────
+
+fn repair_outcome(examined: i64, states: &[String]) -> RepairPublishSkippedOutcome {
+    let count = |wanted: &str| {
+        u32::try_from(states.iter().filter(|state| *state == wanted).count()).unwrap_or(u32::MAX)
+    };
+    RepairPublishSkippedOutcome {
+        examined: u32::try_from(examined).unwrap_or(u32::MAX),
+        to_ready_for_publish: count("ready_for_publish"),
+        to_ai_done: count("ai_done"),
+    }
+}
+
+async fn sqlite_repair_publish_skipped(
+    pool: &SqlitePool,
+    request: &RepairPublishSkippedRequest,
+) -> Result<RepairPublishSkippedOutcome, StorageError> {
+    let from = request.date_from.map(super::sqlite_utc_seconds);
+    let to = request.date_to.map(super::sqlite_utc_seconds);
+    let mut tx = pool.begin().await.map_err(StorageError::from)?;
+    let examined = sqlx::query_scalar::<_, i64>(COUNT_PUBLISH_SKIPPED_SQLITE_SQL)
+        .bind(&request.category_key)
+        .bind(&from)
+        .bind(&to)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(StorageError::from)?;
+    let states = sqlx::query_scalar::<_, String>(REPAIR_PUBLISH_SKIPPED_SQLITE_SQL)
+        .bind(&request.category_key)
+        .bind(&from)
+        .bind(&to)
+        .bind(request.min_importance_score)
+        .bind(request.now)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(StorageError::from)?;
+    tx.commit().await.map_err(StorageError::from)?;
+    Ok(repair_outcome(examined, &states))
+}
+
+async fn pg_repair_publish_skipped(
+    pool: &PgPool,
+    request: &RepairPublishSkippedRequest,
+) -> Result<RepairPublishSkippedOutcome, StorageError> {
+    let mut tx = pool.begin().await.map_err(StorageError::from)?;
+    let examined = sqlx::query_scalar::<_, i64>(COUNT_PUBLISH_SKIPPED_PG_SQL)
+        .bind(&request.category_key)
+        .bind(request.date_from)
+        .bind(request.date_to)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(StorageError::from)?;
+    let states = sqlx::query_scalar::<_, String>(REPAIR_PUBLISH_SKIPPED_PG_SQL)
+        .bind(&request.category_key)
+        .bind(request.date_from)
+        .bind(request.date_to)
+        .bind(request.min_importance_score)
+        .bind(request.now)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(StorageError::from)?;
+    tx.commit().await.map_err(StorageError::from)?;
+    Ok(repair_outcome(examined, &states))
+}
+
 #[cfg(test)]
 mod tests {
     use super::SharedClaimPlan;
