@@ -279,6 +279,7 @@ pub async fn run(cli: &Cli, args: &PublishArgs) -> Result<PublishCommandSummary,
             ai_enabled: effective.ai_enabled,
             candidate_window_hours: loaded.app.publish.candidate_window_hours,
             excerpt_max_chars: 240,
+            path_template: path_template.clone(),
         },
         PublishRenderOptions {
             category_display_name: display_name.clone(),

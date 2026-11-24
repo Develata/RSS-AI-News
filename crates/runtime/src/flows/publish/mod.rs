@@ -28,6 +28,7 @@ mod remote;
 mod render;
 mod report_date;
 mod rule_versions;
+mod settle;
 mod store_local;
 
 pub use dto::*;

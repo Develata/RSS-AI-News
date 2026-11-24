@@ -61,7 +61,7 @@ impl PreparedRemote {
 // Start the shared preparation/remote budget before claiming so claim latency
 // consumes it too. Reserve 20% for releases; claim and cleanup database writes
 // retain their own failure/recovery semantics rather than being cancelled here.
-fn remote_deadline(lease_seconds: u64) -> Instant {
+pub(super) fn remote_deadline(lease_seconds: u64) -> Instant {
     let lease = StdDuration::from_secs(lease_seconds);
     Instant::now() + (lease - lease / 5)
 }
@@ -411,8 +411,9 @@ enum GuardRefusal {
     /// Member `record_id`'s candidate set is full.
     CandidatesFull { record_id: i64 },
     /// The authorisation could not be recorded (its commit outcome may be
-    /// unknown): treated as unsent.
-    Storage(String),
+    /// unknown): treated as unsent; charged only if the storage error is not
+    /// retryable (so it cannot repeat uncharged forever).
+    Storage { reason: String, retryable: bool },
 }
 
 /// R5-9 / R6: asked by the target right before each mutating request (a
@@ -519,7 +520,13 @@ impl WriteGuard for LeaseGuard<'_> {
             ),
             Err(error) => {
                 let reason = format!("write authorization failed: {}", error.display_user());
-                (GuardRefusal::Storage(reason.clone()), reason)
+                (
+                    GuardRefusal::Storage {
+                        reason: reason.clone(),
+                        retryable: error.is_retryable(),
+                    },
+                    reason,
+                )
             }
         };
         *self
@@ -1423,6 +1430,22 @@ impl PublishFlow {
                             )
                             .await
                         }
+                        // A lost lease or a storage error concerns every member.
+                        Some(
+                            refusal @ (GuardRefusal::LeaseLost | GuardRefusal::Storage { .. }),
+                        ) => {
+                            self.release_refused_write(
+                                item.publish_record_id,
+                                &owner,
+                                refusal,
+                                &error,
+                                context,
+                                item.blob.as_ref().map(|blob| blob.path.as_str()),
+                                "publish_remote_batch",
+                                &emitter,
+                            )
+                            .await
+                        }
                         _ => {
                             self.release_publish_error_for_record(
                                 item.publish_record_id,
@@ -1600,9 +1623,10 @@ impl PublishFlow {
     /// R6: releases an attempt whose send authorisation refused (`refusal`;
     /// `error` is the [`PublishError::WriteNotConfirmed`] the target returned)
     /// and returns the member's status: held → the path-conflict release;
-    /// candidates full → the charged release of A5; a lost lease or a storage
-    /// error → the unconfirmed write's release (deferred; owner-guarded, so a
-    /// record another worker holds is left alone).
+    /// candidates full → the charged release of A5; a lost lease or a
+    /// retryable storage error → the unconfirmed write's release (deferred;
+    /// owner-guarded, so a record another worker holds is left alone); a
+    /// storage error that is not retryable → the same release, charged.
     #[allow(clippy::too_many_arguments)]
     async fn release_refused_write(
         &self,
@@ -1638,12 +1662,32 @@ impl PublishFlow {
                     error_kind: REMOTE_CANDIDATES_FULL_KIND.to_string(),
                 }
             }
-            GuardRefusal::LeaseLost | GuardRefusal::Storage(_) => {
+            GuardRefusal::LeaseLost
+            | GuardRefusal::Storage {
+                retryable: true, ..
+            } => {
                 self.release_publish_error_for_record(
                     publish_record_id,
                     owner,
                     error,
                     context,
+                    phase,
+                    emitter,
+                )
+                .await;
+                PublishRemoteStatus::Failed {
+                    error_kind: error.error_kind().to_string(),
+                }
+            }
+            GuardRefusal::Storage {
+                retryable: false, ..
+            } => {
+                self.release_publish_error_as(
+                    publish_record_id,
+                    owner,
+                    error,
+                    context,
+                    false,
                     phase,
                     emitter,
                 )
@@ -2093,11 +2137,35 @@ impl PublishFlow {
         phase: &'static str,
         emitter: &RunEventEmitter<'_>,
     ) {
+        self.release_publish_error_as(
+            publish_record_id,
+            owner,
+            error,
+            context,
+            is_deferred_retry(error),
+            phase,
+            emitter,
+        )
+        .await;
+    }
+
+    /// [`Self::release_publish_error_for_record`] with the deferral decided
+    /// by the caller (`deferred` = not charged).
+    #[allow(clippy::too_many_arguments)]
+    async fn release_publish_error_as(
+        &self,
+        publish_record_id: i64,
+        owner: &str,
+        error: &PublishError,
+        context: ReleaseContext<'_>,
+        deferred: bool,
+        phase: &'static str,
+        emitter: &RunEventEmitter<'_>,
+    ) {
         let now = OffsetDateTime::now_utc();
         let message = error.display_user();
         let retry_not_before = rate_limit_retry_not_before(error, now);
         let mut budget_exhausted = false;
-        let deferred = is_deferred_retry(error);
         let decision = release_decision(error, context);
         let kind = if decision.keep {
             REMOTE_WRITE_UNVERIFIED_KIND

@@ -112,6 +112,22 @@ pub trait PublishTarget: Send + Sync {
         ))
     }
 
+    /// R6 / B1 (A2): read-only existence check of a report's file: at one
+    /// read of the destination's head, `Some(receipt)` iff a file exists at
+    /// the final path this target gives `relative_path` (as for a report,
+    /// prefix included); `None` = no file there. Content is not compared.
+    /// Never writes. The default answers with a retryable error, which
+    /// leaves a settle unsettled rather than reading as "absent".
+    async fn find_report_path(
+        &self,
+        _relative_path: &str,
+    ) -> Result<Option<PublishedArtifact>, PublishError> {
+        Err(PublishError::api(
+            501,
+            "this publish target cannot look up a report path",
+        ))
+    }
+
     async fn publish_many(
         &self,
         reports: &[RenderedReport],

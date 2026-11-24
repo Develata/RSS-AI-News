@@ -499,6 +499,7 @@ fn freeze_opts(ai_enabled: bool, include_unscored: bool) -> PublishFreezeOptions
         ai_enabled,
         candidate_window_hours: 48,
         excerpt_max_chars: 100,
+        path_template: None,
     }
 }
 
@@ -537,6 +538,7 @@ fn freeze_opts_for_category(category_key: &str) -> PublishFreezeOptions {
         ai_enabled: true,
         candidate_window_hours: 48,
         excerpt_max_chars: 100,
+        path_template: None,
     }
 }
 

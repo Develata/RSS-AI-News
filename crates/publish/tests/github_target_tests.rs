@@ -681,3 +681,65 @@ async fn find_remote_blobs_reads_one_head_then_the_recorded_path() {
         Err(PublishError::GitHubApiError { status: 503, .. })
     ));
 }
+
+/// B1 / A2: the report-path check joins the prefix, reads HEAD once, and
+/// answers whether a file exists at that path at that commit (any content);
+/// a failed read is an error, never "absent".
+#[tokio::test]
+async fn find_report_path_checks_the_joined_path_at_one_head() {
+    use wiremock::matchers::query_param;
+    async fn mount_head(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/git/ref/heads/main"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"object": {"sha": "head-1"}})),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+    for (response, found) in [
+        (
+            ResponseTemplate::new(200).set_body_json(json!({"sha": "any-bytes"})),
+            true,
+        ),
+        (
+            ResponseTemplate::new(404).set_body_json(json!({"message": "Not Found"})),
+            false,
+        ),
+    ] {
+        let server = MockServer::start().await;
+        mount_head(&server).await;
+        Mock::given(method("GET"))
+            .and(path(GITHUB_PATH))
+            .and(query_param("ref", "head-1"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let artifact = target(&server)
+            .find_report_path("tech/2026-04-29.md")
+            .await
+            .unwrap();
+        assert_eq!(artifact.is_some(), found);
+        if let Some(artifact) = artifact {
+            assert_eq!(artifact.commit_sha.as_deref(), Some("head-1"));
+            assert_eq!(
+                artifact.remote_target.as_deref(),
+                Some("github://owner/repo/main/reports/tech/2026-04-29.md")
+            );
+        }
+        server.verify().await;
+    }
+    let server = MockServer::start().await;
+    mount_head(&server).await;
+    Mock::given(method("GET"))
+        .and(path(GITHUB_PATH))
+        .respond_with(ResponseTemplate::new(503).set_body_json(json!({"message": "unavailable"})))
+        .mount(&server)
+        .await;
+    assert!(matches!(
+        target(&server).find_report_path("tech/2026-04-29.md").await,
+        Err(PublishError::GitHubApiError { status: 503, .. })
+    ));
+}

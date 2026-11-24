@@ -201,6 +201,23 @@ impl PublishTarget for GitHubTarget {
         }
     }
 
+    /// One HEAD read, then the file at the joined path at that commit.
+    async fn find_report_path(
+        &self,
+        relative_path: &str,
+    ) -> Result<Option<PublishedArtifact>, PublishError> {
+        let final_path = self.join_path(relative_path)?;
+        let head_commit_sha = self.head_commit_sha().await?;
+        Ok(self
+            .existing_sha_at(&final_path, &head_commit_sha)
+            .await?
+            .map(|_| PublishedArtifact {
+                local_path: None,
+                commit_sha: Some(head_commit_sha),
+                remote_target: Some(self.remote_target_url(&final_path)),
+            }))
+    }
+
     async fn publish_many(
         &self,
         reports: &[RenderedReport],

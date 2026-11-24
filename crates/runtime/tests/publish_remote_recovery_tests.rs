@@ -821,9 +821,11 @@ struct UnrecordedReceipts {
     /// authorisation (its lease owner changes), which then finds the lease
     /// lost.
     lose_lease_of: Option<(SqlitePool, i64)>,
-    /// R5: the send authorisation commits, then its outcome is lost (a
+    /// R5: the send authorisation commits, then its outcome is lost (this
     /// storage error is returned).
-    fail_after_authorize: bool,
+    fail_after_authorize: Option<fn() -> StorageError>,
+    /// B1: listing the settle candidates fails.
+    fail_settle_list: bool,
 }
 
 impl UnrecordedReceipts {
@@ -833,17 +835,30 @@ impl UnrecordedReceipts {
             failures: AtomicUsize::new(failures),
             error,
             lose_lease_of: None,
-            fail_after_authorize: false,
+            fail_after_authorize: None,
+            fail_settle_list: false,
         })
     }
 
-    fn failing_after_authorize(pool: &SqlitePool) -> Arc<Self> {
+    fn failing_after_authorize(pool: &SqlitePool, error: fn() -> StorageError) -> Arc<Self> {
         Arc::new(Self {
             inner: rss_ai_news_storage::PublishRecordRepo::new(pool.clone()),
             failures: AtomicUsize::new(0),
             error: db_unavailable,
             lose_lease_of: None,
-            fail_after_authorize: true,
+            fail_after_authorize: Some(error),
+            fail_settle_list: false,
+        })
+    }
+
+    fn failing_settle_list(pool: &SqlitePool) -> Arc<Self> {
+        Arc::new(Self {
+            inner: rss_ai_news_storage::PublishRecordRepo::new(pool.clone()),
+            failures: AtomicUsize::new(0),
+            error: db_unavailable,
+            lose_lease_of: None,
+            fail_after_authorize: None,
+            fail_settle_list: true,
         })
     }
 
@@ -853,7 +868,8 @@ impl UnrecordedReceipts {
             failures: AtomicUsize::new(0),
             error: db_unavailable,
             lose_lease_of: Some((pool.clone(), id)),
-            fail_after_authorize: false,
+            fail_after_authorize: None,
+            fail_settle_list: false,
         })
     }
 }
@@ -1065,10 +1081,8 @@ impl PublishRecordRepository for UnrecordedReceipts {
             .inner
             .authorize_remote_write(owner, members, now)
             .await?;
-        if self.fail_after_authorize {
-            return Err(StorageError::Unavailable(
-                "injected: authorization committed, outcome lost".to_string(),
-            ));
+        if let Some(error) = self.fail_after_authorize {
+            return Err(error());
         }
         Ok(outcome)
     }
@@ -1085,6 +1099,11 @@ impl PublishRecordRepository for UnrecordedReceipts {
         report_date_from: &str,
         limit: u32,
     ) -> Result<Vec<SettleCandidate>, StorageError> {
+        if self.fail_settle_list {
+            return Err(StorageError::Unavailable(
+                "injected: settle list failed".to_string(),
+            ));
+        }
         self.inner
             .list_settle_candidates(category_key, target_identity, report_date_from, limit)
             .await
@@ -2631,7 +2650,7 @@ async fn storage_error_at_the_authorisation_is_unsent() {
         })))
         .mount(&server)
         .await;
-    let failing = UnrecordedReceipts::failing_after_authorize(&pool);
+    let failing = UnrecordedReceipts::failing_after_authorize(&pool, db_unavailable);
     let outcome = flow_for(&pool, Recording::new(&server.uri()), Some(failing), 3, 30)
         .publish_remote_record(id, remote_opts())
         .await;
@@ -2670,7 +2689,7 @@ async fn storage_error_at_the_authorisation_is_unsent() {
         .mount(&server)
         .await;
     mount_absent_contents(&server).await;
-    let failing = UnrecordedReceipts::failing_after_authorize(&pool);
+    let failing = UnrecordedReceipts::failing_after_authorize(&pool, db_unavailable);
     let outcome = flow_for(&pool, target.clone(), Some(failing), 3, 30)
         .publish_remote_record(id, retitled_opts())
         .await;
@@ -3265,4 +3284,489 @@ async fn receipt_for_content_already_there_is_authorised_before_it_is_reported()
         Some(format!("github://owner/repo/main/{final_path}"))
     );
     assert_published_without_a_write(&server, &pool, id, &landed).await;
+}
+fn db_corruption_at_authorize() -> StorageError {
+    StorageError::Corruption("injected: authorization outcome unreadable".to_string())
+}
+
+/// R6 (stage 3, point 0): a storage error at the authorisation that is not
+/// retryable is still unsent (nothing sent, the fresh record's committed
+/// blob cleared) but charged, so it cannot repeat uncharged on every run.
+#[tokio::test]
+async fn non_retryable_storage_error_at_the_authorisation_is_charged() {
+    let (_dir, pool) = make_test_pool().await;
+    let id = seed_stored_local(&pool).await;
+    let server = MockServer::start().await;
+    mount_absent_contents(&server).await;
+    let failing = UnrecordedReceipts::failing_after_authorize(&pool, db_corruption_at_authorize);
+    let outcome = flow_for(&pool, Recording::new(&server.uri()), Some(failing), 3, 30)
+        .publish_remote_record(id, remote_opts())
+        .await;
+
+    assert!(
+        failed_with(&outcome.status, "write_not_confirmed"),
+        "{:?}",
+        outcome.status
+    );
+    assert_eq!(
+        non_get_requests(&server).await,
+        Vec::<String>::new(),
+        "no PUT"
+    );
+    assert_eq!(recorded_write(&pool, id).await, (None, None), "cleared");
+    let (state, attempts, stage, kind, lease) = record_row(&pool, id).await;
+    assert_eq!(
+        (state.as_str(), attempts, stage, kind.as_deref(), lease),
+        ("stored_local", 1, 1, Some("write_not_confirmed"), None),
+        "charged, no mark"
+    );
+    let event = last_publish_failed(&pool).await;
+    assert_eq!(event["attempt_refunded"], false);
+}
+
+// === B1 settle (R6, A2, A4) ===
+
+/// The `report_date` today (UTC), inside every settle floor.
+fn today() -> String {
+    let date = OffsetDateTime::now_utc().date();
+    format!(
+        "{:04}-{:02}-{:02}",
+        date.year(),
+        u8::from(date.month()),
+        date.day()
+    )
+}
+
+/// Makes `id` failed-unknown for today: `failed`, marked, with the recorded
+/// write `(path, candidates)` (both `None`: a legacy row), released.
+async fn make_failed_unknown(
+    pool: &SqlitePool,
+    id: i64,
+    path: Option<&str>,
+    candidates: Option<&str>,
+) {
+    sqlx::query(
+        "UPDATE publish_records SET state = 'failed', last_error_kind = ?, \
+         last_error = 'outcome unknown', report_date = ?, unverified_write_path = ?, \
+         unverified_write_blob_shas = ?, lease_owner = NULL, lease_expires_at = NULL \
+         WHERE id = ?",
+    )
+    .bind(UNVERIFIED)
+    .bind(today())
+    .bind(path)
+    .bind(candidates)
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// A `pending` record of category `ai` for today, initialised for
+/// `owner/repo:main`, with the rule versions of record `like`.
+async fn pending_record(pool: &SqlitePool, like: i64) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO publish_records (idempotency_key, category_key, report_date, \
+         target_timezone, render_version, selection_policy_version, state, remote_target) \
+         SELECT 'settle-pending-' || id, 'ai', ?, 'UTC', render_version, \
+         selection_policy_version, 'pending', 'owner/repo:main' \
+         FROM publish_records WHERE id = ? RETURNING id",
+    )
+    .bind(format!("{}-next", today()))
+    .bind(like)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+fn settle_freeze_opts() -> rss_ai_news_runtime::PublishFreezeOptions {
+    rss_ai_news_runtime::PublishFreezeOptions {
+        category_key: "ai".to_string(),
+        max_items: std::num::NonZeroU32::new(50).unwrap(),
+        min_importance_score: rss_ai_news_domain::Score0To100::try_new(0).unwrap(),
+        include_unscored: true,
+        ai_enabled: true,
+        candidate_window_hours: 48,
+        excerpt_max_chars: 240,
+        path_template: None,
+    }
+}
+
+/// `owner/repo:main`. A recorded write is found iff its path contains one of
+/// `found`; a report path exists iff it contains one of `found`; lookups at
+/// paths containing one of `failing` fail. Every lookup is remembered.
+struct SettleTarget {
+    found: Vec<&'static str>,
+    failing: Vec<&'static str>,
+    lookups: Mutex<Vec<String>>,
+}
+
+impl SettleTarget {
+    fn new(found: Vec<&'static str>, failing: Vec<&'static str>) -> Arc<Self> {
+        Arc::new(Self {
+            found,
+            failing,
+            lookups: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn answer(&self, path: &str) -> Result<bool, PublishError> {
+        self.lookups.lock().unwrap().push(path.to_string());
+        if self.failing.iter().any(|name| path.contains(name)) {
+            return Err(PublishError::api(503, "unavailable"));
+        }
+        Ok(self.found.iter().any(|name| path.contains(name)))
+    }
+
+    fn lookups(&self) -> Vec<String> {
+        self.lookups.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl PublishTarget for SettleTarget {
+    async fn publish(&self, report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
+        Ok(PublishedArtifact {
+            local_path: None,
+            commit_sha: Some("written".to_string()),
+            remote_target: Some(format!("github://owner/repo/main/{}", report.relative_path)),
+        })
+    }
+
+    fn target_identity(&self) -> Option<String> {
+        Some("owner/repo:main".to_string())
+    }
+
+    async fn find_remote_blobs(
+        &self,
+        path: &str,
+        candidates: &[String],
+    ) -> Result<Option<(PublishedArtifact, String)>, PublishError> {
+        Ok(self.answer(path)?.then(|| {
+            (
+                PublishedArtifact {
+                    local_path: None,
+                    commit_sha: Some("settle-commit".to_string()),
+                    remote_target: Some(format!("github://owner/repo/main/{path}")),
+                },
+                candidates[0].clone(),
+            )
+        }))
+    }
+
+    async fn find_report_path(
+        &self,
+        relative_path: &str,
+    ) -> Result<Option<PublishedArtifact>, PublishError> {
+        let path = format!("reports/{relative_path}");
+        Ok(self.answer(&path)?.then(|| PublishedArtifact {
+            local_path: None,
+            commit_sha: Some("settle-commit".to_string()),
+            remote_target: Some(format!("github://owner/repo/main/{path}")),
+        }))
+    }
+}
+
+/// `(state, last_error_kind, remote_target, commit_sha)` of `id`.
+async fn settled_row(
+    pool: &SqlitePool,
+    id: i64,
+) -> (String, Option<String>, Option<String>, Option<String>) {
+    sqlx::query_as(
+        "SELECT state, last_error_kind, remote_target, commit_sha FROM publish_records \
+         WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn settle_events(pool: &SqlitePool) -> Vec<serde_json::Value> {
+    let events: Vec<String> = sqlx::query_scalar(
+        "SELECT context_json FROM run_events WHERE event_kind = 'publish_settle' ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    events
+        .iter()
+        .map(|event| serde_json::from_str(event).unwrap())
+        .collect()
+}
+
+async fn snapshot_articles(pool: &SqlitePool, id: i64) -> Vec<i64> {
+    sqlx::query_scalar(
+        "SELECT article_id FROM publish_items WHERE publish_record_id = ? ORDER BY article_id",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// B1: a failed-unknown record whose recorded write the destination holds is
+/// settled before the selection: `published_remote` with the receipt, mark
+/// and candidates cleared, its articles `published`.
+#[tokio::test]
+async fn settle_finds_a_recorded_write_and_publishes_the_record() {
+    let (_dir, pool) = make_test_pool().await;
+    let id = seed_stored_local(&pool).await;
+    make_failed_unknown(&pool, id, Some("dest/ai.md"), Some("a1,a2")).await;
+    let target = SettleTarget::new(vec!["dest/ai.md"], vec![]);
+
+    let frozen = flow_for(&pool, target.clone(), None, 3, 30)
+        .freeze(settle_freeze_opts())
+        .await;
+
+    assert_eq!(
+        frozen.status,
+        rss_ai_news_runtime::PublishFreezeStatus::NothingToClaim
+    );
+    assert_eq!(
+        settled_row(&pool, id).await,
+        (
+            "published_remote".to_string(),
+            None,
+            Some("github://owner/repo/main/dest/ai.md".to_string()),
+            Some("settle-commit".to_string())
+        )
+    );
+    assert_eq!(recorded_write(&pool, id).await, (None, None));
+    assert!(
+        article_states(&pool, id)
+            .await
+            .iter()
+            .all(|state| state == "published")
+    );
+    assert_eq!(target.lookups(), vec!["dest/ai.md".to_string()]);
+    let events = settle_events(&pool).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["outcome"], "found");
+}
+
+/// B1: the earlier write is confirmed absent: `remote_write_absent`, and the
+/// articles are selected by the same run's freeze.
+#[tokio::test]
+async fn settle_absent_releases_the_articles_to_the_same_freeze() {
+    let (_dir, pool) = make_test_pool().await;
+    let id = seed_stored_local(&pool).await;
+    make_failed_unknown(&pool, id, Some("dest/ai.md"), Some("a1")).await;
+    let released = snapshot_articles(&pool, id).await;
+    let next = pending_record(&pool, id).await;
+
+    let frozen = flow_for(&pool, SettleTarget::new(vec![], vec![]), None, 3, 30)
+        .freeze_record(next, settle_freeze_opts())
+        .await;
+
+    assert_eq!(
+        frozen.status,
+        rss_ai_news_runtime::PublishFreezeStatus::Frozen
+    );
+    let (state, kind, _, _) = settled_row(&pool, id).await;
+    assert_eq!(
+        (state.as_str(), kind.as_deref()),
+        ("failed", Some("remote_write_absent"))
+    );
+    assert_eq!(recorded_write(&pool, id).await, (None, None));
+    let selected = snapshot_articles(&pool, next).await;
+    assert!(
+        released.iter().all(|article| selected.contains(article)),
+        "{released:?} in {selected:?}"
+    );
+    assert_eq!(settle_events(&pool).await[0]["outcome"], "absent");
+}
+
+/// B1: a lookup error leaves the record as it is, touched; ten such records
+/// cannot starve another one: the next run tries it first.
+#[tokio::test]
+async fn settle_error_touches_the_record_and_others_get_their_turn() {
+    let (_dir, pool) = make_test_pool().await;
+    let mut failing = Vec::new();
+    for n in 0..10 {
+        let id = seed_stored_local(&pool).await;
+        make_failed_unknown(&pool, id, Some(&format!("bad/{n}.md")), Some("b1")).await;
+        failing.push(id);
+    }
+    let good = seed_stored_local(&pool).await;
+    make_failed_unknown(&pool, good, Some("dest/ai.md"), Some("g1")).await;
+    // The failing ones were tried longest ago, the good one after them.
+    for (n, id) in failing.iter().enumerate() {
+        sqlx::query("UPDATE publish_records SET updated_at = ? WHERE id = ?")
+            .bind(OffsetDateTime::from_unix_timestamp(1_000_000 + n as i64).unwrap())
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE publish_records SET updated_at = ? WHERE id = ?")
+        .bind(OffsetDateTime::from_unix_timestamp(2_000_000).unwrap())
+        .bind(good)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let target = SettleTarget::new(vec![], vec!["bad/"]);
+    let flow = flow_for(&pool, target.clone(), None, 3, 30);
+
+    flow.freeze(settle_freeze_opts()).await;
+    for id in &failing {
+        let (state, kind, _, _) = settled_row(&pool, *id).await;
+        assert_eq!(
+            (state.as_str(), kind.as_deref()),
+            ("failed", Some(UNVERIFIED))
+        );
+        assert!(recorded_write(&pool, *id).await.0.is_some(), "unchanged");
+        let touched: OffsetDateTime =
+            sqlx::query_scalar("SELECT updated_at FROM publish_records WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(touched.unix_timestamp() > 2_000_000, "touched");
+    }
+    assert_eq!(
+        settled_row(&pool, good).await.1.as_deref(),
+        Some(UNVERIFIED),
+        "not reached"
+    );
+    assert_eq!(
+        settle_events(&pool)
+            .await
+            .iter()
+            .filter(|event| event["outcome"] == "unsettled")
+            .count(),
+        10
+    );
+
+    flow.freeze(settle_freeze_opts()).await;
+    assert_eq!(
+        settled_row(&pool, good).await.1.as_deref(),
+        Some("remote_write_absent"),
+        "its turn came"
+    );
+}
+
+/// B1: a failed-unknown record initialised for another destination is not
+/// settled by this target (it keeps its articles until an operator decides),
+/// and nothing is looked up for it.
+#[tokio::test]
+async fn settle_skips_a_record_of_another_target_identity() {
+    let (_dir, pool) = make_test_pool().await;
+    let id = seed_stored_local(&pool).await;
+    make_failed_unknown(&pool, id, Some("dest/ai.md"), Some("a1")).await;
+    sqlx::query("UPDATE publish_records SET remote_target = 'other/repo:main' WHERE id = ?")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before: String = sqlx::query_scalar("SELECT updated_at FROM publish_records WHERE id = ?")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let target = SettleTarget::new(vec!["dest/ai.md"], vec![]);
+
+    flow_for(&pool, target.clone(), None, 3, 30)
+        .freeze(settle_freeze_opts())
+        .await;
+
+    assert_eq!(settled_row(&pool, id).await.1.as_deref(), Some(UNVERIFIED));
+    let after: String = sqlx::query_scalar("SELECT updated_at FROM publish_records WHERE id = ?")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(after, before, "not touched");
+    assert!(target.lookups().is_empty());
+    assert!(settle_events(&pool).await.is_empty());
+}
+
+/// B1 / A2: a failed-unknown record without a recorded write (marked by
+/// migration 0011) is found when a file exists at its report's current final
+/// path (prefix + rendered relative path); the content is not compared.
+#[tokio::test]
+async fn settle_finds_a_legacy_record_by_its_report_path() {
+    let (_dir, pool) = make_test_pool().await;
+    let id = seed_stored_local(&pool).await;
+    make_failed_unknown(&pool, id, None, None).await;
+    let compact = today().replace('-', "");
+    let expected = format!("reports/AI/{}/{compact}.md", &compact[..4]);
+    let target = SettleTarget::new(vec!["reports/AI/"], vec![]);
+
+    flow_for(&pool, target.clone(), None, 3, 30)
+        .freeze(settle_freeze_opts())
+        .await;
+
+    assert_eq!(target.lookups(), vec![expected.clone()]);
+    assert_eq!(
+        settled_row(&pool, id).await,
+        (
+            "published_remote".to_string(),
+            None,
+            Some(format!("github://owner/repo/main/{expected}")),
+            Some("settle-commit".to_string())
+        )
+    );
+}
+
+/// B1: a local-only run (no remote target) settles nothing.
+#[tokio::test]
+async fn local_only_run_settles_nothing() {
+    let (_dir, pool) = make_test_pool().await;
+    let id = seed_stored_local(&pool).await;
+    make_failed_unknown(&pool, id, Some("dest/ai.md"), Some("a1")).await;
+    let mut app = app_config(RetentionPolicy::Always, 1);
+    app.retry.publish_max_attempts = 3;
+    let flow = PublishFlow::new(Arc::new(publish_deps(
+        pool.clone(),
+        Arc::new(app),
+        Arc::new(LocalFsTarget::new(std::env::temp_dir())),
+        None,
+    )));
+
+    flow.freeze(settle_freeze_opts()).await;
+
+    assert_eq!(settled_row(&pool, id).await.1.as_deref(), Some(UNVERIFIED));
+    assert!(settle_events(&pool).await.is_empty());
+}
+
+/// B1: a settle that fails (here the candidates cannot be listed) never
+/// fails the category's publish: the event says so and the freeze goes on.
+#[tokio::test]
+async fn settle_failure_does_not_block_the_freeze() {
+    let (_dir, pool) = make_test_pool().await;
+    let id = seed_stored_local(&pool).await;
+    make_failed_unknown(&pool, id, Some("dest/ai.md"), Some("a1")).await;
+    let next = pending_record(&pool, id).await;
+    // A fresh article for today's snapshot.
+    common::seed_ai_succeeded_article(
+        &pool,
+        "ai",
+        "settle-fresh",
+        "Fresh",
+        "body",
+        "summary",
+        90,
+        1,
+    )
+    .await;
+    let repo = UnrecordedReceipts::failing_settle_list(&pool);
+
+    let frozen = flow_for(
+        &pool,
+        SettleTarget::new(vec!["dest/ai.md"], vec![]),
+        Some(repo),
+        3,
+        30,
+    )
+    .freeze_record(next, settle_freeze_opts())
+    .await;
+
+    assert_eq!(
+        frozen.status,
+        rss_ai_news_runtime::PublishFreezeStatus::Frozen
+    );
+    assert_eq!(settled_row(&pool, id).await.1.as_deref(), Some(UNVERIFIED));
+    let events = settle_events(&pool).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["outcome"], "unsettled");
 }

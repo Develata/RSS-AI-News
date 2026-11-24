@@ -100,6 +100,7 @@ fn freeze_opts() -> PublishFreezeOptions {
         ai_enabled: true,
         candidate_window_hours: 48,
         excerpt_max_chars: 100,
+        path_template: None,
     }
 }
 
