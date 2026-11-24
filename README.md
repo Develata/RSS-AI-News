@@ -405,6 +405,10 @@ GITHUB_TOKEN=ghp_...
 
 `--local-only` 可以临时强制只写本地，不校验 GitHub token。
 
+用 `docker/docker-compose.scheduler.yml` 部署时同样只需在 `.env` 填 `GITHUB_TOKEN`。该 compose 还接受旧别名
+`GH_PUBLISH_TOKEN`：两者都设时 `GH_PUBLISH_TOKEN` 优先，都不设时容器内 `GITHUB_TOKEN` 为空（远端模式预检报 exit 78）。
+compose 插值时宿主 shell 里的同名变量优先于 `.env`。
+
 远端最终路径按下面规则拼接：
 
 ```text

@@ -46,6 +46,12 @@ docker compose run --rm rss-ai-news --config-dir /app/configs doctor
 文件：[`docker/docker-compose.scheduler.yml`](../../docker/docker-compose.scheduler.yml)。镜像版本由 `RSS_AI_NEWS_VERSION`
 选择（`.env` 中设置；缺省为该文件随附的 release，当前 `0.10.4`）。
 
+凭据：compose 的 `environment` 段优先于 `env_file`，所以它显式列出的变量以插值结果为准。GitHub 发布令牌写成
+`GITHUB_TOKEN=${GH_PUBLISH_TOKEN:-${GITHUB_TOKEN:-}}`：`.env` 里只填 README / `.env.example` 所说的 `GITHUB_TOKEN`
+即可；旧部署的别名 `GH_PUBLISH_TOKEN` 仍有效，两者都设时它优先；都不设时容器里为空串，远端模式预检报 exit 78。
+插值时宿主 shell 的同名变量优先于 `.env`。可用 `docker compose -f docker-compose.scheduler.yml config` 查看解析后的
+值（输出含明文凭据，勿贴到日志或工单）。
+
 适合 1panel 风格容器面板部署。两种调度形态（优先级从高到低）：
 
 ### 形态 1：外挂 crontab 文件（推荐）
