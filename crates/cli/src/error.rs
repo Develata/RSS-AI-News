@@ -51,6 +51,13 @@ pub enum CliError {
         pending: Vec<i64>,
         applied_count: usize,
     },
+    /// DR-S1：没有待应用版本，但数据库迁移历史与代码内嵌不完全一致（checksum 不同、
+    /// 有代码不认识的额外版本、或有未成功的行）。写命令打开库时 sqlx 会拒绝这种库，
+    /// 所以 check 不能报 0。归为 RuntimeError → exit 1。
+    #[error(
+        "migrate check: migration history drift: {detail} — the database does not match this build's migrations"
+    )]
+    MigrateCheckDrift { detail: String },
     #[error("recent-entries requires --category")]
     RecentEntriesCategoryRequired,
     #[error(
@@ -92,6 +99,7 @@ impl CliError {
             Self::ReindexCategoryFilterUnsupported => "reindex_category_filter_unsupported",
             Self::MigrateBlockedByRunningReindex { .. } => "migrate_blocked_by_running_reindex",
             Self::MigrateCheckPending { .. } => "migrate_check_pending",
+            Self::MigrateCheckDrift { .. } => "migrate_check_drift",
             Self::RecentEntriesCategoryRequired => "recent_entries_category_required",
             Self::RecentEntriesMigrationPending { .. } => "recent_entries_migration_pending",
             Self::RecentEntriesMigrationDrift { .. } => "recent_entries_migration_drift",
@@ -118,6 +126,7 @@ impl CliError {
             | Self::Storage(_)
             | Self::MigrateBlockedByRunningReindex { .. }
             | Self::MigrateCheckPending { .. }
+            | Self::MigrateCheckDrift { .. }
             | Self::RecentEntriesMigrationPending { .. }
             | Self::RecentEntriesMigrationDrift { .. }
             | Self::ReplayArtifactNotFound { .. }
@@ -158,6 +167,7 @@ impl CliError {
                  pending: {pending:?}, applied: {applied_count}",
                 pending.len()
             ),
+            Self::MigrateCheckDrift { .. } => self.to_string(),
             Self::RecentEntriesCategoryRequired => "recent-entries requires --category".to_string(),
             Self::RecentEntriesMigrationPending { pending } => format!(
                 "recent-entries blocked by {} pending migration version(s) — \
@@ -195,9 +205,9 @@ impl CliError {
             Self::ReindexAbortInvalidJobId { .. }
             | Self::ReindexTargetRequired
             | Self::ReindexCategoryFilterUnsupported => "reindex",
-            Self::MigrateBlockedByRunningReindex { .. } | Self::MigrateCheckPending { .. } => {
-                "migrate"
-            }
+            Self::MigrateBlockedByRunningReindex { .. }
+            | Self::MigrateCheckPending { .. }
+            | Self::MigrateCheckDrift { .. } => "migrate",
             Self::RecentEntriesCategoryRequired
             | Self::RecentEntriesMigrationPending { .. }
             | Self::RecentEntriesMigrationDrift { .. } => "recent-entries",

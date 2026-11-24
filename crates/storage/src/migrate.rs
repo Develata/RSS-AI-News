@@ -37,14 +37,21 @@ async fn run_postgres_migrations(pool: &PgPool) -> Result<(), StorageError> {
 ///
 /// `sqlx::migrate!` 必须在 caller 处展开（宏路径相对 CARGO_MANIFEST_DIR），所以
 /// 该 helper 必须留在 storage crate；cli 通过本函数获取版本号清单。
+///
+/// Only up scripts count (DR-S1): every reversible migration is embedded twice
+/// (`.up.sql` and `.down.sql`, same version), so listing all of them repeated
+/// each pending version. The result has each version once, ascending, and is
+/// the same set [`ensure_migration_state_exact`] compares against.
 pub fn embedded_migration_versions(pool: &StoragePool) -> Vec<i64> {
     match pool {
         StoragePool::Sqlite(_) => sqlx::migrate!("../../migrations/sqlite")
             .iter()
+            .filter(|m| m.migration_type.is_up_migration())
             .map(|m| m.version)
             .collect(),
         StoragePool::Postgres(_) => sqlx::migrate!("../../migrations/postgres")
             .iter()
+            .filter(|m| m.migration_type.is_up_migration())
             .map(|m| m.version)
             .collect(),
     }

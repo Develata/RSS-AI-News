@@ -83,9 +83,13 @@ CLI 参数错（clap 解析失败）。看 stderr 的 clap 提示，按 `--help`
 rss-ai-news migrate check
 ```
 
-可能原因：
-- DB 是低版本 schema（旧部署没升级）→ `migrate run` 升
-- 代码是旧 commit、DB 已新（回滚场景）→ 检查 git checkout 是否正确
+`migrate check` 只有在库的迁移历史与本二进制内嵌的完全一致时才 exit 0（版本、checksum 都一致，且没有额外版本），
+与写命令打开库时 sqlx 的判定相同。两种失败（都是 exit 1）：
+- `migrate_check_pending`：列出尚未应用的版本（每个一次）。DB 是低版本 schema（旧部署没升级）→ 按升级清单 `migrate run`
+- `migrate_check_drift`：没有待应用版本但历史不一致：
+  - 有本二进制不认识的额外版本：代码是旧 commit、DB 已新（回滚场景）→ 换回与库匹配的镜像 / checkout
+  - 某版本 checksum 不同：已应用的迁移文件被改过，或库由另一套迁移建立 → 不要 `migrate run`，先查来源
+  - 有未成功的行：上次迁移中途失败 → 先排查该版本
 - 双方言 migration 文件不对齐 → 看 CI 是否近期改过 migrations/
 
 ### 8. doctor `--deep` 报 I4 / I4'a / I6 违规
