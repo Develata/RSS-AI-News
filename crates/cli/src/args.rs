@@ -277,7 +277,12 @@ pub struct PublishAuditArgs {
     #[arg(long, value_name = "ID", conflicts_with = "absent")]
     pub found: Option<i64>,
     /// 与 --found 同用：确认的远端最终路径（含 github_path_prefix）
-    #[arg(long, value_name = "PATH", requires = "found", conflicts_with = "absent")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "found",
+        conflicts_with = "absent"
+    )]
     pub path: Option<String>,
     /// 确认该记录的报告不在远端：置为 remote_write_absent，释放其文章（先输出证据）
     #[arg(long, value_name = "ID")]
