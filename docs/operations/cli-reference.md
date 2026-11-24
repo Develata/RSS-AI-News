@@ -22,7 +22,7 @@
 > **`--max-batches`** 不是全局 flag。仅 `ingest` / `ai-run` / `run` 三个子命令本地暴露
 > （F7-1 修复，详见 args.rs 注释）。
 
-## 子命令一览（12 个）
+## 子命令一览（14 个）
 
 | 子命令 | 一句话 | 详见 |
 |---|---|---|
@@ -30,6 +30,7 @@
 | `ai-run [flags]` | 生成 + 处理 AI 任务 | [../acceptance-cases/pipelines/03-ai-analysis.md](../acceptance-cases/pipelines/03-ai-analysis.md) |
 | `publish [flags]` | 单分类发布（5 阶段） | [../acceptance-cases/pipelines/04-publish-local-and-github.md](../acceptance-cases/pipelines/04-publish-local-and-github.md) |
 | `publish-all [flags]` | 全分类发布 | 同上 |
+| `publish-audit [--found <ID> [--path <P>] \| --absent <ID>]` | 列出结果未知的发布记录及远端证据；运维确认其结果 | 同上；[ADR 0012 §3](../adr/0012-per-stage-publish-budget-and-snapshot-ownership.md) |
 | `run [flags]` | ingest + ai-run + publish-all 一次跑完 | 同各能力章 |
 | `decision-run [flags]` | typed-decision 影子运行（不在 `run` 中，另配调度） | [../acceptance-cases/commands/decision-run.md](../acceptance-cases/commands/decision-run.md) |
 | `doctor [--deep]` | 健康检查（含 deep 跨表不变量） | [../acceptance-cases/commands/doctor.md](../acceptance-cases/commands/doctor.md) |
@@ -69,6 +70,24 @@
 - `--date <YYYY-MM-DD>`：指定 report 日期；省略时取本次运行时刻在有效目标时区（`--timezone`，否则 `[publish].target_timezone`）下的当天日期，而非 UTC 日期（例：`Asia/Shanghai` 下 2026-11-21 00:30 运行 → `2026-11-21`）
 - `--local-only`：跳过远端 publish
 - `--force`：强制重做（即使已有 publish_record）
+
+### `publish-audit`
+结果未知（failed-unknown：`failed` 且 `last_error_kind = remote_write_unverified`）的发布记录在被判定之前持有其快照的文章。
+新代码写下的记录（有记录的路径与候选）由下一次 freeze 前的 settle 自动判定；migration 0011 从 v0.10.4 遗留数据隔离的记录
+（"legacy"，没有记录的写入）只由运维用本命令确认（ADR 0012 §3）。写命令：按正常写入路径打开数据库并执行待应用的迁移；不支持
+`--dry-run`。
+- 不带参数：只读列出 failed-unknown 记录（全局 `--category` 限定分类），每条显示 id、分类、报告日期、`last_error`、记录的路径与候选
+  （或 `none (legacy)`）、按当前配置渲染的最终路径，以及从 GitHub 只读取得的证据：当前路径在 HEAD 是否有文件及其 blob、有记录的行
+  是否有候选在记录的路径、该路径上自本地落盘前一天起的至多 10 个提交（sha、日期、提交信息首行）。证据错误按记录显示（例如未配置
+  GitHub），不影响退出码。pretty 与 JSON（`summary.records[]`）两种输出
+- `--found <ID> [--path <P>]`：确认该记录的报告已在远端。`--path` 为远端最终路径（含 `github_path_prefix`），默认取记录的路径，
+  否则取按当前配置渲染的路径；该路径在 HEAD 必须有文件、配置的目标必须是该记录初始化时的目标，且没有另一分类的记录在该目的地未决
+  或已发布（与发送授权同一把锁下复查），否则拒绝。确认后记录为 `published_remote`（回执为该路径与 HEAD commit），快照中仍为
+  `ready_for_publish` 的文章晋升为 `published`。命令不比较文件内容：是否就是那份报告由运维据证据判断
+- `--absent <ID>`：先输出证据（取证失败不阻止），再把记录置为 `remote_write_absent`、清除其记录的写入，释放其文章（之后的 freeze
+  即可选中）
+- `--found` 与 `--absent` 互斥；`--path` 只与 `--found` 同用（否则 exit 2）。拒绝时什么都不写，exit 1，JSON `errors[]` 的 kind 为
+  `publish_audit_refused`；列出与确认成功 exit 0。每次确认写一个 `publish_settle` 事件（`confirmed_by = publish-audit`）
 
 ### `doctor`
 - `--deep`：启用跨表不变量扫描（I1–I6 / I8 过期 running lease / I9 预算耗尽的可领取行）

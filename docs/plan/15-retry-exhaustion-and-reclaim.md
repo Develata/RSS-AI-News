@@ -119,9 +119,10 @@ publish 的 claim 还要求 `next_attempt_at` 为空或已到（R1-P-S12）。sw
 `release_retryable_failure_until` 同样计预算、同样按 `stage_attempt_count` 折叠为 `failed`，并按 `unverified_write` 更新候选集合
 （`release_retryable_failure_until` 本身清空它）——用于写入可能仍在途的尝试。`release_permanent_failure` 同样带 `unverified_write`。
 **最终 kind 规则（R6）**：这些释放与 §4 的耗尽 sweep 在更新之后候选集合仍非空时，持久化的 kind 一律是 `remote_write_unverified`
-而不是调用方给的 kind；因此折叠或永久失败得到的是 **failed-unknown**（`failed` + 恢复标记）：它在选稿中继续持有快照的文章，
-由下一次该分类 freeze 之前的 settle 只读判定（找到 → `published_remote`；缺失 → `remote_write_absent`、释放文章；
-ADR 0012 §3）。
+而不是调用方给的 kind；因此折叠或永久失败得到的是 **failed-unknown**（`failed` + 恢复标记）：它在选稿、freeze 复查与发送前的
+归属检查中继续持有快照的文章（R7 L4），由下一次该分类 freeze 之前的 settle 只读判定（找到 → `published_remote`；缺失且过了静默期
+——最近一次授权之后发布 lease 时长 + 1 h——→ `remote_write_absent`、释放文章；ADR 0012 §3）。清空候选的释放同时清空授权时刻。
+migration 0011 隔离的旧行（无记录路径）不由 settle 判定，只由运维 `publish-audit` 确认（R7 L2 / L3）。
 
 ### 3.3 一致性论证
 
@@ -180,7 +181,7 @@ count=0 静默，同一 run 内多次执行无害（codex W15-P4 复审补全）
 |---|---|---|
 | AiResult | 卡死 `pending` → `permanent_failed`；article 保持 `AiPending`（08 §5.2 不变） | `backfill --target ai`（新 prompt/model 版本行）。**注意**：此前"调高 `ai_max_attempts` 让卡死行复活"的隐性路径随终态化关闭 |
 | FeedEntry | 卡死 `pending_fetch` → `failed` | `backfill --target extract`（reset failed）。**改进**：今天的卡死行对 reset 不可见，转终态后可见可救 |
-| Publish | 卡死阶段态 → `failed`；后续同 key publish 报 `PublishConflict`（与既有永久失败语义一致，不是新型死路）。带候选的行 → failed-unknown（R6），文章继续被持有 | bump `render_version`（新 idempotency_key）或人工；failed-unknown 由该分类下一次 freeze 前的 settle 判定，settle 够不到的按 ADR 0012 §3 的守卫语句人工释放 |
+| Publish | 卡死阶段态 → `failed`；后续同 key publish 报 `PublishConflict`（与既有永久失败语义一致，不是新型死路）。带候选的行 → failed-unknown（R6），文章继续被持有 | bump `render_version`（新 idempotency_key）或人工；有记录写入的 failed-unknown 由该分类下一次 freeze 前的 settle 判定，旧行与 settle 够不到的行由运维 `publish-audit --found` / `--absent` 确认 |
 
 不受影响：AI-off 直通选稿（`NOT EXISTS` 任意 AI 行，与行状态无关）；`articles.state`
 派生规则；软终态不可回退。
