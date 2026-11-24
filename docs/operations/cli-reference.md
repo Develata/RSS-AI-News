@@ -22,7 +22,7 @@
 > **`--max-batches`** 不是全局 flag。仅 `ingest` / `ai-run` / `run` 三个子命令本地暴露
 > （F7-1 修复，详见 args.rs 注释）。
 
-## 子命令一览（14 个）
+## 子命令一览（15 个）
 
 | 子命令 | 一句话 | 详见 |
 |---|---|---|
@@ -40,6 +40,7 @@
 | `backfill --target=<T> [flags]` | 重做窗内业务（extract / ai） | [../acceptance-cases/commands/backfill.md](../acceptance-cases/commands/backfill.md) |
 | `reindex {--target=<T>\|--abort=<JOB_ID>} [--dry-run]` | 版本化规则升级 | [../acceptance-cases/commands/reindex.md](../acceptance-cases/commands/reindex.md) |
 | `rebuild-report {--publish-id <ID>\|--date <D>}` | 按 snapshot 重新渲染历史报告 | [../acceptance-cases/commands/rebuild-report.md](../acceptance-cases/commands/rebuild-report.md) |
+| `recent-entries [flags]` | 只读导出近期候选条目与订阅源健康度（供下游使用） | [../acceptance-cases/commands/recent-entries.md](../acceptance-cases/commands/recent-entries.md) |
 
 > 注：没有独立的 `extract` 子命令 —— 抓正文与抓 feed 合并在 `ingest` / `run` 中；离线重做走
 > `replay --kind=html`；批量重做走 `backfill --target=extract`。

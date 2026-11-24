@@ -172,7 +172,10 @@ docker run --rm --env-file .env \
    预检（回滚只能靠这份备份，CLI 没有 down 迁移）；再用上面的 compose 一次性 `migrate run`，之后 `migrate check` 应 exit 0。
    各步逐条执行，任一步失败即停。若仍报活动 reindex job，
    写者已停、新二进制又不能续跑它，只能用新二进制 `reindex --abort <id>` 中止后再 `migrate run`。
-6. **启动第 1 步核对过的镜像**：`docker compose -f docker-compose.scheduler.yml up -d`，再按需恢复宿主 cron。
+6. **从 v0.10.x 升级时，确认被隔离的旧发布记录**：用同一服务一次性运行
+   `rss-ai-news --config-dir /app/configs publish-audit`，按 [./troubleshooting.md](./troubleshooting.md) §升级 / 回滚清单
+   第 8 步逐条 `--found <ID>` / `--absent <ID>`。未确认的旧记录会一直占住其文章，与之重叠的升级前快照也停在发送前等待。
+7. **启动第 1 步核对过的镜像**：`docker compose -f docker-compose.scheduler.yml up -d`，再按需恢复宿主 cron。
 
 宿主 cron + 一次性容器的部署同理：先停宿主 cron 并等正在跑的容器退出，跑一次 `migrate run`，再恢复 cron。
 

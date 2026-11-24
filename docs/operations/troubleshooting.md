@@ -193,7 +193,18 @@ WHERE target_kind = 'article' AND target_id = ?;
 7. 只跑**一次**显式 `migrate run`（单进程）。SQLite 上 sqlx 0.9.1 的迁移锁是空操作，两个新版进程同时从旧 schema 启动会重做
    同一迁移（从 0007 升级时报 `duplicate column name: stage_attempt_count`）；旧版进程遇到新迁移则因未知版本失败。
    之后 `migrate check` 应 exit 0；若仍报活动 reindex job，只能用新二进制 `reindex --abort <id>` 中止后再迁移
-8. 启动第 1 步核对过的镜像（`docker compose ... up -d`），再恢复宿主 cron
+8. **处理被隔离的旧记录**（从 v0.10.x 升级时必做；ADR 0012 §3）。迁移 0011 会把旧版进入过远端阶段、却没有回执的发布记录
+   一律标成"结果未知"：旧版既不记录写到哪里，也不记录写了什么，这类记录的报告可能已经发到 GitHub。它们会一直占住快照里的文章，
+   与它们重叠的、升级前已冻结的新快照也会停在发送前等待；自动核对不会替它们做决定。用同一服务跑
+   `rss-ai-news --config-dir /app/configs publish-audit`，它列出每条记录、当前配置下的报告路径，以及只读取回的 GitHub 证据
+   （该路径在 HEAD 上是否存在、最近触及该路径的提交）。逐条判断后确认：
+   - 报告已在 GitHub 上：`publish-audit --found <ID>`（路径不是当前配置算出的那个时加 `--path <P>`），记录转为 `published_remote`，
+     仍待发布的文章记为已发布；
+   - 报告不在：`publish-audit --absent <ID>`，文章回到选稿池，进入下一份日报。
+
+   只有文章仍在选稿窗口内的记录会影响后续日报，优先处理这些；拿不准时先不确认，代价只是这些文章暂缓发布，不会重复发布。
+   列表为空即可跳过这一步
+9. 启动第 1 步核对过的镜像（`docker compose ... up -d`），再恢复宿主 cron
 
 回滚（仅 minor patch 间）：**回滚就是恢复升级前的备份**（第 5 步）。CLI 没有 down 迁移（`migrate` 只有 `run` / `check`），
 而旧版二进制拒绝含有它不认识的迁移版本的库：写命令打开库时 sqlx 报版本缺失，只读命令报迁移历史不一致。所以只换回旧镜像不行。

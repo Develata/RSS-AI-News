@@ -335,12 +335,17 @@ workflow 发布 GHCR images 并创建 GitHub Release（自 github-release job �
 
 ## 镜像版本提升
 
-部署侧：
+部署侧：完整的升级清单与回滚步骤以 [troubleshooting.md §升级 / 回滚清单](./troubleshooting.md#升级--回滚清单) 为准，
+下面只给命令骨架。**逐条执行，任何一步失败就停下**，不要整段粘贴（前一条失败后后面照样会跑）；写成脚本时以 `set -e` 开头，
+并按清单第 6 步用 `if` 包住可能正常非零退出的 `migrate check`。
 
 ```bash
-# 1. 在 .env 里把 RSS_AI_NEWS_VERSION 改成新版本（compose 对版本、挂载、网络只有这一处选择）
+# 1. 在 .env 里把 RSS_AI_NEWS_VERSION 改成新版本（compose 对版本、挂载、网络只有这一处选择）。
+#    宿主 shell 里 export 过的 RSS_AI_NEWS_VERSION 会盖过 .env，下一条显示的才是实际生效的镜像
+docker compose -f docker-compose.scheduler.yml config --images
 # 2. 拉新版
 docker compose -f docker-compose.scheduler.yml pull
+# 2a. 核对实际挂载的 crontab（清单第 2 步）：多分类的每日推送必须是 publish-all，单分类写 --category <KEY> publish
 
 # 3. 停 scheduler：迁移窗口内 cron 不再触发旧二进制（旧二进制遇到它不认识的已应用迁移会拒绝运行，
 #    正在跑的旧 run 也不应与迁移并发），与 troubleshooting.md 的升级清单一致。supercronic 收到 SIGTERM 后不再调度、
@@ -348,12 +353,23 @@ docker compose -f docker-compose.scheduler.yml pull
 #    `stop -t <秒>` 给足时间；`stop` 返回成功后再迁移
 docker compose -f docker-compose.scheduler.yml stop rss-ai-news-scheduler
 
-# 4. 若有 schema 变化，用同一服务一次性 migrate；entrypoint 换成 CLI，版本与随后启动的 scheduler 相同
+# 4. 备份数据库（回滚只能靠它；清单第 5 步）：SQLite 复制库文件及 -wal/-shm，PostgreSQL 用 pg_dump
+
+# 5. 预检，再用同一服务一次性 migrate；entrypoint 换成 CLI，版本与随后启动的 scheduler 相同。
+#    migrate check：exit 0 = 无待应用迁移，跳过 migrate run；migrate_check_pending = 继续；其它错误停下（清单第 6 步）
+docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
+  --entrypoint /usr/local/bin/rss-ai-news \
+  rss-ai-news-scheduler --config-dir /app/configs migrate check
 docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
   --entrypoint /usr/local/bin/rss-ai-news \
   rss-ai-news-scheduler --config-dir /app/configs migrate run
 
-# 5. 以新版启动 scheduler
+# 6. 从 v0.10.x 升级时：列出迁移 0011 隔离的旧发布记录，逐条用 --found <ID> / --absent <ID> 确认（清单第 8 步）
+docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
+  --entrypoint /usr/local/bin/rss-ai-news \
+  rss-ai-news-scheduler --config-dir /app/configs publish-audit
+
+# 7. 以新版启动 scheduler
 docker compose -f docker-compose.scheduler.yml up -d --force-recreate
 ```
 

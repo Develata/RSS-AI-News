@@ -897,7 +897,7 @@ rss-ai-news --config-dir configs validate-config
 - production graph：12 个 library crates + 1 个 single-shot binary；SQLite / PostgreSQL 双方言。
 - typed-decision（Jev / Laya，ADR 0010 / 0011）：默认关闭；启用后由独立的 `decision-run` 子命令对近期文章提问，只把答案写入 `decision_results`，不影响 ingest / ai-run / publish，也不在 `run` 中（需单独调度）。
 - extract：可重试失败（超时 / 5xx / 连接失败）按 10 / 20 / 40 / 80 min（上限 2 h）冷却后重试，不再中止整轮；同一 run 不重试已失败的条目。
-- CLI：14 个顶层子命令；阶段失败经 summary 反映到退出码（JSON 恰好一个文档）；`run` / `ai-run` 逐分类执行 AI。
+- CLI：15 个顶层子命令；阶段失败经 summary 反映到退出码（JSON 恰好一个文档）；`run` / `ai-run` 逐分类执行 AI。
 - config：`validate-config` 对保留字段、缺 `{body_text}` / `{title}` 的分类 prompt 输出非致命 warning；分类未写 prompt 时使用含占位符的内置默认模板。
 - development tooling：独立 Rust acceptance matrix，覆盖 6 lanes、local/full profiles 与 JSON evidence；step 有界输出与超时。
 - CI：`test`（static + workspace lanes）、`test-pg`（postgres + sqlite + release lanes，共用一次 release build）与 Docker job；3 个并行。

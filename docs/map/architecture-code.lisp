@@ -36,7 +36,7 @@
       :notes "解析 clap Cli + 全局 flag + 子命令分派；持有 WorkerGuard 到进程结束。")
 
 (node :id cli-commands
-      :label "14 个子命令模块"
+      :label "15 个子命令模块"
       :layer instruction-interface
       :crate cli
       :path "crates/cli/src/commands/"
@@ -44,7 +44,7 @@
       :state active
       :notes "ai_run / backfill / decision_run / doctor / ingest / migrate / publish / publish_all /
               rebuild_report / reindex / replay / run / validate_config / recent_entries
-              （14 个 command .rs，加 mod.rs 共 15 个文件）。decision_run 不在 run 中（ADR 0011）。
+              （15 个 command .rs，加 mod.rs 共 16 个文件）。decision_run 不在 run 中（ADR 0011）。
               对应 acceptance-cases/commands/*.md。")
 
 ;; ====================================================================
