@@ -211,7 +211,7 @@ impl PublishFlow {
                     owner,
                     &message,
                     error.error_kind(),
-                    // R6-stage2: candidates are kept; a non-empty set makes
+                    // R6: candidates are kept; a non-empty set makes
                     // the record failed-unknown (final-kind rule).
                     rss_ai_news_storage::UnverifiedWriteUpdate::Keep,
                     now,

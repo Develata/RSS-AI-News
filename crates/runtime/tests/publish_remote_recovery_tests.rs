@@ -254,11 +254,12 @@ impl PublishTarget for Recording {
         self.inner.receipt_target(path)
     }
 
-    async fn find_remote_blob(
+    async fn find_remote_blobs(
         &self,
-        blob: &RemoteBlob,
-    ) -> Result<Option<PublishedArtifact>, PublishError> {
-        self.inner.find_remote_blob(blob).await
+        path: &str,
+        candidates: &[String],
+    ) -> Result<Option<(PublishedArtifact, String)>, PublishError> {
+        self.inner.find_remote_blobs(path, candidates).await
     }
 }
 
@@ -587,22 +588,29 @@ impl PublishTarget for ScriptedTarget {
         Some(format!("github://owner/repo/main/{path}"))
     }
 
-    /// Answers for a recorded write like `find_published` does for a
-    /// report, by path name — but only an exact [`SCRIPTED_BLOB`] lands.
-    async fn find_remote_blob(
+    /// Answers for recorded writes like `find_published` does for a
+    /// report, by path name — but only a candidate set holding
+    /// [`SCRIPTED_BLOB`] lands.
+    async fn find_remote_blobs(
         &self,
-        blob: &RemoteBlob,
-    ) -> Result<Option<PublishedArtifact>, PublishError> {
-        let path = blob.path.to_lowercase();
-        if self.failing.iter().any(|name| path.contains(name)) {
+        path: &str,
+        candidates: &[String],
+    ) -> Result<Option<(PublishedArtifact, String)>, PublishError> {
+        let folded = path.to_lowercase();
+        if self.failing.iter().any(|name| folded.contains(name)) {
             return Err(PublishError::api(503, "unavailable"));
         }
-        if self.landed.iter().any(|name| path.contains(name)) && blob.blob_sha == SCRIPTED_BLOB {
-            return Ok(Some(PublishedArtifact {
-                local_path: None,
-                commit_sha: Some("landed-commit".to_string()),
-                remote_target: self.receipt_target(&blob.path),
-            }));
+        if self.landed.iter().any(|name| folded.contains(name))
+            && candidates.iter().any(|blob| blob == SCRIPTED_BLOB)
+        {
+            return Ok(Some((
+                PublishedArtifact {
+                    local_path: None,
+                    commit_sha: Some("landed-commit".to_string()),
+                    remote_target: self.receipt_target(path),
+                },
+                SCRIPTED_BLOB.to_string(),
+            )));
         }
         Ok(None)
     }
@@ -809,9 +817,13 @@ struct UnrecordedReceipts {
     inner: rss_ai_news_storage::PublishRecordRepo,
     failures: AtomicUsize,
     error: fn() -> StorageError,
-    /// Recording this record's write reports a lost lease (another worker
-    /// took it over between the claim and the gate).
-    lose_lease_of: Option<i64>,
+    /// Another worker takes this record over right before the send
+    /// authorisation (its lease owner changes), which then finds the lease
+    /// lost.
+    lose_lease_of: Option<(SqlitePool, i64)>,
+    /// R5: the send authorisation commits, then its outcome is lost (a
+    /// storage error is returned).
+    fail_after_authorize: bool,
 }
 
 impl UnrecordedReceipts {
@@ -821,6 +833,17 @@ impl UnrecordedReceipts {
             failures: AtomicUsize::new(failures),
             error,
             lose_lease_of: None,
+            fail_after_authorize: false,
+        })
+    }
+
+    fn failing_after_authorize(pool: &SqlitePool) -> Arc<Self> {
+        Arc::new(Self {
+            inner: rss_ai_news_storage::PublishRecordRepo::new(pool.clone()),
+            failures: AtomicUsize::new(0),
+            error: db_unavailable,
+            lose_lease_of: None,
+            fail_after_authorize: true,
         })
     }
 
@@ -829,7 +852,8 @@ impl UnrecordedReceipts {
             inner: rss_ai_news_storage::PublishRecordRepo::new(pool.clone()),
             failures: AtomicUsize::new(0),
             error: db_unavailable,
-            lose_lease_of: Some(id),
+            lose_lease_of: Some((pool.clone(), id)),
+            fail_after_authorize: false,
         })
     }
 }
@@ -1022,21 +1046,31 @@ impl PublishRecordRepository for UnrecordedReceipts {
             .release_permanent_failure(id, owner, error, kind, unverified_write, now)
             .await
     }
-    // R6-stage2: the double's lost lease moved from `record_remote_write` to
-    // the send authorisation that replaces it.
     async fn authorize_remote_write(
         &self,
         owner: &str,
         members: &[WriteAuthorization<'_>],
         now: OffsetDateTime,
     ) -> Result<AuthorizeOutcome, StorageError> {
-        if members
-            .iter()
-            .any(|member| self.lose_lease_of == Some(member.id))
+        if let Some((pool, id)) = &self.lose_lease_of
+            && members.iter().any(|member| member.id == *id)
         {
-            return Ok(AuthorizeOutcome::LeaseLost);
+            sqlx::query("UPDATE publish_records SET lease_owner = 'another-worker' WHERE id = ?")
+                .bind(id)
+                .execute(pool)
+                .await
+                .unwrap();
         }
-        self.inner.authorize_remote_write(owner, members, now).await
+        let outcome = self
+            .inner
+            .authorize_remote_write(owner, members, now)
+            .await?;
+        if self.fail_after_authorize {
+            return Err(StorageError::Unavailable(
+                "injected: authorization committed, outcome lost".to_string(),
+            ));
+        }
+        Ok(outcome)
     }
     async fn find_remote_destination_holder(
         &self,
@@ -2155,8 +2189,8 @@ async fn mount_absent_contents(server: &MockServer) {
 }
 
 /// The real target, except that another worker takes the record over (its
-/// lease owner changes) after the gate recorded the write and before the
-/// target's own reads — the reviewer's takeover window.
+/// lease owner changes) after the read-only gate and before the target's own
+/// reads — the reviewer's takeover window.
 struct TakenOverBeforeWrite {
     inner: Arc<Recording>,
     pool: SqlitePool,
@@ -2195,10 +2229,10 @@ impl PublishTarget for TakenOverBeforeWrite {
     }
 }
 
-/// R5-9: the lease moved to another worker between the gate and the PUT
-/// (e.g. this worker's clock ran behind the one that reclaimed it). The owner
-/// check right before the PUT stops it: no PUT, and nothing of the record —
-/// now the other worker's — is released.
+/// R5-9 / R6: the lease moved to another worker between the gate and the PUT
+/// (e.g. this worker's clock ran behind the one that reclaimed it). The send
+/// authorisation right before the PUT stops it: no PUT, nothing recorded and
+/// nothing of the record — now the other worker's — released.
 #[tokio::test]
 async fn takeover_after_the_gate_sends_no_put() {
     let (_dir, pool) = make_test_pool().await;
@@ -2234,16 +2268,22 @@ async fn takeover_after_the_gate_sends_no_put() {
     let (state, _, _, kind, lease) = record_row(&pool, id).await;
     assert_eq!(
         (state.as_str(), kind.as_deref(), lease.as_deref()),
-        ("stored_local", Some(UNVERIFIED), Some("another-worker")),
-        "left to the worker that holds it, with the write it recorded"
+        ("stored_local", None, Some("another-worker")),
+        "left to the worker that holds it; the gate wrote nothing"
+    );
+    assert_eq!(
+        recorded_write(&pool, id).await,
+        (None, None),
+        "the refused authorisation added no candidate"
     );
 }
 
-/// R5-9, first line: one member of a batch is found taken over at its gate;
-/// the batch is one claim, so nothing is sent for any member and the members
+/// R5-9 / R6: one member of a batch is taken over right before the send
+/// authorisation; the batch is one authorisation, so nothing is sent for any
+/// member, the member another worker holds is left alone, and the members
 /// still held are released unsent (refunded, nothing recorded).
 #[tokio::test]
-async fn batch_member_taken_over_at_its_gate_sends_nothing() {
+async fn batch_member_taken_over_before_the_write_sends_nothing() {
     let (_dir, pool) = make_test_pool().await;
     let kept = seed_stored_local(&pool).await;
     let lost = seed_stored_local(&pool).await;
@@ -2271,12 +2311,16 @@ async fn batch_member_taken_over_at_its_gate_sends_nothing() {
             .status
             .clone()
     };
-    assert_eq!(status(lost), PublishRemoteStatus::Conflicted);
-    assert!(
-        matches!(&status(kept), PublishRemoteStatus::Failed { error_kind } if error_kind == "write_not_confirmed"),
-        "{:?}",
-        status(kept)
-    );
+    for id in [kept, lost] {
+        assert!(
+            matches!(&status(id), PublishRemoteStatus::Failed { error_kind } if error_kind == "write_not_confirmed"),
+            "{:?}",
+            status(id)
+        );
+    }
+    let (_, _, _, _, lease) = record_row(&pool, lost).await;
+    assert_eq!(lease.as_deref(), Some("another-worker"), "left alone");
+    assert_eq!(recorded_write(&pool, lost).await, (None, None));
     assert_eq!(target.batches.load(Ordering::SeqCst), 0);
     assert_eq!(target.written.load(Ordering::SeqCst), 0);
     let (state, attempts, stage, _, lease) = record_row(&pool, kept).await;
@@ -2324,4 +2368,883 @@ async fn failure_before_the_put_leaves_no_recovery_mark() {
         (None, None),
         "nothing in flight"
     );
+}
+// === R6: the candidate set, authorised at the send ===
+
+/// `dest/<category>.md`, blob `stalled-blob`; finds no earlier write, and
+/// its post-timeout check fails. Its write never returns: before asking the
+/// guard (`confirm: false`) or right after the guard authorised it
+/// (`confirm: true`).
+struct StallsAtWrite {
+    confirm: bool,
+}
+
+const STALLED_BLOB: &str = "stalled-blob";
+
+#[async_trait]
+impl PublishTarget for StallsAtWrite {
+    async fn publish(&self, _report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
+        std::future::pending().await
+    }
+
+    async fn publish_guarded(
+        &self,
+        _report: &RenderedReport,
+        guard: &dyn WriteGuard,
+    ) -> Result<PublishedArtifact, PublishError> {
+        if self.confirm {
+            guard.confirm().await?;
+        }
+        std::future::pending().await
+    }
+
+    async fn publish_many_guarded(
+        &self,
+        _reports: &[RenderedReport],
+        guard: &dyn WriteGuard,
+    ) -> Result<PublishedBatchArtifact, PublishError> {
+        if self.confirm {
+            guard.confirm().await?;
+        }
+        std::future::pending().await
+    }
+
+    async fn find_published(
+        &self,
+        _reports: &[RenderedReport],
+    ) -> Result<Option<PublishedBatchArtifact>, PublishError> {
+        Err(PublishError::api(503, "unavailable"))
+    }
+
+    fn remote_blob(&self, report: &RenderedReport) -> Option<RemoteBlob> {
+        Some(RemoteBlob {
+            path: format!("dest/{}.md", report.category_key),
+            blob_sha: STALLED_BLOB.to_string(),
+        })
+    }
+
+    fn receipt_target(&self, path: &str) -> Option<String> {
+        Some(format!("github://owner/repo/main/{path}"))
+    }
+
+    async fn find_remote_blobs(
+        &self,
+        _path: &str,
+        _candidates: &[String],
+    ) -> Result<Option<(PublishedArtifact, String)>, PublishError> {
+        Ok(None)
+    }
+}
+
+/// A flow over `target` with `repo` (the real one by default), a stage
+/// budget of `max_attempts` and a publish lease of `lease_seconds`.
+fn flow_for(
+    pool: &SqlitePool,
+    target: Arc<dyn PublishTarget>,
+    repo: Option<Arc<dyn PublishRecordRepository>>,
+    max_attempts: u32,
+    lease_seconds: u64,
+) -> PublishFlow {
+    let mut app = app_config(RetentionPolicy::Always, 1);
+    app.retry.publish_max_attempts = max_attempts;
+    app.lease.publish_duration_seconds = lease_seconds;
+    let mut deps = publish_deps(
+        pool.clone(),
+        Arc::new(app),
+        Arc::new(LocalFsTarget::new(std::env::temp_dir())),
+        Some(target),
+    );
+    if let Some(repo) = repo {
+        deps.publish_record_repo = repo;
+    }
+    PublishFlow::new(Arc::new(deps))
+}
+
+fn failed_with(status: &PublishRemoteStatus, kind: &str) -> bool {
+    matches!(status, PublishRemoteStatus::Failed { error_kind } if error_kind == kind)
+}
+
+/// R2: the write stalls before the guard is asked, so nothing was
+/// authorised: the timeout is not verified (a failing verification must not
+/// mark a record that sent nothing). Fresh → the plain timeout, no mark, no
+/// candidates; recovering → its candidates of claim, unchanged.
+#[tokio::test]
+async fn timeout_before_the_authorisation_is_unsent() {
+    let (_dir, pool) = make_test_pool().await;
+    let fresh = seed_stored_local(&pool).await;
+    let recovering = seed_stored_local(&pool).await;
+    set_category(&pool, recovering, "reccat").await;
+    record_unverified_write(&pool, recovering, "dest/reccat.md", "earlier-blob").await;
+    let flow = flow_for(
+        &pool,
+        Arc::new(StallsAtWrite { confirm: false }),
+        None,
+        3,
+        1,
+    );
+
+    for id in [fresh, recovering] {
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            flow.publish_remote_record(id, remote_opts()),
+        )
+        .await
+        .expect("bounded by the lease");
+        assert!(
+            failed_with(&outcome.status, "remote_timeout"),
+            "{:?}",
+            outcome.status
+        );
+    }
+    let (state, _, _, kind, lease) = record_row(&pool, fresh).await;
+    assert_eq!(
+        (state.as_str(), kind.as_deref(), lease),
+        ("stored_local", Some("remote_timeout"), None),
+        "fresh: no mark"
+    );
+    assert_eq!(recorded_write(&pool, fresh).await, (None, None));
+    let (_, _, _, kind, _) = record_row(&pool, recovering).await;
+    assert_eq!(kind.as_deref(), Some(UNVERIFIED));
+    assert_eq!(
+        recorded_write(&pool, recovering).await,
+        (
+            Some("dest/reccat.md".to_string()),
+            Some("earlier-blob".to_string())
+        ),
+        "recovering: C == C0"
+    );
+}
+
+/// R2, batch exit: the batch's write stalls before the guard is asked; the
+/// members are released unsent, without a verification.
+#[tokio::test]
+async fn batch_timeout_before_the_authorisation_is_unsent() {
+    let (_dir, pool) = make_test_pool().await;
+    let first = seed_stored_local(&pool).await;
+    let second = seed_stored_local(&pool).await;
+    set_category(&pool, first, "firstcat").await;
+    set_category(&pool, second, "secondcat").await;
+    let flow = flow_for(
+        &pool,
+        Arc::new(StallsAtWrite { confirm: false }),
+        None,
+        3,
+        1,
+    );
+
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        flow.publish_remote_batch(PublishRemoteBatchOptions {
+            items: vec![batch_item(first, "First"), batch_item(second, "Second")],
+        }),
+    )
+    .await
+    .expect("bounded by the lease");
+
+    for item in &outcome.items {
+        assert!(
+            failed_with(&item.status, "remote_timeout"),
+            "{:?}",
+            item.status
+        );
+        let (_, _, _, kind, _) = record_row(&pool, item.publish_record_id).await;
+        assert_eq!(kind.as_deref(), Some("remote_timeout"));
+        assert_eq!(
+            recorded_write(&pool, item.publish_record_id).await,
+            (None, None)
+        );
+    }
+}
+
+/// R4: the process dies during the write. Before the authorisation, a
+/// takeover claim sees exactly the candidates of claim; after it, those
+/// plus this attempt's blob.
+#[tokio::test]
+async fn crash_around_the_authorisation_leaves_exactly_the_authorised_candidates() {
+    for (confirm, recovering) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (_dir, pool) = make_test_pool().await;
+        let id = seed_stored_local(&pool).await;
+        if recovering {
+            record_unverified_write(&pool, id, "dest/ai.md", "earlier-blob").await;
+        }
+        let flow = flow_for(&pool, Arc::new(StallsAtWrite { confirm }), None, 5, 30);
+        let crashed = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            flow.publish_remote_record(id, remote_opts()),
+        )
+        .await;
+        assert!(crashed.is_err(), "the attempt never finished");
+
+        expire_leases(&pool).await;
+        let now = OffsetDateTime::now_utc();
+        let taken = rss_ai_news_storage::PublishRecordRepo::new(pool.clone())
+            .claim_local_for_remote_publish_by_ids(
+                &ClaimRequest {
+                    owner: "takeover".to_string(),
+                    now,
+                    lease_expires_at: now + time::Duration::seconds(30),
+                    batch_size: 1,
+                    max_attempts: 5,
+                },
+                &[id],
+            )
+            .await
+            .unwrap();
+        assert_eq!(taken.len(), 1);
+        let mut expected = Vec::new();
+        if recovering {
+            expected.push("earlier-blob".to_string());
+        }
+        if confirm {
+            expected.push(STALLED_BLOB.to_string());
+        }
+        assert_eq!(
+            taken[0].unverified_candidates(),
+            expected,
+            "confirm={confirm} recovering={recovering}"
+        );
+        if confirm || recovering {
+            assert_eq!(taken[0].last_error_kind.as_deref(), Some(UNVERIFIED));
+            assert_eq!(
+                taken[0].unverified_write_path.as_deref(),
+                Some("dest/ai.md")
+            );
+        }
+    }
+}
+
+/// R5: the authorisation commits, then its outcome is lost (a storage
+/// error). Nothing is sent. Fresh → its committed blob is cleared; recovering
+/// → its candidates are kept (here with the committed one) and the record
+/// recovers on the next run.
+#[tokio::test]
+async fn storage_error_at_the_authorisation_is_unsent() {
+    // Fresh.
+    let (_dir, pool) = make_test_pool().await;
+    let id = seed_stored_local(&pool).await;
+    let server = MockServer::start().await;
+    mount_absent_contents(&server).await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "content": { "sha": "file-sha" },
+            "commit": { "sha": "never" }
+        })))
+        .mount(&server)
+        .await;
+    let failing = UnrecordedReceipts::failing_after_authorize(&pool);
+    let outcome = flow_for(&pool, Recording::new(&server.uri()), Some(failing), 3, 30)
+        .publish_remote_record(id, remote_opts())
+        .await;
+    assert!(
+        failed_with(&outcome.status, "write_not_confirmed"),
+        "{:?}",
+        outcome.status
+    );
+    assert_eq!(
+        non_get_requests(&server).await,
+        Vec::<String>::new(),
+        "no PUT"
+    );
+    assert_eq!(recorded_write(&pool, id).await, (None, None), "cleared");
+    let (state, attempts, stage, kind, lease) = record_row(&pool, id).await;
+    assert_eq!(
+        (state.as_str(), attempts, stage, kind.as_deref(), lease),
+        ("stored_local", 0, 0, Some("write_not_confirmed"), None),
+        "unsent: refunded, no mark"
+    );
+
+    // Recovering: C0 = {A}; this attempt renders B.
+    let (_dir, pool) = make_test_pool().await;
+    let id = seed_stored_local(&pool).await;
+    let server = MockServer::start().await;
+    let target = Recording::new(&server.uri());
+    first_attempt_left_unverified(&server, &github_flow(pool.clone(), target.clone()), id).await;
+    let (recorded_at, claimed) = recorded_write(&pool, id).await;
+    let (recorded_at, earlier) = (recorded_at.unwrap(), claimed.unwrap());
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/git/ref/heads/main"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "object": { "sha": "head-without-report" }
+        })))
+        .mount(&server)
+        .await;
+    mount_absent_contents(&server).await;
+    let failing = UnrecordedReceipts::failing_after_authorize(&pool);
+    let outcome = flow_for(&pool, target.clone(), Some(failing), 3, 30)
+        .publish_remote_record(id, retitled_opts())
+        .await;
+    assert!(
+        failed_with(&outcome.status, "write_not_confirmed"),
+        "{:?}",
+        outcome.status
+    );
+    assert_eq!(
+        non_get_requests(&server).await,
+        Vec::<String>::new(),
+        "no PUT"
+    );
+    let written = target.last_blob_sha();
+    assert_ne!(written, earlier);
+    assert_eq!(
+        recorded_write(&pool, id).await,
+        (
+            Some(recorded_at.clone()),
+            Some(format!("{earlier},{written}"))
+        ),
+        "C0 kept; the committed blob is an extra, unsent candidate"
+    );
+    assert_kept_and_refunded(&pool, id).await;
+
+    // Still recoverable: the earlier write lands late and is recorded.
+    server.reset().await;
+    mount_head_holding_only_at(&server, &recorded_at, earlier).await;
+    let landed = github_flow(pool.clone(), target)
+        .publish_remote_record(id, retitled_opts())
+        .await;
+    assert_published_without_a_write(&server, &pool, id, &landed).await;
+}
+
+/// R6: the record holds C = {A, B}; HEAD holds A (an earlier request landed
+/// late, after a later one was authorised). The recovery finds A among the
+/// candidates and records A's receipt at the recorded path, without a write.
+#[tokio::test]
+async fn an_earlier_candidate_that_lands_late_settles_the_record() {
+    let (_dir, pool) = make_test_pool().await;
+    let id = seed_stored_local(&pool).await;
+    let server = MockServer::start().await;
+    let target = Recording::new(&server.uri());
+    first_attempt_left_unverified(&server, &github_flow(pool.clone(), target.clone()), id).await;
+    let (path, earlier) = recorded_write(&pool, id).await;
+    let (path, earlier) = (path.unwrap(), earlier.unwrap());
+    sqlx::query(
+        "UPDATE publish_records SET unverified_write_blob_shas = \
+         unverified_write_blob_shas || ',later-blob' WHERE id = ?",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    server.reset().await;
+    mount_head_holding_only_at(&server, &path, earlier).await;
+    let outcome = github_flow(pool.clone(), target)
+        .publish_remote_record(id, retitled_opts())
+        .await;
+
+    assert_eq!(
+        outcome.remote_target,
+        Some(format!("github://owner/repo/main/{path}"))
+    );
+    assert_published_without_a_write(&server, &pool, id, &outcome).await;
+    assert_eq!(recorded_write(&pool, id).await, (None, None));
+}
+
+/// R6: a recovering record's PUT is refused for good (401) with candidates
+/// still unsettled: it ends failed-unknown — `failed`, marked, C0 kept (its
+/// own refused blob removed) — and its articles stay out of the next freeze's
+/// selection until the settle decides.
+#[tokio::test]
+async fn permanent_failure_with_candidates_is_failed_unknown_and_keeps_its_articles() {
+    use rss_ai_news_storage::{PublishItemRepo, PublishItemRepository};
+    let (_dir, pool) = make_test_pool().await;
+    let id = seed_stored_local(&pool).await;
+    let server = MockServer::start().await;
+    let target = Recording::new(&server.uri());
+    first_attempt_left_unverified(&server, &github_flow(pool.clone(), target.clone()), id).await;
+    let claimed = recorded_write(&pool, id).await;
+
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/git/ref/heads/main"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "object": { "sha": "head-without-report" }
+        })))
+        .mount(&server)
+        .await;
+    mount_absent_contents(&server).await;
+    Mock::given(method("PUT"))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .set_body_json(serde_json::json!({"message": "Bad credentials"})),
+        )
+        .mount(&server)
+        .await;
+    let outcome = flow_for(&pool, target, None, 3, 30)
+        .publish_remote_record(id, retitled_opts())
+        .await;
+
+    assert!(
+        failed_with(&outcome.status, "github_auth_failed"),
+        "{:?}",
+        outcome.status
+    );
+    assert_eq!(non_get_requests(&server).await.len(), 1, "the one PUT");
+    let (state, _, _, kind, _) = record_row(&pool, id).await;
+    assert_eq!(
+        (state.as_str(), kind.as_deref()),
+        ("failed", Some(UNVERIFIED))
+    );
+    assert_eq!(recorded_write(&pool, id).await, claimed, "C0, B removed");
+    let articles: Vec<i64> =
+        sqlx::query_scalar("SELECT article_id FROM publish_items WHERE publish_record_id = ?")
+            .bind(id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let selected = PublishItemRepo::new(pool.clone())
+        .select_ai_path_candidates(
+            "ai",
+            0,
+            OffsetDateTime::UNIX_EPOCH,
+            OffsetDateTime::now_utc() + time::Duration::days(365),
+            std::num::NonZeroU32::new(50).unwrap(),
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.article_id)
+        .collect::<Vec<_>>();
+    assert!(
+        articles.iter().all(|article| !selected.contains(article)),
+        "{articles:?} must not be selectable: {selected:?}"
+    );
+}
+
+/// R6: the single-report path's one authorised PUT is refused outright
+/// (409). Fresh → its blob is removed again: the real kind, no candidates.
+/// Recovering with another blob → that blob removed, C0 kept with the mark.
+#[tokio::test]
+async fn refused_single_put_removes_its_own_blob() {
+    // Fresh.
+    let (_dir, pool) = make_test_pool().await;
+    let id = seed_stored_local(&pool).await;
+    let server = MockServer::start().await;
+    mount_absent_contents(&server).await;
+    Mock::given(method("PUT"))
+        .respond_with(
+            ResponseTemplate::new(409).set_body_json(serde_json::json!({"message": "Conflict"})),
+        )
+        .mount(&server)
+        .await;
+    let outcome = flow_for(&pool, Recording::new(&server.uri()), None, 3, 30)
+        .publish_remote_record(id, remote_opts())
+        .await;
+    assert!(
+        failed_with(&outcome.status, "github_api_error"),
+        "{:?}",
+        outcome.status
+    );
+    assert_eq!(non_get_requests(&server).await.len(), 1);
+    let (state, _, stage, kind, _) = record_row(&pool, id).await;
+    assert_eq!(
+        (state.as_str(), stage, kind.as_deref()),
+        ("stored_local", 1, Some("github_api_error")),
+        "charged, the real kind"
+    );
+    assert_eq!(recorded_write(&pool, id).await, (None, None));
+
+    // Recovering, this attempt's blob not in C0.
+    let (_dir, pool) = make_test_pool().await;
+    let id = seed_stored_local(&pool).await;
+    let server = MockServer::start().await;
+    let target = Recording::new(&server.uri());
+    first_attempt_left_unverified(&server, &github_flow(pool.clone(), target.clone()), id).await;
+    let claimed = recorded_write(&pool, id).await;
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/git/ref/heads/main"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "object": { "sha": "head-without-report" }
+        })))
+        .mount(&server)
+        .await;
+    mount_absent_contents(&server).await;
+    Mock::given(method("PUT"))
+        .respond_with(
+            ResponseTemplate::new(409).set_body_json(serde_json::json!({"message": "Conflict"})),
+        )
+        .mount(&server)
+        .await;
+    let outcome = flow_for(&pool, target, None, 3, 30)
+        .publish_remote_record(id, retitled_opts())
+        .await;
+    assert!(
+        failed_with(&outcome.status, "github_api_error"),
+        "{:?}",
+        outcome.status
+    );
+    let (_, _, _, kind, _) = record_row(&pool, id).await;
+    assert_eq!(kind.as_deref(), Some(UNVERIFIED));
+    assert_eq!(recorded_write(&pool, id).await, claimed, "C0 kept");
+}
+
+/// R6 / R3: a batch's first PATCH is refused (422 non-fast-forward) and
+/// the rebuild's HEAD read fails (503). Exactly one PATCH was sent, the
+/// batch was authorised: every member keeps its blob (a batch never
+/// removes) — the recovering one next to its candidate of claim, the fresh
+/// one its own (the documented conservative outcome).
+#[tokio::test]
+async fn refused_batch_patch_then_failed_rebuild_keeps_every_candidate() {
+    let (_dir, pool) = make_test_pool().await;
+    let recovering = seed_stored_local(&pool).await;
+    let fresh = seed_stored_local(&pool).await;
+    set_category(&pool, fresh, "freshcat").await;
+    let server = MockServer::start().await;
+    let target = Recording::new(&server.uri());
+    first_attempt_left_unverified(
+        &server,
+        &github_flow(pool.clone(), target.clone()),
+        recovering,
+    )
+    .await;
+    let (recorded_at, earlier) = recorded_write(&pool, recovering).await;
+    let earlier = earlier.unwrap();
+
+    server.reset().await;
+    // The recovery check and the batch's first HEAD read succeed; the
+    // rebuild's HEAD read fails.
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/git/ref/heads/main"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "object": { "sha": "head" }
+        })))
+        .up_to_n_times(2)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/git/ref/heads/main"))
+        .respond_with(
+            ResponseTemplate::new(503).set_body_json(serde_json::json!({"message": "unavailable"})),
+        )
+        .with_priority(5)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/git/commits/head"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"tree": {"sha": "tree"}})),
+        )
+        .mount(&server)
+        .await;
+    mount_absent_contents(&server).await;
+    Mock::given(method("POST"))
+        .and(path_regex("^/repos/owner/repo/git/(trees|commits)$"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"sha": "new"})))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .respond_with(
+            ResponseTemplate::new(422)
+                .set_body_json(serde_json::json!({"message": "Update is not a fast forward"})),
+        )
+        .mount(&server)
+        .await;
+    let outcome = github_flow(pool.clone(), target.clone())
+        .publish_remote_batch(PublishRemoteBatchOptions {
+            items: vec![
+                batch_item(recovering, "Recovering"),
+                batch_item(fresh, "Fresh"),
+            ],
+        })
+        .await;
+
+    let patches = non_get_requests(&server)
+        .await
+        .into_iter()
+        .filter(|request| request.starts_with("PATCH"))
+        .count();
+    assert_eq!(patches, 1, "exactly one PATCH");
+    for item in &outcome.items {
+        assert!(
+            failed_with(&item.status, "github_api_error"),
+            "{:?}",
+            item.status
+        );
+        let (_, _, _, kind, _) = record_row(&pool, item.publish_record_id).await;
+        assert_eq!(
+            kind.as_deref(),
+            Some(UNVERIFIED),
+            "{}",
+            item.publish_record_id
+        );
+    }
+    let (kept_path, kept) = recorded_write(&pool, recovering).await;
+    assert_eq!(kept_path, recorded_at);
+    let kept = kept.unwrap();
+    assert!(
+        kept.starts_with(&format!("{earlier},")),
+        "C0 kept, this batch's blob added: {kept}"
+    );
+    let (fresh_path, fresh_kept) = recorded_write(&pool, fresh).await;
+    assert!(
+        fresh_path
+            .as_deref()
+            .is_some_and(|path| path.to_lowercase().contains("freshcat")),
+        "{fresh_path:?} {fresh_kept:?}"
+    );
+    assert_eq!(
+        fresh_kept.map(|set| set.split(',').count()),
+        Some(1),
+        "the fresh member keeps its own blob"
+    );
+}
+
+/// R6: two members of one batch aimed at one path (here the same path in
+/// another ASCII case). The lower id is sent; the other is released as held
+/// by it (refunded, `remote_path_conflict`, nothing recorded) instead of the
+/// batch's authorisation holding one by the other on every run.
+#[tokio::test]
+async fn batch_members_aimed_at_one_path_send_the_lowest_id() {
+    let (_dir, pool) = make_test_pool().await;
+    let lower = seed_stored_local(&pool).await;
+    let higher = seed_stored_local(&pool).await;
+    set_category(&pool, lower, "samecat").await;
+    set_category(&pool, higher, "SAMECAT").await;
+    let target = scripted(vec![]);
+    let flow = scripted_flow(pool.clone(), target.clone());
+
+    let outcome = flow
+        .publish_remote_batch(PublishRemoteBatchOptions {
+            items: vec![batch_item(higher, "Higher"), batch_item(lower, "Lower")],
+        })
+        .await;
+
+    let status = |id: i64| {
+        outcome
+            .items
+            .iter()
+            .find(|item| item.publish_record_id == id)
+            .unwrap()
+            .status
+            .clone()
+    };
+    assert_eq!(status(lower), PublishRemoteStatus::PublishedRemote);
+    assert!(
+        failed_with(&status(higher), REMOTE_PATH_CONFLICT),
+        "{:?}",
+        status(higher)
+    );
+    assert_eq!(
+        target.written.load(Ordering::SeqCst),
+        1,
+        "the lower one only"
+    );
+    let (state, attempts, stage, kind, lease) = record_row(&pool, higher).await;
+    assert_eq!(
+        (state.as_str(), attempts, stage, kind.as_deref(), lease),
+        ("stored_local", 0, 0, Some(REMOTE_PATH_CONFLICT), None)
+    );
+    assert_eq!(recorded_write(&pool, higher).await, (None, None));
+    let event = last_publish_failed(&pool).await;
+    assert_eq!(event["holder_record_id"], lower);
+}
+
+const REMOTE_PATH_CONFLICT: &str = "remote_path_conflict";
+
+/// [`ScriptedTarget`], except that another category's record (`holder`) is
+/// published at `holder_receipt` right before the batch write — after the
+/// read-only gate, so only the send authorisation can see it.
+struct HolderAppearsAtWrite {
+    inner: Arc<ScriptedTarget>,
+    pool: SqlitePool,
+    holder: i64,
+    holder_receipt: String,
+}
+
+#[async_trait]
+impl PublishTarget for HolderAppearsAtWrite {
+    async fn publish(&self, report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
+        self.inner.publish(report).await
+    }
+
+    async fn publish_many_guarded(
+        &self,
+        reports: &[RenderedReport],
+        guard: &dyn WriteGuard,
+    ) -> Result<PublishedBatchArtifact, PublishError> {
+        sqlx::query(
+            "UPDATE publish_records SET state = 'published_remote', category_key = 'holdercat', \
+             remote_target = ? WHERE id = ?",
+        )
+        .bind(&self.holder_receipt)
+        .bind(self.holder)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        self.inner.publish_many_guarded(reports, guard).await
+    }
+
+    async fn publish_many(
+        &self,
+        reports: &[RenderedReport],
+    ) -> Result<PublishedBatchArtifact, PublishError> {
+        self.inner.publish_many(reports).await
+    }
+
+    fn remote_blob(&self, report: &RenderedReport) -> Option<RemoteBlob> {
+        self.inner.remote_blob(report)
+    }
+
+    fn receipt_target(&self, path: &str) -> Option<String> {
+        self.inner.receipt_target(path)
+    }
+}
+
+/// R6: a hold that appears only at the authorisation aborts the batch for
+/// this attempt: the held member gets the path-conflict release, the other
+/// an unsent deferred one; nothing is written or recorded.
+#[tokio::test]
+async fn hold_found_at_the_authorisation_aborts_the_batch() {
+    let (_dir, pool) = make_test_pool().await;
+    let first = seed_stored_local(&pool).await;
+    let held = seed_stored_local(&pool).await;
+    let holder = seed_stored_local(&pool).await;
+    set_category(&pool, first, "firstcat").await;
+    set_category(&pool, held, "heldcat").await;
+    let inner = scripted(vec![]);
+    let target = Arc::new(HolderAppearsAtWrite {
+        inner: inner.clone(),
+        pool: pool.clone(),
+        holder,
+        holder_receipt: "github://owner/repo/main/dest/heldcat.md".to_string(),
+    });
+    let flow = flow_for(&pool, target, None, 1, 30);
+
+    let outcome = flow
+        .publish_remote_batch(PublishRemoteBatchOptions {
+            items: vec![batch_item(first, "First"), batch_item(held, "Held")],
+        })
+        .await;
+
+    let status = |id: i64| {
+        outcome
+            .items
+            .iter()
+            .find(|item| item.publish_record_id == id)
+            .unwrap()
+            .status
+            .clone()
+    };
+    assert!(
+        failed_with(&status(held), REMOTE_PATH_CONFLICT),
+        "{:?}",
+        status(held)
+    );
+    assert!(
+        failed_with(&status(first), "write_not_confirmed"),
+        "{:?}",
+        status(first)
+    );
+    assert_eq!(inner.written.load(Ordering::SeqCst), 0, "nothing written");
+    for (id, kind) in [(held, REMOTE_PATH_CONFLICT), (first, "write_not_confirmed")] {
+        let (state, attempts, stage, row_kind, lease) = record_row(&pool, id).await;
+        assert_eq!(
+            (state.as_str(), attempts, stage, row_kind.as_deref(), lease),
+            ("stored_local", 0, 0, Some(kind), None),
+            "{id}: refunded, unsent"
+        );
+        assert_eq!(recorded_write(&pool, id).await, (None, None), "{id}");
+    }
+    assert_eq!(last_publish_failed(&pool).await["holder_record_id"], holder);
+}
+
+/// R6 (A5): a recovering record whose candidate set is full is refused at
+/// the authorisation: nothing is sent, the release is charged (here the last
+/// budget, so the record ends failed-unknown) and every candidate stays.
+#[tokio::test]
+async fn full_candidate_set_is_refused_and_charged() {
+    let (_dir, pool) = make_test_pool().await;
+    let id = seed_stored_local(&pool).await;
+    let full = (1..=8)
+        .map(|n| format!("c{n}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    record_unverified_write(&pool, id, "dest/ai.md", &full).await;
+    let target = scripted(vec![]);
+
+    let outcome = scripted_flow(pool.clone(), target.clone())
+        .publish_remote_record(id, remote_opts())
+        .await;
+
+    assert!(
+        failed_with(&outcome.status, "remote_candidates_full"),
+        "{:?}",
+        outcome.status
+    );
+    assert_eq!(target.written.load(Ordering::SeqCst), 0, "nothing sent");
+    let (state, _, stage, kind, _) = record_row(&pool, id).await;
+    assert_eq!(
+        (state.as_str(), stage, kind.as_deref()),
+        ("failed", 1, Some(UNVERIFIED)),
+        "charged; the full set keeps the mark"
+    );
+    assert_eq!(
+        recorded_write(&pool, id).await,
+        (Some("dest/ai.md".to_string()), Some(full))
+    );
+}
+
+/// R6: GitHub already holds this report's exact blob, so the target reports
+/// the receipt without a PUT — after the authorisation took that blob as the
+/// record's write. Recording the receipt then fails: the record is deferred
+/// with that blob at that path, and after the prefix changes the next run
+/// finds it there instead of writing the report again under the new prefix.
+#[tokio::test]
+async fn receipt_for_content_already_there_is_authorised_before_it_is_reported() {
+    let (_dir, pool) = make_test_pool().await;
+    let id = seed_stored_local(&pool).await;
+    let server = MockServer::start().await;
+    let target = Recording::new(&server.uri());
+    let repo = UnrecordedReceipts::new(&pool, 1, db_unavailable);
+    // Learn the report's path and blob from a refused write (409: removed).
+    mount_absent_contents(&server).await;
+    Mock::given(method("PUT"))
+        .respond_with(
+            ResponseTemplate::new(409).set_body_json(serde_json::json!({"message": "Conflict"})),
+        )
+        .mount(&server)
+        .await;
+    let flow = flow_for(&pool, target.clone(), Some(repo.clone()), 3, 30);
+    let _ = flow.publish_remote_record(id, remote_opts()).await;
+    let put = non_get_requests(&server).await;
+    let final_path = put[0]
+        .strip_prefix("PUT /repos/owner/repo/contents/")
+        .unwrap()
+        .to_string();
+    let blob = target.last_blob_sha();
+
+    // The branch and HEAD now hold exactly that blob.
+    server.reset().await;
+    mount_head_holding(&server, blob.clone()).await;
+    let deferred = flow.publish_remote_record(id, remote_opts()).await;
+    assert!(
+        failed_with(&deferred.status, UNVERIFIED),
+        "{:?}",
+        deferred.status
+    );
+    assert_eq!(non_get_requests(&server).await, Vec::<String>::new());
+    assert_eq!(
+        recorded_write(&pool, id).await,
+        (Some(final_path.clone()), Some(blob.clone())),
+        "the reported blob is a candidate at its path"
+    );
+
+    server.reset().await;
+    mount_head_holding_only_at(&server, &final_path, blob).await;
+    let landed = flow_for(
+        &pool,
+        Recording::with_prefix(&server.uri(), "archive"),
+        Some(repo),
+        3,
+        30,
+    )
+    .publish_remote_record(id, retitled_opts())
+    .await;
+    assert_eq!(
+        landed.remote_target,
+        Some(format!("github://owner/repo/main/{final_path}"))
+    );
+    assert_published_without_a_write(&server, &pool, id, &landed).await;
 }

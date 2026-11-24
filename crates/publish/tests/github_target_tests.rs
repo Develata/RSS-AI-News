@@ -602,3 +602,82 @@ async fn unreadable_error_body_does_not_retain_escaped_credentials() {
         }
     }
 }
+/// R6: the candidate lookup reads HEAD once, then the blob at the recorded
+/// path at that commit (never re-joined with the prefix): a candidate there
+/// is found with its own receipt; another blob or no file is "absent"; a
+/// failed read is an error, never "absent".
+#[tokio::test]
+async fn find_remote_blobs_reads_one_head_then_the_recorded_path() {
+    use wiremock::matchers::query_param;
+    let candidates = vec!["blob-a".to_string(), "blob-b".to_string()];
+    let lookup = |server: &MockServer| {
+        let target = target(server);
+        let candidates = candidates.clone();
+        async move {
+            target
+                .find_remote_blobs("old-prefix/tech/2026-04-29.md", &candidates)
+                .await
+        }
+    };
+    async fn mount_head(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/git/ref/heads/main"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"object": {"sha": "head-1"}})),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+    let contents = "/repos/owner/repo/contents/old-prefix/tech/2026-04-29.md";
+
+    // A candidate (not the last one) is there.
+    let server = MockServer::start().await;
+    mount_head(&server).await;
+    Mock::given(method("GET"))
+        .and(path(contents))
+        .and(query_param("ref", "head-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"sha": "blob-a"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (artifact, blob) = lookup(&server).await.unwrap().expect("found");
+    assert_eq!(blob, "blob-a");
+    assert_eq!(artifact.commit_sha.as_deref(), Some("head-1"));
+    assert_eq!(
+        artifact.remote_target.as_deref(),
+        Some("github://owner/repo/main/old-prefix/tech/2026-04-29.md")
+    );
+    server.verify().await;
+
+    // Another blob at the path, or no file: absent.
+    for response in [
+        ResponseTemplate::new(200).set_body_json(json!({"sha": "blob-c"})),
+        ResponseTemplate::new(404).set_body_json(json!({"message": "Not Found"})),
+    ] {
+        let server = MockServer::start().await;
+        mount_head(&server).await;
+        Mock::given(method("GET"))
+            .and(path(contents))
+            .and(query_param("ref", "head-1"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(lookup(&server).await.unwrap().is_none());
+        server.verify().await;
+    }
+
+    // A failed read decides nothing.
+    let server = MockServer::start().await;
+    mount_head(&server).await;
+    Mock::given(method("GET"))
+        .and(path(contents))
+        .respond_with(ResponseTemplate::new(503).set_body_json(json!({"message": "unavailable"})))
+        .mount(&server)
+        .await;
+    assert!(matches!(
+        lookup(&server).await,
+        Err(PublishError::GitHubApiError { status: 503, .. })
+    ));
+}

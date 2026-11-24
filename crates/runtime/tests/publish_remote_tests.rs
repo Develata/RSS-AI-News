@@ -663,7 +663,10 @@ async fn publish_remote_batch_skips_only_the_mismatched_record() {
 
 /// The batch retries a non-fast-forward 422 once; a second 422 is a
 /// permanent `github_api_error`, so both records end `failed` (not
-/// `stored_local`) and their articles stay unpromoted.
+/// `stored_local`) and their articles stay unpromoted. R6: both PATCHes were
+/// authorised and a batch never removes a candidate, so each record keeps
+/// its blob and ends failed-unknown (the conservative outcome; the settle
+/// decides), the event still saying `github_api_error`.
 #[tokio::test]
 async fn publish_remote_batch_second_non_fast_forward_fails_the_records() {
     use wiremock::matchers::{method, path_regex};
@@ -671,6 +674,12 @@ async fn publish_remote_batch_second_non_fast_forward_fails_the_records() {
     let (_dir, pool) = make_test_pool().await;
     let first = seed_stored_local_for_target(&pool, "owner/repo:main").await;
     let second = seed_stored_local_for_target(&pool, "owner/repo:main").await;
+    // Two categories: one batch never carries two writes to one path (R6).
+    sqlx::query("UPDATE publish_records SET category_key = 'ml' WHERE id = ?")
+        .bind(second)
+        .execute(&pool)
+        .await
+        .unwrap();
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path_regex("^/repos/owner/repo/git/ref/heads/main$"))
@@ -744,7 +753,7 @@ async fn publish_remote_batch_second_non_fast_forward_fails_the_records() {
             item.status
         );
         assert_record_state(&pool, item.publish_record_id, "failed").await;
-        assert_last_error_kind(&pool, item.publish_record_id, "github_api_error").await;
+        assert_last_error_kind(&pool, item.publish_record_id, "remote_write_unverified").await;
         assert_referenced_articles_state(&pool, item.publish_record_id, "ready_for_publish").await;
     }
 }

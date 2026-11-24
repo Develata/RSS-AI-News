@@ -18,9 +18,11 @@ pub struct PublishedBatchArtifact {
 
 /// R5-9: asked by a target right before each request that changes the
 /// destination (a contents PUT, a branch ref PATCH), after the reads the
-/// request is conditional on. `Err` = do not send: the caller no longer owns
-/// the write (another worker took it over) or cannot tell. The target returns
-/// that error and sends nothing more for the call.
+/// request is conditional on — and (R6) before it reports a receipt for
+/// content the destination already held, which the caller then takes as its
+/// write. `Err` = do not send: the caller no longer owns the write (another
+/// worker took it over) or cannot tell. The target returns that error and
+/// sends nothing more for the call.
 #[async_trait]
 pub trait WriteGuard: Send + Sync {
     async fn confirm(&self) -> Result<(), PublishError>;
@@ -92,16 +94,18 @@ pub trait PublishTarget: Send + Sync {
         None
     }
 
-    /// R5-2: read-only lookup of a recorded write: `Some` receipt (at the
-    /// commit the lookup read) iff the destination holds `blob.blob_sha` at
-    /// `blob.path`; `None` = it does not. Never writes. Only a target whose
-    /// [`Self::remote_blob`] records blobs is asked; the default answers
-    /// with a retryable error, which leaves the recovery unsettled rather
-    /// than reading as "absent".
-    async fn find_remote_blob(
+    /// R6: read-only lookup of the writes a record was cleared to send to
+    /// `path` (its candidate set): at one read of the destination's head,
+    /// `Some((receipt, blob))` iff the blob at `path` is one of `candidates`
+    /// (the receipt names that head), `None` = the path is absent or holds
+    /// another blob. Never writes. Only a target whose [`Self::remote_blob`]
+    /// records blobs is asked; the default answers with a retryable error,
+    /// which leaves the recovery unsettled rather than reading as "absent".
+    async fn find_remote_blobs(
         &self,
-        _blob: &RemoteBlob,
-    ) -> Result<Option<PublishedArtifact>, PublishError> {
+        _path: &str,
+        _candidates: &[String],
+    ) -> Result<Option<(PublishedArtifact, String)>, PublishError> {
         Err(PublishError::api(
             501,
             "this publish target cannot look up a recorded write",

@@ -178,26 +178,26 @@ impl PublishTarget for GitHubTarget {
         Some(self.remote_target_url(path))
     }
 
-    /// The recorded path is used as stored (it was joined and validated when
-    /// recorded), never re-joined with the current prefix: the point is to
-    /// look where the earlier write went.
-    async fn find_remote_blob(
+    /// One HEAD read, then the blob at `path` at that commit. The recorded
+    /// path is used as stored (it was joined and validated when recorded),
+    /// never re-joined with the current prefix: the point is to look where
+    /// the earlier writes went.
+    async fn find_remote_blobs(
         &self,
-        blob: &RemoteBlob,
-    ) -> Result<Option<PublishedArtifact>, PublishError> {
+        path: &str,
+        candidates: &[String],
+    ) -> Result<Option<(PublishedArtifact, String)>, PublishError> {
         let head_commit_sha = self.head_commit_sha().await?;
-        let expected = [(blob.path.clone(), blob.blob_sha.clone())];
-        if self
-            .head_contains_blobs(&head_commit_sha, &expected)
-            .await?
-        {
-            Ok(Some(PublishedArtifact {
-                local_path: None,
-                commit_sha: Some(head_commit_sha),
-                remote_target: Some(self.remote_target_url(&blob.path)),
-            }))
-        } else {
-            Ok(None)
+        match self.existing_sha_at(path, &head_commit_sha).await? {
+            Some(blob_sha) if candidates.contains(&blob_sha) => Ok(Some((
+                PublishedArtifact {
+                    local_path: None,
+                    commit_sha: Some(head_commit_sha),
+                    remote_target: Some(self.remote_target_url(path)),
+                },
+                blob_sha,
+            ))),
+            _ => Ok(None),
         }
     }
 
@@ -297,6 +297,12 @@ impl GitHubTarget {
             let head_commit_sha = self.head_commit_sha().await?;
             let at_head = self.existing_sha_at(&final_path, &head_commit_sha).await?;
             if at_head.as_deref() == Some(local_blob.as_str()) {
+                // R6: the caller takes this blob as its write before the
+                // receipt is reported, so a receipt it then fails to record
+                // is still checked at this path.
+                if let Some(guard) = guard {
+                    guard.confirm().await?;
+                }
                 return Ok(PublishedArtifact {
                     local_path: None,
                     commit_sha: Some(head_commit_sha),
@@ -458,6 +464,11 @@ impl GitHubTarget {
             .head_contains_blobs(&head_commit_sha, &expected_blobs)
             .await?
         {
+            // R6: as for a single report already there, the caller takes
+            // these blobs as its writes before the receipts are reported.
+            if let Some(guard) = guard {
+                guard.confirm().await?;
+            }
             return Ok(receipts_at(artifacts, head_commit_sha));
         }
         let tree_sha = self.create_tree(&base_tree_sha, tree_entries).await?;
