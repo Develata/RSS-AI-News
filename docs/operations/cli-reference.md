@@ -85,7 +85,8 @@
 - 仅 `--target ai`：`--prompt-version-tag` / `--prompt-version-description` / `--model`
 - `--target ai` 只给全局 `--category` 所选分类的文章入队（只配置一个分类时可省略；多分类必须给出）；
   文章按来源条目的 source 归属分类
-- `--target extract` 目前不按 `--category` 过滤：重置窗内全库符合条件的条目
+- `--target extract` 目前不按 `--category` 过滤：重置窗内全库符合条件的条目（`failed`，以及 v0.5.2 及更早版本
+  遗留、可安全领取的 `discovered`；summary 另报 `feed_entries_discovered_reset` / `_skipped`）
 
 ### `reindex`
 - `--target <link_hash\|content_hash\|categories\|all>`（与 `--abort` 互斥）

@@ -121,7 +121,16 @@ pub struct ResetFailedFilter {
 #[derive(Debug, Clone, Default)]
 pub struct ResetFailedOutcome {
     pub examined: u32,
+    /// Rows moved back to `pending_fetch`: `failed` ones plus
+    /// [`Self::discovered_reset`].
     pub reset: u32,
+    /// DR-S4: legacy `discovered` rows (written by `reset_failed_in_window`
+    /// up to v0.5.2) moved to `pending_fetch` because they passed the guard.
+    pub discovered_reset: u32,
+    /// DR-S4: `discovered` rows left in the window because the guard held
+    /// them back (shadow row, existing article, lease, or another row of the
+    /// same link already holding an article).
+    pub discovered_skipped: u32,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -240,6 +249,9 @@ pub trait FeedEntryRepository: Send + Sync {
         article_id: i64,
         now: OffsetDateTime,
     ) -> Result<bool, StorageError>;
+    /// `backfill --target extract`: `failed` rows of the window back to
+    /// `pending_fetch` with a fresh budget, and (DR-S4) the guarded legacy
+    /// `discovered` rows with them; see [`ResetFailedOutcome`].
     async fn reset_failed_in_window(
         &self,
         filter: &ResetFailedFilter,

@@ -17,7 +17,12 @@ pub struct BackfillExtractOptions {
 #[derive(Debug, Clone, Default)]
 pub struct BackfillExtractSummary {
     pub examined: u32,
+    /// Entries moved back to `pending_fetch` (`failed` plus `discovered_reset`).
     pub reset: u32,
+    /// DR-S4: legacy `discovered` entries recovered to `pending_fetch`.
+    pub discovered_reset: u32,
+    /// DR-S4: legacy `discovered` entries the guard left in place.
+    pub discovered_skipped: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -88,12 +93,19 @@ impl BackfillFlow {
                 None,
                 None,
                 "backfill extract completed",
-                Some(json!({ "examined": outcome.examined, "reset": outcome.reset })),
+                Some(json!({
+                    "examined": outcome.examined,
+                    "reset": outcome.reset,
+                    "discovered_reset": outcome.discovered_reset,
+                    "discovered_skipped": outcome.discovered_skipped,
+                })),
             )
             .await;
         Ok(BackfillExtractSummary {
             examined: outcome.examined,
             reset: outcome.reset,
+            discovered_reset: outcome.discovered_reset,
+            discovered_skipped: outcome.discovered_skipped,
         })
     }
 

@@ -160,8 +160,17 @@ rss-ai-news --category ai backfill --target ai --date-from 2026-05-01 \
 - 动作：state 重置回 `PendingFetch`，清理 `lease_*` 与 `attempt_count`
 - 不动 `Persisted` 行（已成功的不重做）
 - 不写新 `articles`/`raw_artifacts`
+- **旧版遗留的 `discovered` 行（DR-S4，2026-11-24）**：v0.1.0–v0.5.2 的这条 backfill 把 `failed` 重置成 `discovered`，
+  而 extract claim（只认 `pending_fetch`）、lease 回收（只认 `fetching` / `extracting`）与本 backfill 都不认它，这些行
+  升级后永远不会被消费；生产 INSERT 从 v0.1.0 起就显式写 `pending_fetch`，没有别的写入点。同一窗口内的 `discovered`
+  行现在也重置回 `pending_fetch`（同样清 lease / 错误 / `attempt_count` / `next_attempt_at`），但只限 extract 可以安全领取的行：
+  `article_id IS NULL`、没有以它为 `origin_feed_entry_id` 的文章、`lease_owner IS NULL`、是该链接的 canonical 行
+  （`link_dedup_shadow = FALSE`），且同 `link_hash` 的其它行都没有文章。其余 `discovered` 行（shadow、已有文章、持有 lease、
+  同链接已入库）原样保留并计数，由运维人工判断。两方言同一谓词；与 `failed` 的重置一样不按 `--category` 过滤
 
-`BackfillExtractSummary { examined, reset }` 返回审计计数。
+`BackfillExtractSummary { examined, reset, discovered_reset, discovered_skipped }` 返回审计计数：`reset` 为重置回
+`pending_fetch` 的总数（`failed` + 恢复的 `discovered`），后两项为遗留 `discovered` 行的恢复数与保留数
+（CLI summary 的 `feed_entries_discovered_reset` / `feed_entries_discovered_skipped`）。
 后续 `ingest` 或 `extract` run 会把这些 entry 重新走一遍状态机。
 
 ### 5.2 `--target ai`

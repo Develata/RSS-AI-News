@@ -370,6 +370,82 @@ WHERE state = 'failed'
   AND ($2 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') < $2)
 "#;
 
+// DR-S4: `reset_failed_in_window` up to v0.5.2 reset `failed` rows to
+// 'discovered', which nothing consumes, so a database that ran
+// `backfill --target extract` on those releases still holds such rows. The
+// same backfill now moves them to 'pending_fetch' as well, but only rows the
+// extract claim may safely take: no article (`article_id`, or an article
+// originating in the row), no lease, the canonical row of its link
+// (`link_dedup_shadow = FALSE`), and no other row of the same link already
+// holding an article. Every other 'discovered' row is left as it is and
+// counted (`COUNT_DISCOVERED_IN_WINDOW_*`).
+pub(super) const RECOVER_DISCOVERED_IN_WINDOW_SQL: &str = r#"
+UPDATE feed_entries
+SET state = 'pending_fetch',
+    attempt_count = 0,
+    last_error = NULL,
+    last_error_kind = NULL,
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    next_attempt_at = NULL,
+    updated_at = $3
+WHERE state = 'discovered'
+  AND article_id IS NULL
+  AND lease_owner IS NULL
+  AND link_dedup_shadow = FALSE
+  AND NOT EXISTS (SELECT 1 FROM articles a WHERE a.origin_feed_entry_id = feed_entries.id)
+  AND NOT EXISTS (
+      SELECT 1 FROM feed_entries other
+      WHERE other.link_hash = feed_entries.link_hash
+        AND other.id <> feed_entries.id
+        AND other.article_id IS NOT NULL
+  )
+  AND ($1 IS NULL OR created_at >= $1)
+  AND ($2 IS NULL OR created_at < $2)
+"#;
+
+/// SQLite window variant of [`RECOVER_DISCOVERED_IN_WINDOW_SQL`] (TEXT
+/// `created_at`, as [`RESET_FAILED_IN_WINDOW_SQLITE_SQL`]).
+pub(super) const RECOVER_DISCOVERED_IN_WINDOW_SQLITE_SQL: &str = r#"
+UPDATE feed_entries
+SET state = 'pending_fetch',
+    attempt_count = 0,
+    last_error = NULL,
+    last_error_kind = NULL,
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    next_attempt_at = NULL,
+    updated_at = $3
+WHERE state = 'discovered'
+  AND article_id IS NULL
+  AND lease_owner IS NULL
+  AND link_dedup_shadow = FALSE
+  AND NOT EXISTS (SELECT 1 FROM articles a WHERE a.origin_feed_entry_id = feed_entries.id)
+  AND NOT EXISTS (
+      SELECT 1 FROM feed_entries other
+      WHERE other.link_hash = feed_entries.link_hash
+        AND other.id <> feed_entries.id
+        AND other.article_id IS NOT NULL
+  )
+  AND ($1 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') >= $1)
+  AND ($2 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') < $2)
+"#;
+
+/// 'discovered' rows left in the window (after the recovery: the guarded-out ones).
+pub(super) const COUNT_DISCOVERED_IN_WINDOW_SQL: &str = r#"
+SELECT COUNT(*) FROM feed_entries
+WHERE state = 'discovered'
+  AND ($1 IS NULL OR created_at >= $1)
+  AND ($2 IS NULL OR created_at < $2)
+"#;
+
+pub(super) const COUNT_DISCOVERED_IN_WINDOW_SQLITE_SQL: &str = r#"
+SELECT COUNT(*) FROM feed_entries
+WHERE state = 'discovered'
+  AND ($1 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') >= $1)
+  AND ($2 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') < $2)
+"#;
+
 pub(super) const LIST_FOR_LINK_HASH_REINDEX_SQL: &str = r#"
 SELECT id, normalized_link, link_hash
 FROM feed_entries

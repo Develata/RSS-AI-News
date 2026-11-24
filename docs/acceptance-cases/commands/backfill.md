@@ -20,6 +20,8 @@
 
 - `--target extract` + 时间窗 → 重置窗内 Failed entry；不动 Persisted / FallbackPersisted 行
 - `--target extract` + 无时间窗 → 重置全部 Failed
+- `--target extract` 同时恢复 v0.5.2 及更早版本留下的 `discovered` 行：只有 canonical、无文章、无 lease、同链接无文章的行回到
+  `PendingFetch` 并可被 extract 领取；shadow / 已有文章 / 持有 lease / 同链接已入库的保留原状并计入 `discovered_skipped`（DR-S4，两方言）
 - examined 计数与窗内实际命中数一致
 - `--target ai` → 写入 / 复用 `kind='prompt'` 的 `rule_versions` 行；窗内非 retired article 各自插入新 prompt_version 的 Pending ai_result；
   仍为 `Persisted` 的 article 推进到 `AiPending`（新插入或冲突行 pending/running），其它状态（`AiDone`、`Published` 等）不改
@@ -58,6 +60,9 @@
 | `reset_failed_resets_all_failed` | `crates/storage/tests/w9c_storage_tests.rs` | repo 层重置 |
 | `reset_failed_honors_window` | 同上 | repo 窗口 |
 | `reset_failed_ignores_non_failed` | 同上 | repo 不动其它状态 |
+| `sqlite_legacy_discovered_rows_are_recovered_only_when_safe` / `pg_…` | `crates/storage/tests/feed_entry_legacy_discovered_tests.rs` | DR-S4 遗留 discovered 带守卫恢复、可领取、幂等 |
+| `sqlite_window_bounds_legacy_rows` / `pg_…` | 同上 | DR-S4 窗口外不动 |
+| `summary_pretty_reports_legacy_discovered_rows` | `crates/cli/src/commands/backfill.rs` | DR-S4 summary 显示恢复 / 保留数 |
 | `article_backfill_lists_all_non_retired` | 同上 | repo article 列表 |
 | `article_backfill_honors_date_from` / `_date_to_and_after_id` | 同上 | repo 分页 |
 | `backfill_ai_only_schedules_the_selected_categorys_articles` | `crates/runtime/tests/backfill_tests.rs` | DR-S7 只给所选分类入队 |

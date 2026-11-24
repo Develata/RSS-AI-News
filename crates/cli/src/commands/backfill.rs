@@ -19,7 +19,14 @@ pub struct BackfillCommandSummary {
     pub date_from: Option<String>,
     pub date_to: Option<String>,
     pub feed_entries_examined: u32,
+    /// Entries moved back to `pending_fetch` (`failed` ones plus the
+    /// recovered legacy `discovered` ones).
     pub feed_entries_reset: u32,
+    /// DR-S4: legacy `discovered` entries recovered (included in
+    /// `feed_entries_reset`).
+    pub feed_entries_discovered_reset: u32,
+    /// DR-S4: legacy `discovered` entries left in place by the guard.
+    pub feed_entries_discovered_skipped: u32,
     /// 仅 `--target ai` 填充：runtime 写入的新 prompt_version 行 id。
     pub new_prompt_version_id: Option<i64>,
     /// 仅 `--target ai` 填充：用户给定的 `--prompt-version-tag`，或
@@ -47,6 +54,13 @@ impl CommandSummary for BackfillCommandSummary {
             "  Feed entries reset:    {}",
             self.feed_entries_reset
         )?;
+        if self.feed_entries_discovered_reset > 0 || self.feed_entries_discovered_skipped > 0 {
+            writeln!(
+                writer,
+                "  Legacy discovered:     {} recovered, {} left (shadow / has article / leased)",
+                self.feed_entries_discovered_reset, self.feed_entries_discovered_skipped
+            )?;
+        }
         if let Some(id) = self.new_prompt_version_id {
             writeln!(writer, "  New prompt version:    {id}")?;
         }
@@ -92,6 +106,8 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
                 date_to: args.date_to.clone(),
                 feed_entries_examined: summary.examined,
                 feed_entries_reset: summary.reset,
+                feed_entries_discovered_reset: summary.discovered_reset,
+                feed_entries_discovered_skipped: summary.discovered_skipped,
                 new_prompt_version_id: None,
                 new_prompt_version_tag: None,
                 model_id: None,
@@ -136,6 +152,8 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
                 date_to: args.date_to.clone(),
                 feed_entries_examined: 0,
                 feed_entries_reset: 0,
+                feed_entries_discovered_reset: 0,
+                feed_entries_discovered_skipped: 0,
                 new_prompt_version_id: Some(summary.new_prompt_version_id),
                 new_prompt_version_tag: Some(tag),
                 model_id: Some(model_id),
@@ -347,6 +365,8 @@ mod tests {
             date_to: None,
             feed_entries_examined: 0,
             feed_entries_reset: 0,
+            feed_entries_discovered_reset: 0,
+            feed_entries_discovered_skipped: 0,
             new_prompt_version_id: Some(7),
             new_prompt_version_tag: Some("exp-A".to_string()),
             model_id: Some("gpt-4o".to_string()),
@@ -370,6 +390,8 @@ mod tests {
             date_to: None,
             feed_entries_examined: 3,
             feed_entries_reset: 2,
+            feed_entries_discovered_reset: 0,
+            feed_entries_discovered_skipped: 0,
             new_prompt_version_id: None,
             new_prompt_version_tag: None,
             model_id: None,
@@ -382,5 +404,33 @@ mod tests {
         let text = String::from_utf8(buf).unwrap();
         assert!(!text.contains("Prompt version tag"));
         assert!(!text.contains("Model:"));
+        assert!(
+            !text.contains("Legacy discovered"),
+            "no legacy rows → no line"
+        );
+    }
+
+    #[test]
+    fn summary_pretty_reports_legacy_discovered_rows() {
+        // DR-S4: recovered and held-back legacy rows are visible to the operator.
+        let summary = BackfillCommandSummary {
+            target: "extract".to_string(),
+            date_from: None,
+            date_to: None,
+            feed_entries_examined: 5,
+            feed_entries_reset: 3,
+            feed_entries_discovered_reset: 2,
+            feed_entries_discovered_skipped: 1,
+            new_prompt_version_id: None,
+            new_prompt_version_tag: None,
+            model_id: None,
+            articles_scanned: 0,
+            ai_tasks_inserted: 0,
+            ai_tasks_conflict: 0,
+        };
+        let mut buf = Vec::new();
+        summary.render_pretty(&mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("Legacy discovered:     2 recovered, 1 left"));
     }
 }
