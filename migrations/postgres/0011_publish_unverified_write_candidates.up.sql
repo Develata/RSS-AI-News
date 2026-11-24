@@ -10,22 +10,35 @@
 -- recorded blob as a one-element set.
 ALTER TABLE publish_records RENAME COLUMN unverified_write_blob_sha TO unverified_write_blob_shas;
 
--- (a) A record marked for recovery by code that recorded no path (before
--- migration 0010) can no longer be checked against its earlier write, and
--- it held every path of its target. It ends failed with the mark kept
--- (failed-unknown): it keeps its snapshot's articles until the settle that
--- runs before selection finds or rules out its report.
+-- When the latest candidate was authorised (R7, N2): the settle may rule a
+-- recorded write absent only after a quiet period counted from here. Reset
+-- with the set. Rows that already hold a recorded write take their last
+-- update, which is not earlier than that write's authorisation.
+ALTER TABLE publish_records ADD COLUMN unverified_write_authorized_at TIMESTAMPTZ NULL;
+UPDATE publish_records
+SET unverified_write_authorized_at = updated_at
+WHERE unverified_write_blob_shas IS NOT NULL;
+
+-- Legacy quarantine (R7, L1). Code before this redesign recorded no path or
+-- blob for a remote write, and each release overwrote the previous error,
+-- so no row it left can prove that none of its remote attempts landed.
+-- Every remote-mode record without a receipt that may have reached the
+-- remote stage becomes failed-unknown with no recorded path ("legacy"): it
+-- keeps its snapshot's articles until an operator confirms the outcome
+-- with `publish-audit --found` or `--absent`.
+
+-- (a) A record marked for recovery by code that recorded no path ends
+-- failed with the mark kept.
 UPDATE publish_records
 SET state = 'failed', lease_owner = NULL, lease_expires_at = NULL
 WHERE state = 'stored_local'
   AND last_error_kind = 'remote_write_unverified'
   AND unverified_write_path IS NULL;
 
--- (b) A record that failed in the remote stage before this redesign may
--- have had its report written although the failure says otherwise (a lost
--- response, a cut-off request). Only the kinds below prove that nothing was
--- written; every other remote-stage failure becomes failed-unknown, so its
--- articles stay out of selection until the settle decides.
+-- (b) A record that failed after storing its report locally: whatever the
+-- last kind says, an earlier attempt may have landed (a lost response, a
+-- cut-off request). Rows already marked or settled by the new code are
+-- left alone.
 UPDATE publish_records
 SET last_error = 'outcome unknown after upgrade (was ' || COALESCE(last_error_kind, 'none')
         || '): ' || COALESCE(last_error, ''),
@@ -34,7 +47,18 @@ WHERE state = 'failed'
   AND local_stored_at IS NOT NULL
   AND remote_target IS NOT NULL
   AND remote_published_at IS NULL
-  AND COALESCE(last_error_kind, '') NOT IN (
-      'github_auth_failed', 'invalid_path', 'local_io_error',
-      'remote_write_absent', 'remote_write_unverified'
-  );
+  AND COALESCE(last_error_kind, '') NOT IN ('remote_write_absent', 'remote_write_unverified');
+
+-- (c) A remote-mode record still in stored_local with no recorded write,
+-- whatever its kind or lease (an attempt that died with its lease, before
+-- the old sweep, may have landed): quarantined the same way.
+UPDATE publish_records
+SET last_error = 'quarantined at upgrade (was stored_local/' || COALESCE(last_error_kind, 'none')
+        || '): ' || COALESCE(last_error, ''),
+    last_error_kind = 'remote_write_unverified',
+    state = 'failed',
+    lease_owner = NULL,
+    lease_expires_at = NULL
+WHERE state = 'stored_local'
+  AND remote_target IS NOT NULL
+  AND unverified_write_path IS NULL;

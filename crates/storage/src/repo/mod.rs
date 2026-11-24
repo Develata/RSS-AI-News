@@ -112,11 +112,12 @@ pub use publish_item::{
     PublishItemRepo, PublishItemRepository, SnapshotOwnershipConflict,
 };
 pub use publish_record::{
-    AuthorizeOutcome, ClaimedPublishRecord, LocalPathHolder, MAX_RECORDS_PER_WRITE_CHECK,
-    MAX_UNVERIFIED_CANDIDATES, NewPublishRecord, PENDING_WRITE_NOTE, PublishAdvanceExtras,
-    PublishRecord, PublishRecordRepo, PublishRecordRepository, PublishState, PublishTimestampField,
-    REMOTE_WRITE_ABSENT_KIND, SettleCandidate, TerminalAdvanceOutcome, TerminalAdvanceStatus,
-    UNVERIFIED_WRITE_MARK_KIND, UnverifiedWriteUpdate, WriteAuthorization,
+    AuthorizeOutcome, ClaimedPublishRecord, ConfirmFoundOutcome, FailedUnknownRecord,
+    LocalPathHolder, LocalPathReservation, MAX_RECORDS_PER_WRITE_CHECK, MAX_UNVERIFIED_CANDIDATES,
+    NewPublishRecord, PENDING_WRITE_NOTE, PublishAdvanceExtras, PublishRecord, PublishRecordRepo,
+    PublishRecordRepository, PublishState, PublishTimestampField, REMOTE_WRITE_ABSENT_KIND,
+    SettleCandidate, SettleScope, TerminalAdvanceOutcome, TerminalAdvanceStatus,
+    UNVERIFIED_WRITE_MARK_KIND, UnverifiedWriteUpdate, WriteAuthorization, is_git_blob_id,
 };
 pub use raw_artifact::{NewRawArtifact, RawArtifactRepo, RawArtifactRepository};
 pub use reindex_job::{

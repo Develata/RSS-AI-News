@@ -3,7 +3,7 @@
 use rss_ai_news_domain::error::ClassifiedError;
 use rss_ai_news_report::RenderConfig;
 use rss_ai_news_storage::{
-    ClaimRequest, PublishAdvanceExtras, PublishState, PublishTimestampField,
+    ClaimRequest, LocalPathReservation, PublishAdvanceExtras, PublishState, PublishTimestampField,
     TerminalAdvanceOutcome, TerminalAdvanceStatus, build_owner_id, lease_expires_at,
 };
 use serde_json::json;
@@ -186,16 +186,27 @@ impl PublishFlow {
         // B2: two categories whose path templates differ only in field order
         // (`{month}/{day}` vs `{day}/{month}`) map different dates to one
         // file. Refuse before writing instead of overwriting the other
-        // category's report; the path is compared as stored.
+        // category's report; the path is compared as stored. R7 N3: the
+        // path is reserved for this record before the file is written, so a
+        // write that lands but is never recorded (a crash, a failed advance)
+        // still holds it.
         if let Some(local_path) = self.ctx.publish_target_local.local_path(&report) {
             match self
                 .ctx
                 .publish_record_repo
-                .find_local_path_holder(&claimed.category_key, &local_path)
+                .reserve_local_path(claimed.id, &owner, &claimed.category_key, &local_path, now)
                 .await
             {
-                Ok(None) => {}
-                Ok(Some(holder)) => {
+                Ok(LocalPathReservation::Reserved) => {}
+                Ok(LocalPathReservation::LeaseLost) => {
+                    return PublishStoreLocalOutcome {
+                        publish_record_id: claimed.id,
+                        status: PublishStoreLocalStatus::Conflicted,
+                        local_path: None,
+                        item_count,
+                    };
+                }
+                Ok(LocalPathReservation::HeldBy(holder)) => {
                     let message = format!(
                         "local path {local_path} already holds the report of category {} \
                          (publish record {}); category {} would overwrite it. Add \

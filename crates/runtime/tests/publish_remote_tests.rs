@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use rss_ai_news_config::RetentionPolicy;
-use rss_ai_news_domain::dto::publish::RenderedReport;
+use rss_ai_news_domain::dto::publish::{RemoteBlob, RenderedReport};
 use rss_ai_news_publish::{
     LocalFsTarget, PublishError, PublishTarget, PublishedArtifact, PublishedBatchArtifact,
 };
@@ -15,7 +15,9 @@ use rss_ai_news_runtime::{
 use sqlx::SqlitePool;
 use time::OffsetDateTime;
 
-use common::{app_config, make_test_pool, publish_deps, seed_rendered_publish_record};
+use common::{
+    app_config, make_test_pool, publish_deps, seed_rendered_publish_record, test_remote_blob,
+};
 
 #[tokio::test]
 async fn publish_remote_succeeds_promotes_articles() {
@@ -295,6 +297,10 @@ struct MockSuccessTarget;
 
 #[async_trait]
 impl PublishTarget for MockSuccessTarget {
+    fn remote_blob(&self, report: &RenderedReport) -> Option<RemoteBlob> {
+        test_remote_blob(report)
+    }
+
     fn batch_is_atomic(&self) -> bool {
         true
     }
@@ -312,6 +318,10 @@ struct MockBatchSuccessTarget;
 
 #[async_trait]
 impl PublishTarget for MockBatchSuccessTarget {
+    fn remote_blob(&self, report: &RenderedReport) -> Option<RemoteBlob> {
+        test_remote_blob(report)
+    }
+
     fn batch_is_atomic(&self) -> bool {
         true
     }
@@ -349,6 +359,10 @@ struct MockRateLimitTarget;
 
 #[async_trait]
 impl PublishTarget for MockRateLimitTarget {
+    fn remote_blob(&self, report: &RenderedReport) -> Option<RemoteBlob> {
+        test_remote_blob(report)
+    }
+
     fn batch_is_atomic(&self) -> bool {
         true
     }
@@ -364,6 +378,10 @@ struct MockAuthFailTarget;
 
 #[async_trait]
 impl PublishTarget for MockAuthFailTarget {
+    fn remote_blob(&self, report: &RenderedReport) -> Option<RemoteBlob> {
+        test_remote_blob(report)
+    }
+
     fn batch_is_atomic(&self) -> bool {
         true
     }
@@ -462,6 +480,10 @@ async fn publish_remote_deadline_also_bounds_preparation() {
 
 #[async_trait]
 impl PublishTarget for NeverCompletesTarget {
+    fn remote_blob(&self, report: &RenderedReport) -> Option<RemoteBlob> {
+        test_remote_blob(report)
+    }
+
     fn batch_is_atomic(&self) -> bool {
         true
     }
@@ -566,6 +588,10 @@ impl IdentifiedTarget {
 
 #[async_trait]
 impl PublishTarget for IdentifiedTarget {
+    fn remote_blob(&self, report: &RenderedReport) -> Option<RemoteBlob> {
+        test_remote_blob(report)
+    }
+
     fn batch_is_atomic(&self) -> bool {
         true
     }
@@ -792,6 +818,10 @@ struct RateLimitedOnce {
 
 #[async_trait]
 impl PublishTarget for RateLimitedOnce {
+    fn remote_blob(&self, report: &RenderedReport) -> Option<RemoteBlob> {
+        test_remote_blob(report)
+    }
+
     fn batch_is_atomic(&self) -> bool {
         true
     }
@@ -974,6 +1004,10 @@ struct LeaseStolenThenRateLimited {
 
 #[async_trait]
 impl PublishTarget for LeaseStolenThenRateLimited {
+    fn remote_blob(&self, report: &RenderedReport) -> Option<RemoteBlob> {
+        test_remote_blob(report)
+    }
+
     fn batch_is_atomic(&self) -> bool {
         true
     }
@@ -1124,6 +1158,10 @@ struct LandedButUnansweredTarget {
 
 #[async_trait]
 impl PublishTarget for LandedButUnansweredTarget {
+    fn remote_blob(&self, report: &RenderedReport) -> Option<RemoteBlob> {
+        test_remote_blob(report)
+    }
+
     fn batch_is_atomic(&self) -> bool {
         true
     }
@@ -1664,6 +1702,10 @@ struct UnansweredAndUncheckableTarget;
 
 #[async_trait]
 impl PublishTarget for UnansweredAndUncheckableTarget {
+    fn remote_blob(&self, report: &RenderedReport) -> Option<RemoteBlob> {
+        test_remote_blob(report)
+    }
+
     fn batch_is_atomic(&self) -> bool {
         true
     }
@@ -1753,4 +1795,131 @@ async fn publish_remote_batch_timeout_with_an_unfinished_check_keeps_every_recor
         );
         assert_referenced_articles_state(&pool, item.publish_record_id, "ready_for_publish").await;
     }
+}
+
+// === R7 N5: no-blob remote targets ===
+
+/// A remote target that records no blob for the reports of `no_blob`
+/// categories (all of them when empty); counts the writes it is asked for.
+struct NoBlobTarget {
+    no_blob: Vec<&'static str>,
+    writes: std::sync::atomic::AtomicUsize,
+}
+
+impl NoBlobTarget {
+    fn new(no_blob: Vec<&'static str>) -> Arc<Self> {
+        Arc::new(Self {
+            no_blob,
+            writes: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn writes(&self) -> usize {
+        self.writes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl PublishTarget for NoBlobTarget {
+    fn batch_is_atomic(&self) -> bool {
+        true
+    }
+
+    fn remote_blob(&self, report: &RenderedReport) -> Option<RemoteBlob> {
+        if self.no_blob.is_empty() || self.no_blob.contains(&report.category_key.as_str()) {
+            None
+        } else {
+            test_remote_blob(report)
+        }
+    }
+
+    async fn publish(&self, report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        MockSuccessTarget.publish(report).await
+    }
+
+    async fn publish_many(
+        &self,
+        reports: &[RenderedReport],
+    ) -> Result<PublishedBatchArtifact, PublishError> {
+        self.writes
+            .fetch_add(reports.len(), std::sync::atomic::Ordering::SeqCst);
+        MockBatchSuccessTarget.publish_many(reports).await
+    }
+}
+
+/// R7 N5, the reviewer's case: a target whose `remote_blob` gives nothing
+/// would write without a recorded candidate, and a crash after a landed
+/// write would lose the articles' ownership. The single path refuses it
+/// before any send: permanent `invalid_path`, nothing written, articles not
+/// promoted.
+#[tokio::test]
+async fn single_write_without_a_recorded_blob_is_refused_before_sending() {
+    let (_dir, pool) = make_test_pool().await;
+    let record_id = seed_stored_local_publish_record(&pool).await;
+    let target = NoBlobTarget::new(Vec::new());
+    let flow = flow(pool.clone(), Some(target.clone()));
+
+    let outcome = flow.publish_remote_record(record_id, remote_opts()).await;
+
+    assert!(
+        matches!(&outcome.status, PublishRemoteStatus::Failed { error_kind } if error_kind == "invalid_path"),
+        "{:?}",
+        outcome.status
+    );
+    assert_eq!(target.writes(), 0, "nothing sent");
+    assert_record_state(&pool, record_id, "failed").await;
+    assert_last_error_kind(&pool, record_id, "invalid_path").await;
+    assert_referenced_articles_state(&pool, record_id, "ready_for_publish").await;
+}
+
+/// R7 N5 in a batch: only the member without a recorded blob fails, before
+/// the send; the other member is written and published.
+#[tokio::test]
+async fn batch_member_without_a_recorded_blob_fails_alone_before_sending() {
+    let (_dir, pool) = make_test_pool().await;
+    let first = seed_stored_local_publish_record(&pool).await;
+    let second = seed_stored_local_publish_record(&pool).await;
+    sqlx::query("UPDATE publish_records SET category_key = 'noblob' WHERE id = ?")
+        .bind(second)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let target = NoBlobTarget::new(vec!["noblob"]);
+    let flow = flow(pool.clone(), Some(target.clone()));
+
+    let outcome = flow
+        .publish_remote_batch(PublishRemoteBatchOptions {
+            items: vec![
+                batch_item(first, "AI", "Daily AI"),
+                batch_item(second, "No blob", "Daily"),
+            ],
+        })
+        .await;
+
+    let mut ids = outcome
+        .items
+        .iter()
+        .map(|item| item.publish_record_id)
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![first, second], "every member reported");
+    let status = |id: i64| {
+        outcome
+            .items
+            .iter()
+            .find(|item| item.publish_record_id == id)
+            .unwrap()
+            .status
+            .clone()
+    };
+    assert_eq!(status(first), PublishRemoteStatus::PublishedRemote);
+    assert!(
+        matches!(&status(second), PublishRemoteStatus::Failed { error_kind } if error_kind == "invalid_path"),
+        "{:?}",
+        status(second)
+    );
+    assert_eq!(target.writes(), 1, "only the first member was written");
+    assert_record_state(&pool, second, "failed").await;
 }

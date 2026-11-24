@@ -229,10 +229,10 @@ pub(super) async fn claim_pending_in_category_pg(
         .map_err(StorageError::from)
 }
 
-pub(super) const ADVANCE_SNAPSHOT_SQL: &str = "UPDATE publish_records SET state = $1, snapshot_frozen_at = $2, local_path = COALESCE($3, local_path), remote_target = COALESCE($4, remote_target), commit_sha = COALESCE($5, commit_sha), lease_owner = NULL, lease_expires_at = NULL, stage_attempt_count = 0, next_attempt_at = NULL, unverified_write_path = NULL, unverified_write_blob_shas = NULL, last_error = NULL, last_error_kind = NULL, updated_at = $6 WHERE id = $7 AND lease_owner = $8 AND state = $9";
-pub(super) const ADVANCE_RENDERED_SQL: &str = "UPDATE publish_records SET state = $1, rendered_at = $2, local_path = COALESCE($3, local_path), remote_target = COALESCE($4, remote_target), commit_sha = COALESCE($5, commit_sha), lease_owner = NULL, lease_expires_at = NULL, stage_attempt_count = 0, next_attempt_at = NULL, unverified_write_path = NULL, unverified_write_blob_shas = NULL, last_error = NULL, last_error_kind = NULL, updated_at = $6 WHERE id = $7 AND lease_owner = $8 AND state = $9";
-pub(super) const ADVANCE_LOCAL_SQL: &str = "UPDATE publish_records SET state = $1, local_stored_at = $2, local_path = COALESCE($3, local_path), remote_target = COALESCE($4, remote_target), commit_sha = COALESCE($5, commit_sha), lease_owner = NULL, lease_expires_at = NULL, stage_attempt_count = 0, next_attempt_at = NULL, unverified_write_path = NULL, unverified_write_blob_shas = NULL, last_error = NULL, last_error_kind = NULL, updated_at = $6 WHERE id = $7 AND lease_owner = $8 AND state = $9";
-pub(super) const ADVANCE_REMOTE_SQL: &str = "UPDATE publish_records SET state = $1, remote_published_at = $2, local_path = COALESCE($3, local_path), remote_target = COALESCE($4, remote_target), commit_sha = COALESCE($5, commit_sha), lease_owner = NULL, lease_expires_at = NULL, stage_attempt_count = 0, next_attempt_at = NULL, unverified_write_path = NULL, unverified_write_blob_shas = NULL, last_error = NULL, last_error_kind = NULL, updated_at = $6 WHERE id = $7 AND lease_owner = $8 AND state = $9";
+pub(super) const ADVANCE_SNAPSHOT_SQL: &str = "UPDATE publish_records SET state = $1, snapshot_frozen_at = $2, local_path = COALESCE($3, local_path), remote_target = COALESCE($4, remote_target), commit_sha = COALESCE($5, commit_sha), lease_owner = NULL, lease_expires_at = NULL, stage_attempt_count = 0, next_attempt_at = NULL, unverified_write_path = NULL, unverified_write_blob_shas = NULL, unverified_write_authorized_at = NULL, last_error = NULL, last_error_kind = NULL, updated_at = $6 WHERE id = $7 AND lease_owner = $8 AND state = $9";
+pub(super) const ADVANCE_RENDERED_SQL: &str = "UPDATE publish_records SET state = $1, rendered_at = $2, local_path = COALESCE($3, local_path), remote_target = COALESCE($4, remote_target), commit_sha = COALESCE($5, commit_sha), lease_owner = NULL, lease_expires_at = NULL, stage_attempt_count = 0, next_attempt_at = NULL, unverified_write_path = NULL, unverified_write_blob_shas = NULL, unverified_write_authorized_at = NULL, last_error = NULL, last_error_kind = NULL, updated_at = $6 WHERE id = $7 AND lease_owner = $8 AND state = $9";
+pub(super) const ADVANCE_LOCAL_SQL: &str = "UPDATE publish_records SET state = $1, local_stored_at = $2, local_path = COALESCE($3, local_path), remote_target = COALESCE($4, remote_target), commit_sha = COALESCE($5, commit_sha), lease_owner = NULL, lease_expires_at = NULL, stage_attempt_count = 0, next_attempt_at = NULL, unverified_write_path = NULL, unverified_write_blob_shas = NULL, unverified_write_authorized_at = NULL, last_error = NULL, last_error_kind = NULL, updated_at = $6 WHERE id = $7 AND lease_owner = $8 AND state = $9";
+pub(super) const ADVANCE_REMOTE_SQL: &str = "UPDATE publish_records SET state = $1, remote_published_at = $2, local_path = COALESCE($3, local_path), remote_target = COALESCE($4, remote_target), commit_sha = COALESCE($5, commit_sha), lease_owner = NULL, lease_expires_at = NULL, stage_attempt_count = 0, next_attempt_at = NULL, unverified_write_path = NULL, unverified_write_blob_shas = NULL, unverified_write_authorized_at = NULL, last_error = NULL, last_error_kind = NULL, updated_at = $6 WHERE id = $7 AND lease_owner = $8 AND state = $9";
 // ── R6: the candidate set and the final-kind rule ──────────────────────
 //
 // `unverified_write_blob_shas` holds distinct git blob ids separated by
@@ -271,7 +271,9 @@ macro_rules! release_candidates {
             $kind,
             " ELSE 'remote_write_unverified' END, unverified_write_path = CASE WHEN ",
             new_candidates!($clear, $remove),
-            " IS NULL THEN NULL ELSE unverified_write_path END, unverified_write_blob_shas = ",
+            " IS NULL THEN NULL ELSE unverified_write_path END, unverified_write_authorized_at = CASE WHEN ",
+            new_candidates!($clear, $remove),
+            " IS NULL THEN NULL ELSE unverified_write_authorized_at END, unverified_write_blob_shas = ",
             new_candidates!($clear, $remove)
         )
     };
@@ -342,11 +344,12 @@ pub(super) const AUTHORIZE_OWNED_RECORDS_PREFIX_SQL: &str =
 pub(super) const SELECT_CANDIDATES_SQL: &str =
     "SELECT unverified_write_path, unverified_write_blob_shas FROM publish_records WHERE id = $1";
 /// R6 / R5-3: records an authorised send — the mark, the pending note
-/// (`$1`), the path (`$2`) and the new candidate set (`$3`) — keeping the
-/// lease and both counters, so a crash between the send and its outcome
-/// leaves a record the next claim recovers at that path. Owner- and
-/// state-guarded.
-pub(super) const RECORD_AUTHORIZED_WRITE_SQL: &str = "UPDATE publish_records SET last_error = $1, last_error_kind = 'remote_write_unverified', unverified_write_path = $2, unverified_write_blob_shas = $3, updated_at = $4 WHERE id = $5 AND lease_owner = $6 AND state = 'stored_local'";
+/// (`$1`), the path (`$2`), the new candidate set (`$3`) and the time of
+/// this authorisation (`$4`, R7 N2: the settle's quiet period counts from
+/// it) — keeping the lease and both counters, so a crash between the send
+/// and its outcome leaves a record the next claim recovers at that path.
+/// Owner- and state-guarded.
+pub(super) const RECORD_AUTHORIZED_WRITE_SQL: &str = "UPDATE publish_records SET last_error = $1, last_error_kind = 'remote_write_unverified', unverified_write_path = $2, unverified_write_blob_shas = $3, unverified_write_authorized_at = $4, updated_at = $4 WHERE id = $5 AND lease_owner = $6 AND state = 'stored_local'";
 /// R5-5 / R5-8 / R6: another record, of another category, that holds remote
 /// destination `$3`: one whose write there is unsettled (`stored_local` or
 /// failed-unknown, marked, recorded at `$3`, initialised for target `$4`) or
@@ -390,60 +393,107 @@ pub(super) const LOCK_REMOTE_DESTINATION_PG_SQL: &str =
 /// destination lock sees what the previous holder committed.
 pub(super) const SET_READ_COMMITTED_PG_SQL: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
 
-/// B2: another category's record that stored its report at local path `$1`
-/// (`$2` = this record's category, `$3` = its id).
+/// B2: another category's record that stored, or reserved, its report at
+/// local path `$1` (`$2` = this record's category).
 pub(super) const FIND_LOCAL_PATH_HOLDER_SQL: &str = "SELECT id, category_key FROM publish_records WHERE local_path = $1 AND category_key <> $2 ORDER BY id ASC LIMIT 1";
+/// B2 / R7 N3: reserves local path `$1` for record `$3` before its file is
+/// written (`$2` = now), guarded by owner `$4` and `rendered`, so a write
+/// that lands but is never recorded still holds the path.
+pub(super) const RESERVE_LOCAL_PATH_SQL: &str = "UPDATE publish_records SET local_path = $1, updated_at = $2 WHERE id = $3 AND lease_owner = $4 AND state = 'rendered'";
+/// R7 N3 (PostgreSQL): serialises the reservations of one local path
+/// (`$1` = the path) for the rest of the transaction.
+pub(super) const LOCK_LOCAL_PATH_PG_SQL: &str =
+    "SELECT pg_advisory_xact_lock(hashtextextended('local:' || $1, 0))";
 
 // ── B1 settle ──────────────────────────────────────────────────────────
 
-/// Columns of a settle candidate (the claim projection).
+/// Columns of a settle candidate (the claim projection plus the time of the
+/// latest authorisation).
 macro_rules! settle_candidate_columns {
     () => {
-        "id, idempotency_key, category_key, report_date, target_timezone, render_version, selection_policy_version, state, remote_target, attempt_count, rendered_at, last_error_kind, unverified_write_path, unverified_write_blob_shas"
+        "id, idempotency_key, category_key, report_date, target_timezone, render_version, selection_policy_version, state, remote_target, attempt_count, rendered_at, last_error_kind, unverified_write_path, unverified_write_blob_shas, unverified_write_authorized_at"
     };
 }
 
-/// Failed-unknown records of `$1` initialised for `$2`, report date `$3` or
-/// later, least recently touched first, at most `$4`. SQLite compares
-/// `updated_at` by instant (`julianday`), as the lease predicates do.
+/// R7 N4: failed-unknown (`failed`, marked) of category `$1` whose snapshot
+/// holds an article this run's selection window could pick: entry time
+/// `COALESCE(published_at, discovered_at)` between `$2` and `$3`, the
+/// comparison the selection makes. Not the report date: `publish --date`
+/// may freeze today's articles into an old date.
+macro_rules! settle_scope {
+    () => {
+        "state = 'failed' AND last_error_kind = 'remote_write_unverified' AND category_key = $1 \
+         AND EXISTS (SELECT 1 FROM publish_items scoped \
+         JOIN articles scoped_article ON scoped_article.id = scoped.article_id \
+         JOIN feed_entries scoped_entry ON scoped_entry.id = scoped_article.origin_feed_entry_id \
+         WHERE scoped.publish_record_id = publish_records.id \
+         AND COALESCE(scoped_entry.published_at, scoped_entry.discovered_at) >= $2 \
+         AND COALESCE(scoped_entry.published_at, scoped_entry.discovered_at) <= $3)"
+    };
+}
+
+/// In-scope records of `$1` initialised for `$4` that hold a recorded write
+/// (path and candidates) and are not waiting out a rate limit (`$5` = now),
+/// least recently touched first, at most `$6`. SQLite compares times by
+/// instant (`julianday`), as the lease predicates do.
 pub(super) const LIST_SETTLE_CANDIDATES_SQLITE_SQL: &str = concat!(
     "SELECT ",
     settle_candidate_columns!(),
-    " FROM publish_records WHERE state = 'failed' AND last_error_kind = 'remote_write_unverified' ",
-    "AND category_key = $1 AND remote_target = $2 AND report_date >= $3 ",
-    "ORDER BY julianday(updated_at) ASC, updated_at ASC, id ASC LIMIT $4"
+    " FROM publish_records WHERE ",
+    settle_scope!(),
+    " AND remote_target = $4 AND unverified_write_path IS NOT NULL ",
+    "AND (next_attempt_at IS NULL OR COALESCE(julianday(next_attempt_at) <= julianday($5), next_attempt_at <= $5)) ",
+    "ORDER BY julianday(updated_at) ASC, updated_at ASC, id ASC LIMIT $6"
 );
 /// PostgreSQL variant of [`LIST_SETTLE_CANDIDATES_SQLITE_SQL`].
 pub(super) const LIST_SETTLE_CANDIDATES_PG_SQL: &str = concat!(
     "SELECT ",
     settle_candidate_columns!(),
-    " FROM publish_records WHERE state = 'failed' AND last_error_kind = 'remote_write_unverified' ",
-    "AND category_key = $1 AND remote_target = $2 AND report_date >= $3 ",
-    "ORDER BY updated_at ASC, id ASC LIMIT $4"
+    " FROM publish_records WHERE ",
+    settle_scope!(),
+    " AND remote_target = $4 AND unverified_write_path IS NOT NULL ",
+    "AND (next_attempt_at IS NULL OR next_attempt_at <= $5) ",
+    "ORDER BY updated_at ASC, id ASC LIMIT $6"
 );
-/// Failed-unknown records of `$1` (report date `$3` or later) that were
-/// initialised for a destination other than `$2` (or none): the settle
-/// reports them skipped. Lowest ids first, at most `$4`. SQLite's `IS NOT`
-/// is the null-safe comparison.
+/// R7 L2: in-scope legacy records of `$1` initialised for `$4` (marked, no
+/// recorded path): never settled automatically, only reported. Lowest ids
+/// first, at most `$5`.
+pub(super) const LIST_SETTLE_LEGACY_SQL: &str = concat!(
+    "SELECT ",
+    settle_candidate_columns!(),
+    " FROM publish_records WHERE ",
+    settle_scope!(),
+    " AND remote_target = $4 AND unverified_write_path IS NULL ",
+    "ORDER BY id ASC LIMIT $5"
+);
+/// In-scope records of `$1` initialised for a destination other than `$4`
+/// (or none): the settle reports them skipped. Lowest ids first, at most
+/// `$5`. SQLite's `IS NOT` is the null-safe comparison.
 pub(super) const LIST_SETTLE_SKIPPED_SQLITE_SQL: &str = concat!(
     "SELECT ",
     settle_candidate_columns!(),
-    " FROM publish_records WHERE state = 'failed' AND last_error_kind = 'remote_write_unverified' ",
-    "AND category_key = $1 AND remote_target IS NOT $2 AND report_date >= $3 ",
-    "ORDER BY id ASC LIMIT $4"
+    " FROM publish_records WHERE ",
+    settle_scope!(),
+    " AND remote_target IS NOT $4 ORDER BY id ASC LIMIT $5"
 );
 /// PostgreSQL variant of [`LIST_SETTLE_SKIPPED_SQLITE_SQL`].
 pub(super) const LIST_SETTLE_SKIPPED_PG_SQL: &str = concat!(
     "SELECT ",
     settle_candidate_columns!(),
-    " FROM publish_records WHERE state = 'failed' AND last_error_kind = 'remote_write_unverified' ",
-    "AND category_key = $1 AND remote_target IS DISTINCT FROM $2 AND report_date >= $3 ",
-    "ORDER BY id ASC LIMIT $4"
+    " FROM publish_records WHERE ",
+    settle_scope!(),
+    " AND remote_target IS DISTINCT FROM $4 ORDER BY id ASC LIMIT $5"
 );
+/// R7 L3: every failed-unknown record, or those of category `$1` when it is
+/// not NULL, lowest ids first (the `publish-audit` listing).
+pub(super) const LIST_FAILED_UNKNOWN_SQL: &str = "SELECT id, category_key, report_date, remote_target, local_stored_at, last_error, unverified_write_path, unverified_write_blob_shas, unverified_write_authorized_at FROM publish_records WHERE state = 'failed' AND last_error_kind = 'remote_write_unverified' AND ($1 IS NULL OR category_key = $1) ORDER BY id ASC";
+/// PostgreSQL variant of [`LIST_FAILED_UNKNOWN_SQL`] (the NULL test needs a
+/// typed parameter).
+pub(super) const LIST_FAILED_UNKNOWN_PG_SQL: &str = "SELECT id, category_key, report_date, remote_target, local_stored_at, last_error, unverified_write_path, unverified_write_blob_shas, unverified_write_authorized_at FROM publish_records WHERE state = 'failed' AND last_error_kind = 'remote_write_unverified' AND ($1::TEXT IS NULL OR category_key = $1) ORDER BY id ASC";
 /// Settle found the report: the remote advance of a failed-unknown record
 /// (`$1` = now, `$2`..`$4` = receipt as in [`ADVANCE_REMOTE_SQL`], `$5` = id),
 /// guarded by `failed` + mark.
-pub(super) const SETTLE_FOUND_SQL: &str = "UPDATE publish_records SET state = 'published_remote', remote_published_at = $1, local_path = COALESCE($2, local_path), remote_target = COALESCE($3, remote_target), commit_sha = COALESCE($4, commit_sha), lease_owner = NULL, lease_expires_at = NULL, stage_attempt_count = 0, next_attempt_at = NULL, unverified_write_path = NULL, unverified_write_blob_shas = NULL, last_error = NULL, last_error_kind = NULL, updated_at = $1 WHERE id = $5 AND state = 'failed' AND last_error_kind = 'remote_write_unverified'";
+pub(super) const SETTLE_FOUND_SQL: &str = "UPDATE publish_records SET state = 'published_remote', remote_published_at = $1, local_path = COALESCE($2, local_path), remote_target = COALESCE($3, remote_target), commit_sha = COALESCE($4, commit_sha), lease_owner = NULL, lease_expires_at = NULL, stage_attempt_count = 0, next_attempt_at = NULL, unverified_write_path = NULL, unverified_write_blob_shas = NULL, unverified_write_authorized_at = NULL, last_error = NULL, last_error_kind = NULL, updated_at = $1 WHERE id = $5 AND state = 'failed' AND last_error_kind = 'remote_write_unverified'";
 /// The articles of record `$2`'s snapshot that are still
 /// `ready_for_publish` become `published`; the others are left as they are.
 pub(super) const SETTLE_PROMOTE_ARTICLES_SQL: &str = "UPDATE articles SET state = 'published', updated_at = $1 WHERE state = 'ready_for_publish' AND id IN (SELECT article_id FROM publish_items WHERE publish_record_id = $2)";
@@ -451,9 +501,10 @@ pub(super) const SETTLE_PROMOTE_ARTICLES_SQL: &str = "UPDATE articles SET state 
 /// them, the order freeze uses, so the two never deadlock.
 pub(super) const SETTLE_LOCK_ARTICLES_PG_SQL: &str = "SELECT id FROM articles WHERE id IN (SELECT article_id FROM publish_items WHERE publish_record_id = $1) ORDER BY id FOR UPDATE";
 /// Settle confirmed the earlier write absent (`$1` = now, `$2` = id).
-pub(super) const SETTLE_ABSENT_SQL: &str = "UPDATE publish_records SET last_error_kind = 'remote_write_absent', unverified_write_path = NULL, unverified_write_blob_shas = NULL, updated_at = $1 WHERE id = $2 AND state = 'failed' AND last_error_kind = 'remote_write_unverified'";
-/// Settle decided nothing (`$1` = now, `$2` = id).
-pub(super) const TOUCH_SETTLE_ATTEMPT_SQL: &str = "UPDATE publish_records SET updated_at = $1 WHERE id = $2 AND state = 'failed' AND last_error_kind = 'remote_write_unverified'";
+pub(super) const SETTLE_ABSENT_SQL: &str = "UPDATE publish_records SET last_error_kind = 'remote_write_absent', unverified_write_path = NULL, unverified_write_blob_shas = NULL, unverified_write_authorized_at = NULL, updated_at = $1 WHERE id = $2 AND state = 'failed' AND last_error_kind = 'remote_write_unverified'";
+/// Settle decided nothing (`$1` = now, `$2` = id, `$3` = the earliest next
+/// settle attempt after a rate limit, NULL = none; S-b).
+pub(super) const TOUCH_SETTLE_ATTEMPT_SQL: &str = "UPDATE publish_records SET updated_at = $1, next_attempt_at = $3 WHERE id = $2 AND state = 'failed' AND last_error_kind = 'remote_write_unverified'";
 pub(super) const RECLAIM_PUBLISH_LEASES_SQL: &str = r#"
 UPDATE publish_records
 SET lease_owner = NULL, lease_expires_at = NULL, updated_at = $1

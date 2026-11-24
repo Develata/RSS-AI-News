@@ -100,11 +100,11 @@ const PINNED_UP_MIGRATIONS: &[(&str, &str)] = &[
     ),
     (
         "migrations/sqlite/0011_publish_unverified_write_candidates.up.sql",
-        "3141391c9f6b967124837754ca29ec212667d0f562342658a70c4e3b82a61ec2",
+        "71d0d7958819f55cbef371f2319c8e559edbb9243303ac5a5c196fb15f7e55bd",
     ),
     (
         "migrations/postgres/0011_publish_unverified_write_candidates.up.sql",
-        "3141391c9f6b967124837754ca29ec212667d0f562342658a70c4e3b82a61ec2",
+        "390994dcc19742ba1eff4e01191d374757319703c2b538df1c34f336b81ad7e6",
     ),
 ];
 

@@ -9,15 +9,23 @@
 //! `remote_published_at`), the retryable / permanent releases and the
 //! exhaustion sweep. After 0008–0010, rows only unreleased code could write
 //! (a recovery mark without a recorded path; a recorded path and blob) are
-//! written with that code's statements (`git show 7da74bb:…`). Then 0011:
+//! written with that code's statements (`git show 7da74bb:…`). Then 0011
+//! quarantines every remote-mode record without a receipt that may have
+//! reached the remote stage (R7 L1):
 //! - (a) `stored_local` + mark + no path → failed-unknown, lease cleared;
-//! - (b) a remote-stage failure whose kind does not prove nothing was
-//!   written → marked, the old kind and error kept in `last_error`;
-//! - definite kinds, earlier-stage failures, published rows and a recorded
-//!   write are left alone (the recorded blob becomes a one-element set).
+//! - (b) a failure after store_local, whatever its last kind (a 401 after an
+//!   earlier PUT timed out included: the last kind overwrote the earlier
+//!   one) → marked, the old kind and error kept in `last_error`;
+//! - (c) `stored_local` with no recorded write, whatever its kind or lease
+//!   (an expired lease the old sweep never reached included) → failed,
+//!   marked, lease cleared;
+//! - earlier-stage failures, published rows and a recorded write are left
+//!   alone (the recorded blob becomes a one-element set, its authorisation
+//!   time its last update).
 //!
-//! The down migration renames the column back and keeps the last
-//! candidate; the data parts stay (lossy, documented in the down file).
+//! The down migration drops the authorisation time, renames the column
+//! back and keeps the last candidate; the data parts stay (lossy,
+//! documented in the down file).
 
 mod common;
 
@@ -75,6 +83,12 @@ RETURNING id, idempotency_key, category_key, report_date, target_timezone,
           render_version, selection_policy_version, state, remote_target,
           attempt_count
 "#;
+
+/// v0.10.4 `sqlite_claim_by_ids` (the record-scoped claim `publish` used),
+/// for one id.
+const V0104_CLAIM_BY_ID_SQLITE_SQL: &str = "UPDATE publish_records SET lease_owner = $1, lease_expires_at = $2, attempt_count = attempt_count + 1, updated_at = $3 WHERE state = $4 AND id IN ($5) AND (lease_expires_at IS NULL OR lease_expires_at < $6) AND attempt_count < $7 RETURNING id, idempotency_key, category_key, report_date, target_timezone, render_version, selection_policy_version, state, remote_target, attempt_count";
+/// v0.10.4 `pg_claim_by_ids`, for one id.
+const V0104_CLAIM_BY_ID_PG_SQL: &str = "UPDATE publish_records SET lease_owner = $1, lease_expires_at = $2, attempt_count = attempt_count + 1, updated_at = $3 WHERE id IN (SELECT id FROM publish_records WHERE state = $4 AND id IN ($5) AND (lease_expires_at IS NULL OR lease_expires_at < $6) AND attempt_count < $7 ORDER BY id FOR UPDATE SKIP LOCKED) RETURNING id, idempotency_key, category_key, report_date, target_timezone, render_version, selection_policy_version, state, remote_target, attempt_count";
 
 /// v0.10.4 `publish_item.rs`.
 const V0104_FREEZE_PUBLISH_RECORD_SQL: &str = r#"
@@ -170,6 +184,9 @@ const R5_MARK_REMOTE_WRITE_PENDING_SQL: &str = "UPDATE publish_records SET last_
 // ── fixture driver ────────────────────────────────────────────────────
 
 const MARK: &str = "remote_write_unverified";
+/// Git blob ids (40 lowercase hex digits: the authorisation takes no other).
+const BLOB_RECORDED: &str = "5bd1e5c0a5e6b0f6d7f3c1aa7c84b25f7e5ef1c2";
+const BLOB_NEWER: &str = "0c8e1f43a2b5a6d1e9c7f0b3d4a5c6e7f8091a2b";
 const PENDING_NOTE: &str =
     "github write intent recorded; whether it was sent and how it ended is not known yet";
 
@@ -248,6 +265,7 @@ fn at() -> OffsetDateTime {
 struct Fixture<'a> {
     pool: &'a StoragePool,
     v0104_claim: &'static str,
+    v0104_claim_by_id: &'static str,
 }
 
 impl Fixture<'_> {
@@ -269,6 +287,25 @@ impl Fixture<'_> {
         )
         .await;
         assert_eq!(claimed, vec![id], "claim {state}");
+    }
+
+    /// v0.10.4 record-scoped claim of `id` in `state`.
+    async fn claim_id(&self, id: i64, state: &str, lease_seconds: i64) {
+        let claimed = exec_ids(
+            self.pool,
+            self.v0104_claim_by_id,
+            &[
+                s("w"),
+                V::T(at() + Duration::seconds(lease_seconds)),
+                V::T(at()),
+                s(state),
+                V::I(id),
+                V::T(at()),
+                V::I(5),
+            ],
+        )
+        .await;
+        assert_eq!(claimed, vec![id], "claim {id} in {state}");
     }
 
     /// v0.10.4 init (`remote_target` = `owner/repo:branch` in remote mode,
@@ -358,6 +395,27 @@ impl Fixture<'_> {
         );
     }
 
+    /// v0.10.4 retryable release with budget left (max 5): the record
+    /// stays in its state, the kind overwritten.
+    async fn retryable(&self, id: i64, kind: &str) {
+        assert_eq!(
+            exec(
+                self.pool,
+                V0104_RELEASE_PUBLISH_RETRYABLE_FAILURE_SQL,
+                &[
+                    V::I(5),
+                    s(&format!("{kind} happened")),
+                    s(kind),
+                    V::T(at()),
+                    V::I(id),
+                    s("w")
+                ]
+            )
+            .await,
+            1
+        );
+    }
+
     async fn permanent(&self, id: i64, kind: &str) {
         assert_eq!(
             exec(
@@ -390,6 +448,10 @@ struct Seeded {
     deferred_mark: i64,
     leased_mark: i64,
     recorded: i64,
+    auth_after_timeout: i64,
+    unswept: i64,
+    stored_timeout: i64,
+    stored_fresh: i64,
 }
 
 async fn seed_v0104(fixture: &Fixture<'_>) -> Vec<i64> {
@@ -484,6 +546,32 @@ async fn seed_v0104(fixture: &Fixture<'_>) -> Vec<i64> {
     let deferred_mark = fixture.stored_local("deferred-mark").await;
     let leased_mark = fixture.stored_local("leased-mark").await;
     let recorded = fixture.stored_local("recorded").await;
+    // R7 L1, the reviewers' rows (created after the sweep above, with ids
+    // above the three the 0010-era claim takes):
+    // - the 4th claim's PUT times out (it may have landed), the 5th gets a
+    //   401 that overwrites that kind;
+    let auth_after_timeout = fixture.stored_local("auth-after-timeout").await;
+    fixture
+        .claim_id(auth_after_timeout, "stored_local", 60)
+        .await;
+    fixture
+        .retryable(auth_after_timeout, "remote_timeout")
+        .await;
+    fixture
+        .claim_id(auth_after_timeout, "stored_local", 60)
+        .await;
+    fixture
+        .permanent(auth_after_timeout, "github_auth_failed")
+        .await;
+    // - a remote attempt that died with its lease, never swept;
+    let unswept = fixture.stored_local("unswept").await;
+    fixture.claim_id(unswept, "stored_local", -1).await;
+    // - a remote timeout with budget left, released to stored_local;
+    let stored_timeout = fixture.stored_local("stored-timeout").await;
+    fixture.claim_id(stored_timeout, "stored_local", 60).await;
+    fixture.retryable(stored_timeout, "remote_timeout").await;
+    // - stored, no remote attempt seen.
+    let stored_fresh = fixture.stored_local("stored-fresh").await;
     vec![
         retryable,
         permanent,
@@ -496,6 +584,10 @@ async fn seed_v0104(fixture: &Fixture<'_>) -> Vec<i64> {
         deferred_mark,
         leased_mark,
         recorded,
+        auth_after_timeout,
+        unswept,
+        stored_timeout,
+        stored_fresh,
     ]
 }
 
@@ -516,6 +608,10 @@ async fn seed_0010(pool: &StoragePool, claim: &'static str, ids: Vec<i64>) -> Se
         deferred_mark,
         leased_mark,
         recorded,
+        auth_after_timeout,
+        unswept,
+        stored_timeout,
+        stored_fresh,
     ] = ids[..]
     else {
         panic!("{ids:?}");
@@ -557,7 +653,7 @@ async fn seed_0010(pool: &StoragePool, claim: &'static str, ids: Vec<i64>) -> Se
     );
     for (id, path, blob) in [
         (leased_mark, NULL, NULL),
-        (recorded, s("reports/recorded.md"), s("blob-recorded")),
+        (recorded, s("reports/recorded.md"), s(BLOB_RECORDED)),
     ] {
         assert_eq!(
             exec(
@@ -590,6 +686,10 @@ async fn seed_0010(pool: &StoragePool, claim: &'static str, ids: Vec<i64>) -> Se
         deferred_mark,
         leased_mark,
         recorded,
+        auth_after_timeout,
+        unswept,
+        stored_timeout,
+        stored_fresh,
     }
 }
 
@@ -645,15 +745,48 @@ async fn assert_0011_conversions(pool: &StoragePool, seeded: &Seeded) {
             "outcome unknown after upgrade (was retry_budget_exhausted): retry budget exhausted"
         )
     );
-    // Untouched: definite kinds, a failure before store_local, published.
+    // (b), R7: a definite last kind no longer exempts the record — it may
+    // have overwritten an earlier ambiguous attempt.
     assert_eq!(
         row(pool, seeded.auth).await,
-        failed("github_auth_failed", "github_auth_failed happened")
+        failed(
+            MARK,
+            "outcome unknown after upgrade (was github_auth_failed): github_auth_failed happened"
+        )
     );
     assert_eq!(
         row(pool, seeded.invalid).await,
-        failed("invalid_path", "invalid_path happened")
+        failed(
+            MARK,
+            "outcome unknown after upgrade (was invalid_path): invalid_path happened"
+        )
     );
+    assert_eq!(
+        row(pool, seeded.auth_after_timeout).await,
+        failed(
+            MARK,
+            "outcome unknown after upgrade (was github_auth_failed): github_auth_failed happened"
+        ),
+        "the last 401 after an earlier ambiguous PUT"
+    );
+    // (c): stored_local without a recorded write, whatever kind or lease.
+    assert_eq!(
+        row(pool, seeded.unswept).await,
+        failed(MARK, "quarantined at upgrade (was stored_local/none): "),
+        "an expired lease the old sweep never reached"
+    );
+    assert_eq!(
+        row(pool, seeded.stored_timeout).await,
+        failed(
+            MARK,
+            "quarantined at upgrade (was stored_local/remote_timeout): remote_timeout happened"
+        )
+    );
+    assert_eq!(
+        row(pool, seeded.stored_fresh).await,
+        failed(MARK, "quarantined at upgrade (was stored_local/none): ")
+    );
+    // Untouched: a failure before store_local, published.
     assert_eq!(
         row(pool, seeded.render_failed).await,
         failed("render_failed", "render_failed happened")
@@ -678,7 +811,8 @@ async fn assert_0011_conversions(pool: &StoragePool, seeded: &Seeded) {
         row(pool, seeded.leased_mark).await,
         failed(MARK, PENDING_NOTE)
     );
-    // A recorded write: still recovering, its blob a one-element set.
+    // A recorded write: still recovering, its blob a one-element set, its
+    // authorisation time its last update (R7 N2).
     assert_eq!(
         row(pool, seeded.recorded).await,
         (
@@ -687,9 +821,32 @@ async fn assert_0011_conversions(pool: &StoragePool, seeded: &Seeded) {
             o(MARK),
             o(PENDING_NOTE),
             o("reports/recorded.md"),
-            o("blob-recorded")
+            o(BLOB_RECORDED)
         )
     );
+    assert_eq!(
+        authorized_and_updated(pool, seeded.recorded).await,
+        (Some(at()), at())
+    );
+    assert_eq!(
+        authorized_and_updated(pool, seeded.unswept).await.0,
+        None,
+        "a legacy row has no recorded write"
+    );
+}
+
+const AUTHORIZED_SQL: &str =
+    "SELECT unverified_write_authorized_at, updated_at FROM publish_records WHERE id = $1";
+
+async fn authorized_and_updated(
+    pool: &StoragePool,
+    id: i64,
+) -> (Option<OffsetDateTime>, OffsetDateTime) {
+    match pool {
+        StoragePool::Sqlite(p) => sqlx::query_as(AUTHORIZED_SQL).bind(id).fetch_one(p).await,
+        StoragePool::Postgres(p) => sqlx::query_as(AUTHORIZED_SQL).bind(id).fetch_one(p).await,
+    }
+    .unwrap()
 }
 
 /// After 0011: one more candidate for the recorded write, so the down
@@ -705,14 +862,17 @@ async fn add_candidate(pool: &StoragePool, recorded: i64) {
                 target_identity: "o/r:main",
                 receipt_target: "github://o/r/main/reports/recorded.md",
                 path: "reports/recorded.md",
-                blob_sha: "blob-newer",
+                blob_sha: BLOB_NEWER,
             }],
             at(),
         )
         .await
         .unwrap();
     assert_eq!(outcome, rss_ai_news_storage::AuthorizeOutcome::Authorized);
-    assert_eq!(row(pool, recorded).await.5, o("blob-recorded,blob-newer"));
+    assert_eq!(
+        row(pool, recorded).await.5,
+        o(&format!("{BLOB_RECORDED},{BLOB_NEWER}"))
+    );
 }
 
 const DOWN_SQL: &str =
@@ -752,6 +912,7 @@ async fn sqlite_0011_converts_released_rows_and_rolls_back_to_one_blob() {
     let fixture = Fixture {
         pool: &storage,
         v0104_claim: V0104_CLAIM_PUBLISH_SQLITE_SQL,
+        v0104_claim_by_id: V0104_CLAIM_BY_ID_SQLITE_SQL,
     };
     let ids = seed_v0104(&fixture).await;
     up_to(sqlx::migrate!("../../migrations/sqlite"), 10)
@@ -783,9 +944,14 @@ async fn sqlite_0011_converts_released_rows_and_rolls_back_to_one_blob() {
             .iter()
             .any(|name| name == "unverified_write_blob_shas")
     );
+    assert!(
+        !columns
+            .iter()
+            .any(|name| name == "unverified_write_authorized_at")
+    );
     assert_eq!(
         after_down(&storage, seeded.recorded).await,
-        (o("blob-newer"), o(MARK)),
+        (o(BLOB_NEWER), o(MARK)),
         "the last candidate is kept"
     );
     assert_eq!(
@@ -805,6 +971,7 @@ async fn pg_0011_converts_released_rows_and_rolls_back_to_one_blob() {
     let fixture = Fixture {
         pool: &storage,
         v0104_claim: V0104_CLAIM_PUBLISH_PG_SQL,
+        v0104_claim_by_id: V0104_CLAIM_BY_ID_PG_SQL,
     };
     let ids = seed_v0104(&fixture).await;
     up_to(sqlx::migrate!("../../migrations/postgres"), 10)
@@ -821,6 +988,7 @@ async fn pg_0011_converts_released_rows_and_rolls_back_to_one_blob() {
     for (column, present) in [
         ("unverified_write_blob_sha", true),
         ("unverified_write_blob_shas", false),
+        ("unverified_write_authorized_at", false),
     ] {
         let has_column: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM information_schema.columns \
@@ -835,7 +1003,7 @@ async fn pg_0011_converts_released_rows_and_rolls_back_to_one_blob() {
     }
     assert_eq!(
         after_down(&storage, seeded.recorded).await,
-        (o("blob-newer"), o(MARK)),
+        (o(BLOB_NEWER), o(MARK)),
         "the last candidate is kept"
     );
     assert_eq!(

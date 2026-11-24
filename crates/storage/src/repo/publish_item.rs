@@ -266,17 +266,19 @@ WHERE id = $2 AND state = 'persisted'
 
 const SELECT_ARTICLE_STATE_SQL: &str = "SELECT state FROM articles WHERE id = $1";
 
-/// Another not-failed publish record that already owns the article. A
-/// failed-unknown record is not an owner here (R6, A3): selection already
-/// left its articles out, and a record frozen before it became
-/// failed-unknown must not be blocked by it.
+/// Another publish record that already owns the article: one that has not
+/// failed, or a failed-unknown one (failed, marked: its report may have
+/// landed; R7 L4). Checked inside the freeze transaction after selection,
+/// so a record that became failed-unknown between the selection and the
+/// freeze still keeps the article out of the new snapshot.
 const SELECT_ACTIVE_SNAPSHOT_OWNER_SQL: &str = r#"
 SELECT owner_record.id
 FROM publish_items owned
 JOIN publish_records owner_record ON owner_record.id = owned.publish_record_id
 WHERE owned.article_id = $1
   AND owner_record.id <> $2
-  AND owner_record.state <> 'failed'
+  AND (owner_record.state <> 'failed'
+       OR owner_record.last_error_kind = 'remote_write_unverified')
 ORDER BY owner_record.id
 LIMIT 1
 "#;
@@ -309,38 +311,62 @@ SET state = 'snapshot_frozen',
     next_attempt_at = NULL,
     unverified_write_path = NULL,
     unverified_write_blob_shas = NULL,
+    unverified_write_authorized_at = NULL,
     last_error = NULL,
     last_error_kind = NULL,
     updated_at = $2
 WHERE id = $3 AND lease_owner = $4 AND state = 'pending'
 "#;
 
-/// Same text on both dialects. One ranking of the non-failed records holding
-/// an article (R3F-P-B1, ADR 0012 §2): published records first, then the
-/// lowest record id. Record `$1` loses an article to every holder ranked above
-/// it, and the reported owner is the top-ranked one, so every loser names the
+/// The rank of a record holding an article (R3F-P-B1, R7 L4): published
+/// first, then failed-unknown (its report may already carry the article),
+/// then every other holder.
+macro_rules! holder_rank {
+    ($record:literal) => {
+        concat!(
+            "CASE WHEN ",
+            $record,
+            ".state IN ('published_local', 'published_remote') THEN 0 WHEN ",
+            $record,
+            ".state = 'failed' AND ",
+            $record,
+            ".last_error_kind = 'remote_write_unverified' THEN 1 ELSE 2 END"
+        )
+    };
+}
+
+/// Same text on both dialects. One ranking of the records holding an
+/// article (R3F-P-B1, ADR 0012 §2): published records first, then
+/// failed-unknown records (R7 L4: a snapshot frozen before its articles'
+/// earlier record became failed-unknown waits until that record is
+/// settled), then the lowest record id. Plain `failed` records hold
+/// nothing. Record `$1` loses an article to every holder ranked above it,
+/// and the reported owner is the top-ranked one, so every loser names the
 /// same winner (a published holder even when a lower unpublished one exists).
-/// A failed-unknown record is no holder here either (R6, A3).
-const SELECT_SNAPSHOT_OWNERSHIP_CONFLICT_SQL: &str = r#"
-SELECT mine.article_id AS article_id, owner_record.id AS owner_record_id
-FROM publish_items mine
-JOIN publish_records mine_record ON mine_record.id = mine.publish_record_id
-JOIN publish_items theirs
-  ON theirs.article_id = mine.article_id
- AND theirs.publish_record_id <> mine.publish_record_id
-JOIN publish_records owner_record ON owner_record.id = theirs.publish_record_id
-WHERE mine.publish_record_id = $1
-  AND owner_record.state <> 'failed'
-  AND (CASE WHEN owner_record.state IN ('published_local', 'published_remote') THEN 0 ELSE 1 END
-         < CASE WHEN mine_record.state IN ('published_local', 'published_remote') THEN 0 ELSE 1 END
-       OR (CASE WHEN owner_record.state IN ('published_local', 'published_remote') THEN 0 ELSE 1 END
-             = CASE WHEN mine_record.state IN ('published_local', 'published_remote') THEN 0 ELSE 1 END
-           AND owner_record.id < mine_record.id))
-ORDER BY mine.position ASC, mine.article_id ASC,
-         CASE WHEN owner_record.state IN ('published_local', 'published_remote') THEN 0 ELSE 1 END ASC,
-         owner_record.id ASC
-LIMIT 1
-"#;
+const SELECT_SNAPSHOT_OWNERSHIP_CONFLICT_SQL: &str = concat!(
+    "SELECT mine.article_id AS article_id, owner_record.id AS owner_record_id \
+     FROM publish_items mine \
+     JOIN publish_records mine_record ON mine_record.id = mine.publish_record_id \
+     JOIN publish_items theirs \
+       ON theirs.article_id = mine.article_id \
+      AND theirs.publish_record_id <> mine.publish_record_id \
+     JOIN publish_records owner_record ON owner_record.id = theirs.publish_record_id \
+     WHERE mine.publish_record_id = $1 \
+       AND (owner_record.state <> 'failed' \
+            OR owner_record.last_error_kind = 'remote_write_unverified') \
+       AND (",
+    holder_rank!("owner_record"),
+    " < ",
+    holder_rank!("mine_record"),
+    " OR (",
+    holder_rank!("owner_record"),
+    " = ",
+    holder_rank!("mine_record"),
+    " AND owner_record.id < mine_record.id)) \
+     ORDER BY mine.position ASC, mine.article_id ASC, ",
+    holder_rank!("owner_record"),
+    " ASC, owner_record.id ASC LIMIT 1"
+);
 
 const LIST_PUBLISH_ITEMS_BY_RECORD_SQL: &str = r#"
 SELECT id, publish_record_id, position, article_id, article_ai_result_id,

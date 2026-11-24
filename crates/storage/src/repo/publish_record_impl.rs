@@ -12,25 +12,29 @@ use crate::{ClaimRequest, ReleaseFailureOutcome, StorageError, StoragePool, clas
 
 use super::{
     publish_record::{
-        AuthorizeOutcome, ClaimedPublishRecord, LocalPathHolder, MAX_RECORDS_PER_WRITE_CHECK,
+        AuthorizeOutcome, ClaimedPublishRecord, ConfirmFoundOutcome, FailedUnknownRecord,
+        LocalPathHolder, LocalPathReservation, MAX_RECORDS_PER_WRITE_CHECK,
         MAX_UNVERIFIED_CANDIDATES, NewPublishRecord, PENDING_WRITE_NOTE, PublishAdvanceExtras,
         PublishRecord, PublishRecordRepo, PublishRecordRepository, PublishState,
-        PublishTimestampField, SettleCandidate, TerminalAdvanceOutcome, TerminalAdvanceStatus,
-        UnverifiedWriteUpdate, WriteAuthorization, parse_candidates,
+        PublishTimestampField, SettleCandidate, SettleScope, TerminalAdvanceOutcome,
+        TerminalAdvanceStatus, UnverifiedWriteUpdate, WriteAuthorization, is_git_blob_id,
+        parse_candidates,
     },
     publish_record_sql::{
         ADVANCE_LOCAL_SQL, ADVANCE_REMOTE_SQL, ADVANCE_RENDERED_SQL, ADVANCE_SNAPSHOT_SQL,
         AUTHORIZE_OWNED_RECORDS_PREFIX_SQL, CREATE_IF_NEW_SQL, FIND_LOCAL_PATH_HOLDER_SQL,
         FIND_REMOTE_DESTINATION_HOLDER_PG_SQL, FIND_REMOTE_DESTINATION_HOLDER_SQLITE_SQL,
-        LIST_SETTLE_CANDIDATES_PG_SQL, LIST_SETTLE_CANDIDATES_SQLITE_SQL,
-        LIST_SETTLE_SKIPPED_PG_SQL, LIST_SETTLE_SKIPPED_SQLITE_SQL, LOCK_REMOTE_DESTINATION_PG_SQL,
+        LIST_FAILED_UNKNOWN_PG_SQL, LIST_FAILED_UNKNOWN_SQL, LIST_SETTLE_CANDIDATES_PG_SQL,
+        LIST_SETTLE_CANDIDATES_SQLITE_SQL, LIST_SETTLE_LEGACY_SQL, LIST_SETTLE_SKIPPED_PG_SQL,
+        LIST_SETTLE_SKIPPED_SQLITE_SQL, LOCK_LOCAL_PATH_PG_SQL, LOCK_REMOTE_DESTINATION_PG_SQL,
         PROMOTE_ARTICLE_PUBLISHED_SQL, PROMOTE_ARTICLES_PUBLISHED_BATCH_PG_SQL,
         RECLAIM_PUBLISH_LEASES_SQL, RECLAIM_PUBLISH_LEASES_SQLITE_SQL, RECORD_AUTHORIZED_WRITE_SQL,
         RELEASE_DEFERRED_RETRY_SQL, RELEASE_EMPTY_SNAPSHOT_SQL, RELEASE_FREEZE_CONFLICT_SQL,
         RELEASE_OWNERSHIP_CONFLICT_SQL, RELEASE_PERMANENT_FAILURE_SQL,
-        RELEASE_PUBLISH_RETRYABLE_FAILURE_SQL, SELECT_CANDIDATES_SQL, SELECT_PUBLISH_RECORD_BY_ID,
-        SELECT_PUBLISH_RECORD_BY_IDEMPOTENCY_KEY, SET_READ_COMMITTED_PG_SQL, SETTLE_ABSENT_SQL,
-        SETTLE_FOUND_SQL, SETTLE_LOCK_ARTICLES_PG_SQL, SETTLE_PROMOTE_ARTICLES_SQL,
+        RELEASE_PUBLISH_RETRYABLE_FAILURE_SQL, RESERVE_LOCAL_PATH_SQL, SELECT_CANDIDATES_SQL,
+        SELECT_PUBLISH_RECORD_BY_ID, SELECT_PUBLISH_RECORD_BY_IDEMPOTENCY_KEY,
+        SET_READ_COMMITTED_PG_SQL, SETTLE_ABSENT_SQL, SETTLE_FOUND_SQL,
+        SETTLE_LOCK_ARTICLES_PG_SQL, SETTLE_PROMOTE_ARTICLES_SQL,
         TERMINALIZE_EXHAUSTED_PUBLISH_SQL, TERMINALIZE_EXHAUSTED_PUBLISH_SQLITE_SQL,
         TOUCH_SETTLE_ATTEMPT_SQL, claim_pending_in_category_pg, claim_pending_in_category_sqlite,
         claim_publish_pg, claim_publish_sqlite, sqlite_lease_cutoff, sqlite_stored_deadline,
@@ -99,9 +103,10 @@ fn fold_members<'a>(
                 member.id
             )));
         }
-        if member.path.is_empty() || member.blob_sha.is_empty() || member.blob_sha.contains(',') {
+        if member.path.is_empty() || !is_git_blob_id(member.blob_sha) {
             return Err(refused_write_check(format!(
-                "record {}: a write authorization needs a path and a blob id without commas",
+                "record {}: a write authorization needs a path and a git blob id \
+                 (40 lowercase hex digits)",
                 member.id
             )));
         }
@@ -536,67 +541,6 @@ impl PublishRecordRepository for PublishRecordRepo {
         }
     }
 
-    async fn owns_publish_records(
-        &self,
-        ids: &[i64],
-        owner: &str,
-        state: PublishState,
-    ) -> Result<bool, StorageError> {
-        let ids = ids
-            .iter()
-            .copied()
-            .collect::<std::collections::BTreeSet<_>>();
-        if ids.is_empty() {
-            return Ok(true);
-        }
-        check_record_count(ids.len())?;
-        // One statement: one snapshot for the whole set, so no takeover can
-        // slip in between the rows of one check.
-        let held = match self.storage_pool() {
-            StoragePool::Sqlite(p) => {
-                let mut builder = QueryBuilder::<Sqlite>::new(
-                    "SELECT COUNT(*) FROM publish_records WHERE lease_owner = ",
-                );
-                builder
-                    .push_bind(owner)
-                    .push(" AND state = ")
-                    .push_bind(state.as_str())
-                    .push(" AND id IN (");
-                let mut separated = builder.separated(", ");
-                for id in &ids {
-                    separated.push_bind(*id);
-                }
-                separated.push_unseparated(")");
-                builder
-                    .build_query_scalar::<i64>()
-                    .fetch_one(p)
-                    .await
-                    .map_err(StorageError::from)?
-            }
-            StoragePool::Postgres(p) => {
-                let mut builder = QueryBuilder::<Postgres>::new(
-                    "SELECT COUNT(*) FROM publish_records WHERE lease_owner = ",
-                );
-                builder
-                    .push_bind(owner)
-                    .push(" AND state = ")
-                    .push_bind(state.as_str())
-                    .push(" AND id IN (");
-                let mut separated = builder.separated(", ");
-                for id in &ids {
-                    separated.push_bind(*id);
-                }
-                separated.push_unseparated(")");
-                builder
-                    .build_query_scalar::<i64>()
-                    .fetch_one(p)
-                    .await
-                    .map_err(StorageError::from)?
-            }
-        };
-        Ok(usize::try_from(held).is_ok_and(|held| held == ids.len()))
-    }
-
     async fn release_permanent_failure(
         &self,
         id: i64,
@@ -638,26 +582,28 @@ impl PublishRecordRepository for PublishRecordRepo {
 
     async fn list_settle_candidates(
         &self,
-        category_key: &str,
-        target_identity: &str,
-        report_date_from: &str,
+        scope: &SettleScope<'_>,
         limit: u32,
     ) -> Result<Vec<SettleCandidate>, StorageError> {
         match self.storage_pool() {
             StoragePool::Sqlite(p) => {
                 sqlx::query_as::<_, SettleCandidate>(LIST_SETTLE_CANDIDATES_SQLITE_SQL)
-                    .bind(category_key)
-                    .bind(target_identity)
-                    .bind(report_date_from)
+                    .bind(scope.category_key)
+                    .bind(scope.window_since)
+                    .bind(scope.window_until)
+                    .bind(scope.target_identity)
+                    .bind(sqlite_lease_cutoff(scope.now))
                     .bind(i64::from(limit))
                     .fetch_all(p)
                     .await
             }
             StoragePool::Postgres(p) => {
                 sqlx::query_as::<_, SettleCandidate>(LIST_SETTLE_CANDIDATES_PG_SQL)
-                    .bind(category_key)
-                    .bind(target_identity)
-                    .bind(report_date_from)
+                    .bind(scope.category_key)
+                    .bind(scope.window_since)
+                    .bind(scope.window_until)
+                    .bind(scope.target_identity)
+                    .bind(scope.now)
                     .bind(i64::from(limit))
                     .fetch_all(p)
                     .await
@@ -666,58 +612,84 @@ impl PublishRecordRepository for PublishRecordRepo {
         .map_err(StorageError::from)
     }
 
-    async fn find_local_path_holder(
+    async fn list_settle_legacy(
         &self,
+        scope: &SettleScope<'_>,
+        limit: u32,
+    ) -> Result<Vec<SettleCandidate>, StorageError> {
+        self.list_settle_by(LIST_SETTLE_LEGACY_SQL, LIST_SETTLE_LEGACY_SQL, scope, limit)
+            .await
+    }
+
+    async fn reserve_local_path(
+        &self,
+        id: i64,
+        owner: &str,
         category_key: &str,
         local_path: &str,
-    ) -> Result<Option<LocalPathHolder>, StorageError> {
+        now: OffsetDateTime,
+    ) -> Result<LocalPathReservation, StorageError> {
         match self.storage_pool() {
             StoragePool::Sqlite(p) => {
-                sqlx::query_as::<_, LocalPathHolder>(FIND_LOCAL_PATH_HOLDER_SQL)
-                    .bind(local_path)
-                    .bind(category_key)
-                    .fetch_optional(p)
-                    .await
+                sqlite_reserve_local_path(p, id, owner, category_key, local_path, now).await
             }
             StoragePool::Postgres(p) => {
-                sqlx::query_as::<_, LocalPathHolder>(FIND_LOCAL_PATH_HOLDER_SQL)
-                    .bind(local_path)
-                    .bind(category_key)
-                    .fetch_optional(p)
-                    .await
+                pg_reserve_local_path(p, id, owner, category_key, local_path, now).await
             }
         }
-        .map_err(StorageError::from)
     }
 
     async fn list_settle_skipped(
         &self,
-        category_key: &str,
-        target_identity: &str,
-        report_date_from: &str,
+        scope: &SettleScope<'_>,
         limit: u32,
     ) -> Result<Vec<SettleCandidate>, StorageError> {
+        self.list_settle_by(
+            LIST_SETTLE_SKIPPED_SQLITE_SQL,
+            LIST_SETTLE_SKIPPED_PG_SQL,
+            scope,
+            limit,
+        )
+        .await
+    }
+
+    async fn list_failed_unknown(
+        &self,
+        category_key: Option<&str>,
+    ) -> Result<Vec<FailedUnknownRecord>, StorageError> {
         match self.storage_pool() {
             StoragePool::Sqlite(p) => {
-                sqlx::query_as::<_, SettleCandidate>(LIST_SETTLE_SKIPPED_SQLITE_SQL)
+                sqlx::query_as::<_, FailedUnknownRecord>(LIST_FAILED_UNKNOWN_SQL)
                     .bind(category_key)
-                    .bind(target_identity)
-                    .bind(report_date_from)
-                    .bind(i64::from(limit))
                     .fetch_all(p)
                     .await
             }
             StoragePool::Postgres(p) => {
-                sqlx::query_as::<_, SettleCandidate>(LIST_SETTLE_SKIPPED_PG_SQL)
+                sqlx::query_as::<_, FailedUnknownRecord>(LIST_FAILED_UNKNOWN_PG_SQL)
                     .bind(category_key)
-                    .bind(target_identity)
-                    .bind(report_date_from)
-                    .bind(i64::from(limit))
                     .fetch_all(p)
                     .await
             }
         }
         .map_err(StorageError::from)
+    }
+
+    async fn confirm_settle_found(
+        &self,
+        id: i64,
+        destination: &WriteAuthorization<'_>,
+        receipt: &PublishAdvanceExtras,
+        now: OffsetDateTime,
+    ) -> Result<ConfirmFoundOutcome, StorageError> {
+        let destination = FoldedMember::new(WriteAuthorization { id, ..*destination });
+        match self.storage_pool() {
+            StoragePool::Sqlite(p) => {
+                sqlite_settle_found(p, id, receipt, now, Some(&destination)).await
+            }
+            StoragePool::Postgres(p) => {
+                pg_settle_found(p, id, receipt, now, Some(&destination)).await
+            }
+        }
     }
 
     async fn settle_found(
@@ -726,10 +698,11 @@ impl PublishRecordRepository for PublishRecordRepo {
         receipt: &PublishAdvanceExtras,
         now: OffsetDateTime,
     ) -> Result<bool, StorageError> {
-        match self.storage_pool() {
-            StoragePool::Sqlite(p) => sqlite_settle_found(p, id, receipt, now).await,
-            StoragePool::Postgres(p) => pg_settle_found(p, id, receipt, now).await,
-        }
+        let outcome = match self.storage_pool() {
+            StoragePool::Sqlite(p) => sqlite_settle_found(p, id, receipt, now, None).await,
+            StoragePool::Postgres(p) => pg_settle_found(p, id, receipt, now, None).await,
+        }?;
+        Ok(outcome == ConfirmFoundOutcome::Settled)
     }
 
     async fn settle_absent(&self, id: i64, now: OffsetDateTime) -> Result<bool, StorageError> {
@@ -740,9 +713,26 @@ impl PublishRecordRepository for PublishRecordRepo {
         &self,
         id: i64,
         now: OffsetDateTime,
+        retry_not_before: Option<OffsetDateTime>,
     ) -> Result<bool, StorageError> {
-        self.guarded_settle_update(TOUCH_SETTLE_ATTEMPT_SQL, id, now)
-            .await
+        let affected = match self.storage_pool() {
+            StoragePool::Sqlite(p) => sqlx::query(TOUCH_SETTLE_ATTEMPT_SQL)
+                .bind(now)
+                .bind(id)
+                .bind(retry_not_before.map(sqlite_stored_deadline))
+                .execute(p)
+                .await
+                .map(|result| result.rows_affected()),
+            StoragePool::Postgres(p) => sqlx::query(TOUCH_SETTLE_ATTEMPT_SQL)
+                .bind(now)
+                .bind(id)
+                .bind(retry_not_before)
+                .execute(p)
+                .await
+                .map(|result| result.rows_affected()),
+        }
+        .map_err(StorageError::from)?;
+        Ok(affected == 1)
     }
 
     async fn reclaim_expired_leases(&self, now: OffsetDateTime) -> Result<u64, StorageError> {
@@ -808,6 +798,40 @@ impl PublishRecordRepository for PublishRecordRepo {
 }
 
 impl PublishRecordRepo {
+    /// A settle list bound as `$1` category, `$2` / `$3` window, `$4` target
+    /// identity, `$5` limit.
+    async fn list_settle_by(
+        &self,
+        sqlite_sql: &'static str,
+        pg_sql: &'static str,
+        scope: &SettleScope<'_>,
+        limit: u32,
+    ) -> Result<Vec<SettleCandidate>, StorageError> {
+        match self.storage_pool() {
+            StoragePool::Sqlite(p) => {
+                sqlx::query_as::<_, SettleCandidate>(sqlite_sql)
+                    .bind(scope.category_key)
+                    .bind(scope.window_since)
+                    .bind(scope.window_until)
+                    .bind(scope.target_identity)
+                    .bind(i64::from(limit))
+                    .fetch_all(p)
+                    .await
+            }
+            StoragePool::Postgres(p) => {
+                sqlx::query_as::<_, SettleCandidate>(pg_sql)
+                    .bind(scope.category_key)
+                    .bind(scope.window_since)
+                    .bind(scope.window_until)
+                    .bind(scope.target_identity)
+                    .bind(i64::from(limit))
+                    .fetch_all(p)
+                    .await
+            }
+        }
+        .map_err(StorageError::from)
+    }
+
     /// A settle UPDATE (`$1` = now, `$2` = id) guarded by failed + mark;
     /// `true` iff it changed the record.
     async fn guarded_settle_update(
@@ -994,14 +1018,17 @@ async fn sqlite_authorize_remote_write(
     Ok(AuthorizeOutcome::Authorized)
 }
 
-/// SQLite: the guarded record UPDATE first (it takes the write lock), then
-/// the snapshot's articles that are still `ready_for_publish`.
+/// SQLite: the guarded record UPDATE first (it takes the write lock), then,
+/// for an operator's confirmation, the holder check of `destination` (a
+/// holder rolls everything back), then the snapshot's articles that are
+/// still `ready_for_publish`.
 async fn sqlite_settle_found(
     pool: &SqlitePool,
     id: i64,
     receipt: &PublishAdvanceExtras,
     now: OffsetDateTime,
-) -> Result<bool, StorageError> {
+    destination: Option<&FoldedMember<'_>>,
+) -> Result<ConfirmFoundOutcome, StorageError> {
     let mut tx = pool.begin().await.map_err(StorageError::from)?;
     let settled = sqlx::query(SETTLE_FOUND_SQL)
         .bind(now)
@@ -1015,7 +1042,17 @@ async fn sqlite_settle_found(
         .rows_affected();
     if settled != 1 {
         tx.rollback().await.map_err(StorageError::from)?;
-        return Ok(false);
+        return Ok(ConfirmFoundOutcome::NotFailedUnknown);
+    }
+    if let Some(destination) = destination
+        && let Some(holder_id) =
+            holder_query!(FIND_REMOTE_DESTINATION_HOLDER_SQLITE_SQL, destination)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(StorageError::from)?
+    {
+        tx.rollback().await.map_err(StorageError::from)?;
+        return Ok(ConfirmFoundOutcome::HeldBy { holder_id });
     }
     sqlx::query(SETTLE_PROMOTE_ARTICLES_SQL)
         .bind(now)
@@ -1024,7 +1061,46 @@ async fn sqlite_settle_found(
         .await
         .map_err(StorageError::from)?;
     tx.commit().await.map_err(StorageError::from)?;
-    Ok(true)
+    Ok(ConfirmFoundOutcome::Settled)
+}
+
+/// SQLite: the reserving UPDATE first (it takes the write lock, so two
+/// reservations of one path serialise), then the holder check; a holder
+/// rolls the reservation back.
+async fn sqlite_reserve_local_path(
+    pool: &SqlitePool,
+    id: i64,
+    owner: &str,
+    category_key: &str,
+    local_path: &str,
+    now: OffsetDateTime,
+) -> Result<LocalPathReservation, StorageError> {
+    let mut tx = pool.begin().await.map_err(StorageError::from)?;
+    let reserved = sqlx::query(RESERVE_LOCAL_PATH_SQL)
+        .bind(local_path)
+        .bind(now)
+        .bind(id)
+        .bind(owner)
+        .execute(&mut *tx)
+        .await
+        .map_err(StorageError::from)?
+        .rows_affected();
+    if reserved != 1 {
+        tx.rollback().await.map_err(StorageError::from)?;
+        return Ok(LocalPathReservation::LeaseLost);
+    }
+    let holder = sqlx::query_as::<_, LocalPathHolder>(FIND_LOCAL_PATH_HOLDER_SQL)
+        .bind(local_path)
+        .bind(category_key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(StorageError::from)?;
+    if let Some(holder) = holder {
+        tx.rollback().await.map_err(StorageError::from)?;
+        return Ok(LocalPathReservation::HeldBy(holder));
+    }
+    tx.commit().await.map_err(StorageError::from)?;
+    Ok(LocalPathReservation::Reserved)
 }
 
 async fn sqlite_release_retryable_failure(
@@ -1380,20 +1456,38 @@ async fn pg_authorize_remote_write(
     Ok(AuthorizeOutcome::Authorized)
 }
 
-/// PostgreSQL: READ COMMITTED as in freeze; the guarded record UPDATE, then
-/// the snapshot's articles locked in id order (the freeze order) and the
-/// ones still `ready_for_publish` promoted.
+/// PostgreSQL: READ COMMITTED as in freeze; for an operator's confirmation
+/// the destination lock of the authorisation and its holder check (a holder
+/// ends it, nothing written); the guarded record UPDATE, then the
+/// snapshot's articles locked in id order (the freeze order) and the ones
+/// still `ready_for_publish` promoted.
 async fn pg_settle_found(
     pool: &PgPool,
     id: i64,
     receipt: &PublishAdvanceExtras,
     now: OffsetDateTime,
-) -> Result<bool, StorageError> {
+    destination: Option<&FoldedMember<'_>>,
+) -> Result<ConfirmFoundOutcome, StorageError> {
     let mut tx = pool.begin().await.map_err(StorageError::from)?;
     sqlx::query(SET_READ_COMMITTED_PG_SQL)
         .execute(&mut *tx)
         .await
         .map_err(StorageError::from)?;
+    if let Some(destination) = destination {
+        sqlx::query(LOCK_REMOTE_DESTINATION_PG_SQL)
+            .bind(destination.receipt_target.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(StorageError::from)?;
+        if let Some(holder_id) = holder_query!(FIND_REMOTE_DESTINATION_HOLDER_PG_SQL, destination)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(StorageError::from)?
+        {
+            tx.rollback().await.map_err(StorageError::from)?;
+            return Ok(ConfirmFoundOutcome::HeldBy { holder_id });
+        }
+    }
     let settled = sqlx::query(SETTLE_FOUND_SQL)
         .bind(now)
         .bind(&receipt.local_path)
@@ -1406,7 +1500,7 @@ async fn pg_settle_found(
         .rows_affected();
     if settled != 1 {
         tx.rollback().await.map_err(StorageError::from)?;
-        return Ok(false);
+        return Ok(ConfirmFoundOutcome::NotFailedUnknown);
     }
     sqlx::query(SETTLE_LOCK_ARTICLES_PG_SQL)
         .bind(id)
@@ -1420,7 +1514,55 @@ async fn pg_settle_found(
         .await
         .map_err(StorageError::from)?;
     tx.commit().await.map_err(StorageError::from)?;
-    Ok(true)
+    Ok(ConfirmFoundOutcome::Settled)
+}
+
+/// PostgreSQL: READ COMMITTED and a transaction-scoped advisory lock on the
+/// path first, so two reservations of one path serialise and the second
+/// sees the first; then the holder check and the reserving UPDATE.
+async fn pg_reserve_local_path(
+    pool: &PgPool,
+    id: i64,
+    owner: &str,
+    category_key: &str,
+    local_path: &str,
+    now: OffsetDateTime,
+) -> Result<LocalPathReservation, StorageError> {
+    let mut tx = pool.begin().await.map_err(StorageError::from)?;
+    sqlx::query(SET_READ_COMMITTED_PG_SQL)
+        .execute(&mut *tx)
+        .await
+        .map_err(StorageError::from)?;
+    sqlx::query(LOCK_LOCAL_PATH_PG_SQL)
+        .bind(local_path)
+        .execute(&mut *tx)
+        .await
+        .map_err(StorageError::from)?;
+    let holder = sqlx::query_as::<_, LocalPathHolder>(FIND_LOCAL_PATH_HOLDER_SQL)
+        .bind(local_path)
+        .bind(category_key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(StorageError::from)?;
+    if let Some(holder) = holder {
+        tx.rollback().await.map_err(StorageError::from)?;
+        return Ok(LocalPathReservation::HeldBy(holder));
+    }
+    let reserved = sqlx::query(RESERVE_LOCAL_PATH_SQL)
+        .bind(local_path)
+        .bind(now)
+        .bind(id)
+        .bind(owner)
+        .execute(&mut *tx)
+        .await
+        .map_err(StorageError::from)?
+        .rows_affected();
+    if reserved != 1 {
+        tx.rollback().await.map_err(StorageError::from)?;
+        return Ok(LocalPathReservation::LeaseLost);
+    }
+    tx.commit().await.map_err(StorageError::from)?;
+    Ok(LocalPathReservation::Reserved)
 }
 
 async fn pg_reclaim_expired_leases(

@@ -596,9 +596,27 @@ impl GitHubTarget {
             http_status: Some(status),
             request_id: github_request_id(response.headers(), self.cfg.token.expose_secret()),
         };
-        let body = read_response_body(response)
+        let body = if (200..300).contains(&status) {
+            read_response_body(response).await
+        } else {
+            // R7 S-a: the status and headers of an error arrived; the body
+            // only adds to the diagnostic. A body that hangs must not keep
+            // the status from the caller until its deadline drops the call.
+            match tokio::time::timeout(
+                crate::deadline::error_body_budget(),
+                read_response_body(response),
+            )
             .await
-            .map_err(|error| with_request_context(error, &context))?;
+            {
+                Ok(body) => body,
+                Err(_) => Err(classify::classify_github_response(
+                    status,
+                    "response body unreadable (timeout)".to_string(),
+                    &rate_limit,
+                )),
+            }
+        }
+        .map_err(|error| with_request_context(error, &context))?;
         if !(200..300).contains(&status) {
             return Err(with_request_context(
                 classify::classify_github_response(

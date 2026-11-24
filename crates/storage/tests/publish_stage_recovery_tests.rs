@@ -458,6 +458,15 @@ async fn candidate_row(pool: &SqlitePool, id: i64) -> CandidateRow {
     .unwrap()
 }
 
+/// R7 N2: `unverified_write_authorized_at` of `id`, as an instant.
+async fn authorized_at(pool: &SqlitePool, id: i64) -> Option<OffsetDateTime> {
+    sqlx::query_scalar("SELECT unverified_write_authorized_at FROM publish_records WHERE id = ?")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 /// `(last_error_kind, unverified_write_path, unverified_write_blob_shas)`.
 async fn kind_path_candidates(
     pool: &SqlitePool,
@@ -476,7 +485,37 @@ fn receipt(path: &str) -> String {
     format!("github://o/r/main/{path}")
 }
 
+/// A git-blob-shaped id for test tag `tag` (R7: an authorisation takes 40
+/// lowercase hex digits only): the tag's ASCII codes in hex, zero-padded.
+fn bid(tag: &str) -> &'static str {
+    let mut hex: String = tag.bytes().map(|byte| format!("{byte:02x}")).collect();
+    while hex.len() < 40 {
+        hex.push('0');
+    }
+    Box::leak(hex.into_boxed_str())
+}
+
+/// The stored candidate set of `tags`, in order.
+fn bids(tags: &[&str]) -> String {
+    tags.iter()
+        .map(|tag| bid(tag))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// A member sending the blob of test tag `tag` ([`bid`]).
 fn member<'a>(
+    id: i64,
+    category_key: &'a str,
+    receipt_target: &'a str,
+    path: &'a str,
+    tag: &str,
+) -> rss_ai_news_storage::WriteAuthorization<'a> {
+    raw_member(id, category_key, receipt_target, path, bid(tag))
+}
+
+/// A member sending `blob_sha` as given.
+fn raw_member<'a>(
     id: i64,
     category_key: &'a str,
     receipt_target: &'a str,
@@ -613,7 +652,7 @@ async fn sqlite_authorize_checks_ownership_then_appends_deduplicated_capped_cand
             some(MARK),
             some(PENDING_WRITE_NOTE),
             some(path),
-            some("a1")
+            some(bid("a1"))
         )
     );
     assert_eq!(
@@ -621,12 +660,20 @@ async fn sqlite_authorize_checks_ownership_then_appends_deduplicated_capped_cand
         ("stored_local".to_string(), 1, 1, some("w1")),
         "lease and counters kept"
     );
+    assert_eq!(
+        authorized_at(&pool, id).await,
+        Some(now()),
+        "R7 N2: the authorisation time"
+    );
     authorize(one("a2"), "w1").await.unwrap();
-    assert_eq!(kind_path_candidates(&pool, id).await.2, some("a1,a2"));
+    assert_eq!(
+        kind_path_candidates(&pool, id).await.2,
+        some(&bids(&["a1", "a2"]))
+    );
     authorize(one("a1"), "w1").await.unwrap();
     assert_eq!(
         kind_path_candidates(&pool, id).await.2,
-        some("a1,a2"),
+        some(&bids(&["a1", "a2"])),
         "an authorised blob is not added twice"
     );
 
@@ -637,7 +684,7 @@ async fn sqlite_authorize_checks_ownership_then_appends_deduplicated_capped_cand
             AuthorizeOutcome::Authorized
         );
     }
-    let full = some("a1,a2,a3,a4,a5,a6,a7,a8");
+    let full = some(&bids(&["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"]));
     assert_eq!(MAX_UNVERIFIED_CANDIDATES, 8);
     assert_eq!(kind_path_candidates(&pool, id).await.2, full);
     assert_eq!(
@@ -669,8 +716,54 @@ async fn sqlite_authorize_checks_ownership_then_appends_deduplicated_capped_cand
             ],
             "a repeated id",
         ),
-        (one("b,1"), "a blob id with a comma"),
-        (one(""), "an empty blob id"),
+        (
+            vec![raw_member(id, "ai", receipt, path, "")],
+            "an empty blob id",
+        ),
+        (
+            vec![raw_member(
+                id,
+                "ai",
+                receipt,
+                path,
+                "61310000000000000000000000000000000000,1",
+            )],
+            "a blob id with a comma",
+        ),
+        (
+            vec![raw_member(id, "ai", receipt, path, "a1")],
+            "a short blob id (R7: 40 hex digits only)",
+        ),
+        (
+            vec![raw_member(
+                id,
+                "ai",
+                receipt,
+                path,
+                "6131000000000000000000000000000000000000a",
+            )],
+            "41 digits",
+        ),
+        (
+            vec![raw_member(
+                id,
+                "ai",
+                receipt,
+                path,
+                "6131000000000000000000000000000000000ABC",
+            )],
+            "upper-case hex",
+        ),
+        (
+            vec![raw_member(
+                id,
+                "ai",
+                receipt,
+                path,
+                "613100000000000000000000000000000000000g",
+            )],
+            "a non-hex digit",
+        ),
     ] {
         assert!(authorize(members, "w1").await.is_err(), "{why}");
     }
@@ -678,32 +771,11 @@ async fn sqlite_authorize_checks_ownership_then_appends_deduplicated_capped_cand
         .map(|n| member(n, "ai", receipt, path, "a1"))
         .collect::<Vec<_>>();
     assert!(authorize(too_many, "w1").await.is_err(), "more than 500");
-    assert!(
-        repo.owns_publish_records(
-            &(0..501).collect::<Vec<_>>(),
-            "w1",
-            PublishState::StoredLocal
-        )
-        .await
-        .is_err(),
-        "the ownership check has the same cap"
-    );
     assert_eq!(candidate_row(&pool, id).await, before);
     assert_eq!(
         authorize(Vec::new(), "w1").await.unwrap(),
         AuthorizeOutcome::Authorized,
         "no members: nothing to check"
-    );
-    assert!(
-        repo.owns_publish_records(&[id], "w1", PublishState::StoredLocal)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .owns_publish_records(&[id], "other", PublishState::StoredLocal)
-            .await
-            .unwrap()
     );
 }
 
@@ -887,7 +959,7 @@ async fn sqlite_authorize_is_held_by_another_categorys_destination() {
         } else {
             assert_eq!(
                 kind_path_candidates(&pool, me).await,
-                (some(MARK), some(path), some("abc")),
+                (some(MARK), some(path), some(bid("abc"))),
                 "{why}"
             );
         }
@@ -1010,7 +1082,7 @@ async fn sqlite_concurrent_authorizations_clear_one_writer_per_destination() {
     );
     assert_eq!(
         kind_path_candidates(&pool, winner).await,
-        (some(MARK), some("p.md"), some("abc"))
+        (some(MARK), some("p.md"), some(bid("abc")))
     );
     assert_eq!(
         kind_path_candidates(&pool, loser).await,
@@ -1091,8 +1163,13 @@ async fn sqlite_releases_apply_the_candidate_update_and_the_final_kind_rule() {
     defer(owner, UnverifiedWriteUpdate::Keep).await;
     assert_eq!(
         kind_path_candidates(&pool, id).await,
-        (some(MARK), some(path), some("b1,b2")),
+        (some(MARK), some(path), some(&bids(&["b1", "b2"]))),
         "Keep: the mark stays although the caller's kind differs"
+    );
+    assert_eq!(
+        authorized_at(&pool, id).await,
+        Some(now()),
+        "kept with the set"
     );
     let scanned = repo
         .claim_local_for_remote_publish(&ClaimRequest {
@@ -1102,22 +1179,31 @@ async fn sqlite_releases_apply_the_candidate_update_and_the_final_kind_rule() {
         .await
         .unwrap();
     assert_eq!(scanned.len(), 1);
-    assert_eq!(scanned[0].unverified_candidates(), vec!["b1", "b2"]);
+    assert_eq!(
+        scanned[0].unverified_candidates(),
+        vec![bid("b1"), bid("b2")]
+    );
     assert_eq!(scanned[0].unverified_write_path.as_deref(), Some(path));
-    defer("scan".to_string(), UnverifiedWriteUpdate::Remove("b1")).await;
+    defer("scan".to_string(), UnverifiedWriteUpdate::Remove(bid("b1"))).await;
     assert_eq!(
         kind_path_candidates(&pool, id).await,
-        (some(MARK), some(path), some("b2")),
+        (some(MARK), some(path), some(bid("b2"))),
         "Remove: one id"
+    );
+    assert_eq!(
+        authorized_at(&pool, id).await,
+        Some(now()),
+        "the set remains"
     );
     let owner = next_owner();
     claim_stored(&repo, id, &owner).await;
-    defer(owner, UnverifiedWriteUpdate::Remove("b2")).await;
+    defer(owner, UnverifiedWriteUpdate::Remove(bid("b2"))).await;
     assert_eq!(
         kind_path_candidates(&pool, id).await,
         (some("github_rate_limit"), None, None),
         "Remove of the last id: the caller's kind, no path"
     );
+    assert_eq!(authorized_at(&pool, id).await, None, "reset with the set");
     let owner = next_owner();
     arm(&repo, id, &owner, &receipt, &["c1", "c2"]).await;
     defer(owner, UnverifiedWriteUpdate::Clear).await;
@@ -1126,6 +1212,7 @@ async fn sqlite_releases_apply_the_candidate_update_and_the_final_kind_rule() {
         (some("github_rate_limit"), None, None),
         "Clear"
     );
+    assert_eq!(authorized_at(&pool, id).await, None, "Clear resets it");
 
     // Charged, keeping the mark.
     let charged = |owner: String, update: UnverifiedWriteUpdate<'static>| {
@@ -1152,14 +1239,14 @@ async fn sqlite_releases_apply_the_candidate_update_and_the_final_kind_rule() {
     charged(owner, UnverifiedWriteUpdate::Keep).await;
     assert_eq!(
         kind_path_candidates(&pool, id).await,
-        (some(MARK), some(path), some("d1,d2"))
+        (some(MARK), some(path), some(&bids(&["d1", "d2"])))
     );
     let owner = next_owner();
     claim_stored(&repo, id, &owner).await;
-    charged(owner, UnverifiedWriteUpdate::Remove("d2")).await;
+    charged(owner, UnverifiedWriteUpdate::Remove(bid("d2"))).await;
     assert_eq!(
         kind_path_candidates(&pool, id).await,
-        (some(MARK), some(path), some("d1"))
+        (some(MARK), some(path), some(bid("d1")))
     );
     let owner = next_owner();
     claim_stored(&repo, id, &owner).await;
@@ -1197,12 +1284,13 @@ async fn sqlite_releases_apply_the_candidate_update_and_the_final_kind_rule() {
     );
     assert_eq!(
         kind_path_candidates(&pool, id).await,
-        (some(MARK), some(path), some("f1"))
+        (some(MARK), some(path), some(bid("f1")))
     );
 
     // A stage advance clears.
     let owner = next_owner();
-    claim_stored(&repo, id, &owner).await;
+    arm(&repo, id, &owner, &receipt, &["f2"]).await;
+    assert!(authorized_at(&pool, id).await.is_some());
     let advanced = repo
         .release_terminal_advance_with_articles(
             id,
@@ -1218,6 +1306,7 @@ async fn sqlite_releases_apply_the_candidate_update_and_the_final_kind_rule() {
         .unwrap();
     assert_eq!(advanced.status, TerminalAdvanceStatus::Advanced);
     assert_eq!(kind_path_candidates(&pool, id).await, (None, None, None));
+    assert_eq!(authorized_at(&pool, id).await, None, "an advance resets it");
 
     // Permanent: Keep with candidates → failed-unknown; Remove of the last
     // or Clear → failed with the caller's kind.
@@ -1226,12 +1315,12 @@ async fn sqlite_releases_apply_the_candidate_update_and_the_final_kind_rule() {
             "permanent-keep",
             &["g1"][..],
             UnverifiedWriteUpdate::Keep,
-            (some(MARK), some(path), some("g1")),
+            (some(MARK), some(path), some(bid("g1"))),
         ),
         (
             "permanent-remove",
             &["g1"][..],
-            UnverifiedWriteUpdate::Remove("g1"),
+            UnverifiedWriteUpdate::Remove(bid("g1")),
             (some("github_auth_failed"), None, None),
         ),
         (
@@ -1277,7 +1366,7 @@ async fn sqlite_releases_apply_the_candidate_update_and_the_final_kind_rule() {
     let (state, kind, _, row_path, candidates) = candidate_row(&pool, swept).await;
     assert_eq!(
         (state.as_str(), kind, row_path, candidates),
-        ("failed", some(MARK), some(path), some("h1"))
+        ("failed", some(MARK), some(path), some(bid("h1")))
     );
 }
 
@@ -1416,10 +1505,23 @@ async fn sqlite_deferred_retry_keeps_state_refunds_the_claim_and_persists_the_wa
     assert_eq!(wait, None, "None clears the wait");
 }
 
-/// B2: the holder of a local path is the lowest-id record of another
-/// category whose `local_path` is that exact spelling, in any state.
+/// `local_path` of `id`.
+async fn local_path_of(pool: &SqlitePool, id: i64) -> Option<String> {
+    sqlx::query_scalar("SELECT local_path FROM publish_records WHERE id = ?")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// B2 / R7 N3: reserving a local path checks the holders — the lowest-id
+/// record of another category whose `local_path` (stored or reserved) is
+/// that exact spelling, in any state — and, with none, records the path on
+/// the asking record, guarded by its owner and `rendered`. A held or lost
+/// reservation writes nothing; a reserved path holds it for the others.
 #[tokio::test]
-async fn sqlite_local_path_holder_is_another_categorys_record_at_that_spelling() {
+async fn sqlite_reserve_local_path_checks_other_categories_then_reserves() {
+    use rss_ai_news_storage::{LocalPathHolder, LocalPathReservation, PublishState};
     let (_dir, pool) = make_test_pool().await;
     let repo = PublishRecordRepo::new(pool.clone());
     let path = "/out/01/02.md";
@@ -1439,30 +1541,106 @@ async fn sqlite_local_path_holder_is_another_categorys_record_at_that_spelling()
             .unwrap();
         ids.push(id);
     }
-    let holder = |id: i64, category: &str| {
-        Some(rss_ai_news_storage::LocalPathHolder {
+    // A `rendered` record of `category`, claimed by `owner`.
+    let rendered = |key: String, category: &'static str, owner: String| {
+        let (pool, repo) = (pool.clone(), repo.clone());
+        async move {
+            let id = seed_record(&pool, &key, "rendered", 0, None).await;
+            sqlx::query("UPDATE publish_records SET category_key = ? WHERE id = ?")
+                .bind(category)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let claimed = repo
+                .claim_publish_by_ids(&claim_at(now(), &owner), PublishState::Rendered, &[id])
+                .await
+                .unwrap();
+            assert_eq!(claimed.len(), 1);
+            id
+        }
+    };
+    let held = |id: i64, category: &str| {
+        LocalPathReservation::HeldBy(LocalPathHolder {
             id,
             category_key: category.to_string(),
         })
     };
-    for (category, local_path, expected, why) in [
+    let mut reserved = Vec::new();
+    for (round, (category, local_path, expected, why)) in [
+        ("news", path, held(ids[0], "ai"), "lowest id of the others"),
+        ("ai", path, held(ids[1], "math"), "own category skipped"),
+        ("math", path, held(ids[0], "ai"), "any state holds"),
         (
             "news",
-            path,
-            holder(ids[0], "ai"),
-            "lowest id of the others",
+            "/out/./01/02.md",
+            LocalPathReservation::Reserved,
+            "compared as stored",
         ),
-        ("ai", path, holder(ids[1], "math"), "own category skipped"),
-        ("math", path, holder(ids[0], "ai"), "any state holds"),
-        ("news", "/out/./01/02.md", None, "compared as stored"),
-        ("news", "/out/01/03.md", None, "other path"),
-    ] {
+        (
+            "news",
+            "/out/01/03.md",
+            LocalPathReservation::Reserved,
+            "other path",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let owner = format!("lp-w{round}");
+        let me = rendered(format!("lp-me-{round}"), category, owner.clone()).await;
+        let is_reserved = expected == LocalPathReservation::Reserved;
         assert_eq!(
-            repo.find_local_path_holder(category, local_path)
+            repo.reserve_local_path(me, &owner, category, local_path, now())
                 .await
                 .unwrap(),
             expected,
             "{why}"
         );
+        assert_eq!(
+            local_path_of(&pool, me).await.as_deref(),
+            is_reserved.then_some(local_path),
+            "{why}: the path is written only when reserved"
+        );
+        if is_reserved {
+            reserved.push((me, owner));
+        }
     }
+    let (news_record, news_owner) = reserved.pop().unwrap();
+
+    // The reservation holds the path for another category (R7 N3).
+    let ai = rendered("lp-ai".to_string(), "ai", "lp-wai".to_string()).await;
+    assert_eq!(
+        repo.reserve_local_path(ai, "lp-wai", "ai", "/out/01/03.md", now())
+            .await
+            .unwrap(),
+        held(news_record, "news")
+    );
+    // The same record may reserve its path again (a retry).
+    assert_eq!(
+        repo.reserve_local_path(news_record, &news_owner, "news", "/out/01/03.md", now())
+            .await
+            .unwrap(),
+        LocalPathReservation::Reserved
+    );
+    // Another owner, or a record no longer `rendered`: lost, nothing written.
+    let other = rendered("lp-other".to_string(), "ai", "lp-wo".to_string()).await;
+    assert_eq!(
+        repo.reserve_local_path(other, "someone-else", "ai", "/out/09.md", now())
+            .await
+            .unwrap(),
+        LocalPathReservation::LeaseLost
+    );
+    sqlx::query("UPDATE publish_records SET state = 'stored_local' WHERE id = ?")
+        .bind(other)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.reserve_local_path(other, "lp-wo", "ai", "/out/09.md", now())
+            .await
+            .unwrap(),
+        LocalPathReservation::LeaseLost
+    );
+    assert_eq!(local_path_of(&pool, other).await, None);
 }

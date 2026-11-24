@@ -1,10 +1,12 @@
 //! Local + remote (GitHub) publishing of rendered reports.
 
+pub mod deadline;
 pub mod error;
 pub mod github;
 pub mod local;
 pub mod target;
 
+pub use deadline::with_request_deadline;
 pub use error::{GitHubRequestContext, PublishError, REMOTE_WRITE_UNVERIFIED_KIND};
 pub use github::{GitHubTarget, GitHubTargetConfig};
 pub use local::LocalFsTarget;

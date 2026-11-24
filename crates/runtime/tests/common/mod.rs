@@ -17,11 +17,35 @@ use rss_ai_news_config::{
 use rss_ai_news_domain::Score0To100;
 use rss_ai_news_domain::dto::extract::ArticleFetchTask;
 use rss_ai_news_domain::dto::feed::FeedFetchRequest;
-use rss_ai_news_domain::dto::publish::RenderedReport;
+use rss_ai_news_domain::dto::publish::{RemoteBlob, RenderedReport};
 use rss_ai_news_domain::state::FeedKind;
 use rss_ai_news_extractor::{ExtractorError, HtmlFetcher, RawHtmlFetch};
 use rss_ai_news_feed::{FeedError, FeedFetcher, fetcher::RawFeedFetch};
 use rss_ai_news_publish::{PublishError, PublishTarget, PublishedArtifact};
+
+/// R7 N5: every remote write records a blob. A test double's recorded
+/// write: a path of its own record (`records/<id>/<relative path>`, so two
+/// records of one category and date never collide in a batch) and the git
+/// blob id of the report's content.
+pub fn test_remote_blob(report: &RenderedReport) -> Option<RemoteBlob> {
+    use sha1::{Digest, Sha1};
+    let content = report.markdown_content.as_bytes();
+    let mut hasher = Sha1::new();
+    hasher.update(format!("blob {}\0", content.len()).as_bytes());
+    hasher.update(content);
+    let blob_sha = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Some(RemoteBlob {
+        path: format!(
+            "records/{}/{}",
+            report.publish_record_id, report.relative_path
+        ),
+        blob_sha,
+    })
+}
 use rss_ai_news_runtime::{
     AiDeps, BackfillDeps, ExtractDeps, IngestDeps, PublishDeps, RebuildReportDeps, ReindexDeps,
     RunMeta,
@@ -683,6 +707,10 @@ pub struct MockFailingTarget;
 
 #[async_trait]
 impl PublishTarget for MockFailingTarget {
+    fn remote_blob(&self, report: &RenderedReport) -> Option<RemoteBlob> {
+        test_remote_blob(report)
+    }
+
     fn batch_is_atomic(&self) -> bool {
         true
     }
@@ -714,6 +742,10 @@ impl MockOnceRetryableThenInner {
 
 #[async_trait]
 impl PublishTarget for MockOnceRetryableThenInner {
+    fn remote_blob(&self, report: &RenderedReport) -> Option<RemoteBlob> {
+        self.inner.remote_blob(report)
+    }
+
     fn batch_is_atomic(&self) -> bool {
         self.inner.batch_is_atomic()
     }

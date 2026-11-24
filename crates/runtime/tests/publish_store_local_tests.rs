@@ -399,6 +399,87 @@ async fn set_category_and_date(pool: &SqlitePool, id: i64, category: &str, date:
         .unwrap();
 }
 
+/// R7 N3: a local target that writes the report, then fails as a process
+/// that died between the file replace and the advance would leave it.
+struct WritesThenFails(LocalFsTarget);
+
+#[async_trait::async_trait]
+impl rss_ai_news_publish::PublishTarget for WritesThenFails {
+    fn local_path(
+        &self,
+        report: &rss_ai_news_domain::dto::publish::RenderedReport,
+    ) -> Option<String> {
+        self.0.local_path(report)
+    }
+
+    async fn publish(
+        &self,
+        report: &rss_ai_news_domain::dto::publish::RenderedReport,
+    ) -> Result<rss_ai_news_publish::PublishedArtifact, rss_ai_news_publish::PublishError> {
+        rss_ai_news_publish::PublishTarget::publish(&self.0, report).await?;
+        Err(rss_ai_news_publish::PublishError::LocalIoError(
+            std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "injected: died after the replace, before the advance",
+            ),
+        ))
+    }
+}
+
+/// R7 N3, the reviewer's sequence: category ai writes `01/02.md` but its
+/// advance never records it (here an injected failure after the replace).
+/// Because the path was reserved before the write, category math on a later
+/// date — `{DD}/{MM}` naming the same file — is still refused and the file
+/// keeps ai's report.
+#[tokio::test]
+async fn a_written_but_unrecorded_local_file_is_still_held_against_another_category() {
+    let (_dir, pool) = make_test_pool().await;
+    let rendered_at = fixed_time();
+    let ai = seed_rendered_publish_record(&pool, None, rendered_at).await;
+    let math = seed_rendered_publish_record(&pool, None, rendered_at).await;
+    set_category_and_date(&pool, ai, "ai", "2026-01-02").await;
+    set_category_and_date(&pool, math, "math", "2026-02-01").await;
+    let output_dir = tempfile::tempdir().unwrap();
+    let crashing = flow(
+        pool.clone(),
+        Arc::new(WritesThenFails(LocalFsTarget::new(
+            output_dir.path().to_path_buf(),
+        ))),
+    );
+    let mut ai_opts = store_opts(rendered_at);
+    ai_opts.path_template = Some("{MM}/{DD}.md".to_string());
+    let crashed = crashing.store_local_record(ai, ai_opts).await;
+    assert!(
+        matches!(crashed.status, PublishStoreLocalStatus::Failed { .. }),
+        "{:?}",
+        crashed.status
+    );
+    let file = output_dir.path().join("01").join("02.md");
+    assert!(file.exists(), "the replace happened");
+    std::fs::write(&file, "ai report").unwrap();
+
+    let flow = flow(
+        pool.clone(),
+        Arc::new(LocalFsTarget::new(output_dir.path().to_path_buf())),
+    );
+    let mut math_opts = store_opts(rendered_at);
+    math_opts.path_template = Some("{DD}/{MM}.md".to_string());
+    let refused = flow.store_local_record(math, math_opts).await;
+
+    assert_eq!(
+        refused.status,
+        PublishStoreLocalStatus::Failed {
+            error_kind: "local_path_conflict".to_string()
+        }
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "ai report");
+    // The same record retrying its own path is allowed.
+    let mut retry_opts = store_opts(rendered_at);
+    retry_opts.path_template = Some("{MM}/{DD}.md".to_string());
+    let retried = flow.store_local_record(ai, retry_opts).await;
+    assert_eq!(retried.status, PublishStoreLocalStatus::PublishedLocal);
+}
+
 fn flow(pool: SqlitePool, target: Arc<dyn rss_ai_news_publish::PublishTarget>) -> PublishFlow {
     let app = Arc::new(app_config(RetentionPolicy::Always, 1));
     let ctx = Arc::new(publish_deps(pool, app, target, None));

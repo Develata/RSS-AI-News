@@ -43,9 +43,10 @@ pub use repo::{
     UnverifiedWriteUpdate, UpdateContentHashOutcome, UpdateLinkHashOutcome,
 };
 pub use repo::{
-    AuthorizeOutcome, LocalPathHolder, MAX_RECORDS_PER_WRITE_CHECK, MAX_UNVERIFIED_CANDIDATES,
-    PENDING_WRITE_NOTE, REMOTE_WRITE_ABSENT_KIND, SettleCandidate, UNVERIFIED_WRITE_MARK_KIND,
-    WriteAuthorization,
+    AuthorizeOutcome, ConfirmFoundOutcome, FailedUnknownRecord, LocalPathHolder,
+    LocalPathReservation, MAX_RECORDS_PER_WRITE_CHECK, MAX_UNVERIFIED_CANDIDATES,
+    PENDING_WRITE_NOTE, REMOTE_WRITE_ABSENT_KIND, SettleCandidate, SettleScope,
+    UNVERIFIED_WRITE_MARK_KIND, WriteAuthorization, is_git_blob_id,
 };
 pub use repo::{FeedEndpoint, FreshWindow, ShareMark, ShareSide, ShareStage};
 pub use repo::{

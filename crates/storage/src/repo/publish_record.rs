@@ -70,6 +70,10 @@ pub struct ClaimedPublishRecord {
     /// commas, in the order the sends were authorised; read it with
     /// [`Self::unverified_candidates`].
     pub unverified_write_blob_shas: Option<String>,
+    /// R7 N2: when the latest candidate was authorised. Read by the settle
+    /// lists only (a claim leaves it `None`).
+    #[sqlx(default)]
+    pub unverified_write_authorized_at: Option<OffsetDateTime>,
 }
 
 impl ClaimedPublishRecord {
@@ -82,12 +86,75 @@ impl ClaimedPublishRecord {
     }
 }
 
-/// B2: a record of another category that already stored its report at a
-/// local path.
+/// B2: a record of another category that already stored, or reserved, its
+/// report at a local path.
 #[derive(Debug, Clone, PartialEq, Eq, FromRow)]
 pub struct LocalPathHolder {
     pub id: i64,
     pub category_key: String,
+}
+
+/// Outcome of [`PublishRecordRepository::reserve_local_path`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalPathReservation {
+    /// The path is the record's now; write the file.
+    Reserved,
+    /// Another category's record holds the path; nothing was written.
+    HeldBy(LocalPathHolder),
+    /// The caller no longer holds the record in `rendered`.
+    LeaseLost,
+}
+
+/// R7 N4: which failed-unknown records one settle covers: those of
+/// `category_key` whose snapshot holds an article with an entry time in the
+/// run's selection window `[window_since, window_until]` (the comparison
+/// selection makes). `now` is the clock a rate-limit wait is compared with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettleScope<'a> {
+    pub category_key: &'a str,
+    pub target_identity: &'a str,
+    pub window_since: OffsetDateTime,
+    pub window_until: OffsetDateTime,
+    pub now: OffsetDateTime,
+}
+
+/// R7 L3: a failed-unknown record as `publish-audit` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct FailedUnknownRecord {
+    pub id: i64,
+    pub category_key: String,
+    pub report_date: String,
+    pub remote_target: Option<String>,
+    pub local_stored_at: Option<OffsetDateTime>,
+    pub last_error: Option<String>,
+    pub unverified_write_path: Option<String>,
+    pub unverified_write_blob_shas: Option<String>,
+    pub unverified_write_authorized_at: Option<OffsetDateTime>,
+}
+
+impl FailedUnknownRecord {
+    /// The candidate set, oldest first; empty for a legacy record.
+    pub fn unverified_candidates(&self) -> Vec<String> {
+        parse_candidates(self.unverified_write_blob_shas.as_deref())
+    }
+
+    /// A record without a recorded write (R7 L1: what migration 0011
+    /// quarantined): never settled automatically.
+    pub fn is_legacy(&self) -> bool {
+        self.unverified_write_path.is_none()
+    }
+}
+
+/// Outcome of [`PublishRecordRepository::confirm_settle_found`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmFoundOutcome {
+    /// Recorded as published at the destination.
+    Settled,
+    /// `holder_id`, a record of another category, holds the destination;
+    /// nothing was written.
+    HeldBy { holder_id: i64 },
+    /// The record is no longer failed-unknown; nothing was written.
+    NotFailedUnknown,
 }
 
 /// A settle candidate (B1): a failed-unknown record as
@@ -117,6 +184,16 @@ pub const REMOTE_WRITE_ABSENT_KIND: &str = "remote_write_absent";
 /// ended (R5-3).
 pub const PENDING_WRITE_NOTE: &str =
     "github write intent recorded; whether it was sent and how it ended is not known yet";
+/// Whether `blob_sha` has the shape of a git blob id: 40 lowercase hex
+/// digits (R7 NICE). The authorisation refuses anything else, so a
+/// candidate can always match what GitHub reports.
+pub fn is_git_blob_id(blob_sha: &str) -> bool {
+    blob_sha.len() == 40
+        && blob_sha
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 /// Largest candidate set a record may hold; an authorisation that would add
 /// one more is refused ([`AuthorizeOutcome::CandidatesFull`]).
 pub const MAX_UNVERIFIED_CANDIDATES: usize = 8;
@@ -387,8 +464,9 @@ pub trait PublishRecordRepository: Send + Sync {
     ///
     /// Anything but `Authorized` rolls the whole transaction back. More than
     /// [`MAX_RECORDS_PER_WRITE_CHECK`] members, a repeated id or a blob id
-    /// that is empty or contains a comma is an error; no members is
-    /// `Authorized` with nothing written.
+    /// that is not a git blob id ([`is_git_blob_id`]) is an error; no
+    /// members is `Authorized` with nothing written. Every authorised member
+    /// records this time as its latest authorisation (R7 N2).
     async fn authorize_remote_write(
         &self,
         owner: &str,
@@ -419,17 +497,6 @@ pub trait PublishRecordRepository: Send + Sync {
         unverified_write: UnverifiedWriteUpdate<'_>,
         now: OffsetDateTime,
     ) -> Result<ReleaseFailureOutcome, StorageError>;
-    /// R5-9: `true` iff `owner` still holds every record of `ids` in `state`
-    /// — one statement, so one snapshot for the whole set. Compares the lease
-    /// owner, not the expiry, so no clock is involved. The lease check of a
-    /// write that records no blob; more than [`MAX_RECORDS_PER_WRITE_CHECK`]
-    /// ids is an error.
-    async fn owns_publish_records(
-        &self,
-        ids: &[i64],
-        owner: &str,
-        state: PublishState,
-    ) -> Result<bool, StorageError>;
     /// `failed`, with `unverified_write` applied to the candidate set; while
     /// the set is not empty afterwards the record is failed-unknown (the
     /// mark kind is persisted instead of `kind`) and keeps its snapshot's
@@ -443,39 +510,70 @@ pub trait PublishRecordRepository: Send + Sync {
         unverified_write: UnverifiedWriteUpdate<'_>,
         now: OffsetDateTime,
     ) -> Result<bool, StorageError>;
-    /// B1: failed-unknown records (`failed`, marked) of `category_key`
-    /// initialised for `target_identity` (exact) whose `report_date` is
-    /// `report_date_from` or later, least recently touched first
+    /// B1: the in-scope failed-unknown records (`failed`, marked; R7 N4)
+    /// initialised for `scope.target_identity` (exact) that hold a recorded
+    /// write (path and candidates) and are not waiting out a rate limit
+    /// (`next_attempt_at` after `scope.now`), least recently touched first
     /// (`updated_at`, then id), at most `limit`.
     async fn list_settle_candidates(
         &self,
-        category_key: &str,
-        target_identity: &str,
-        report_date_from: &str,
+        scope: &SettleScope<'_>,
         limit: u32,
     ) -> Result<Vec<SettleCandidate>, StorageError>;
-    /// B2: the lowest-id record of a category other than `category_key`
-    /// whose `local_path` is exactly `local_path` (the spelling stored, no
-    /// further normalisation), in any state: store_local refuses to
-    /// overwrite another category's file. The asking record is of
-    /// `category_key`, so it never finds itself.
-    async fn find_local_path_holder(
+    /// R7 L2: the in-scope legacy records (failed-unknown without a recorded
+    /// path) initialised for `scope.target_identity`: only an operator
+    /// settles them. Lowest ids first, at most `limit`.
+    async fn list_settle_legacy(
         &self,
+        scope: &SettleScope<'_>,
+        limit: u32,
+    ) -> Result<Vec<SettleCandidate>, StorageError>;
+    /// B2 / R7 N3: before store_local writes record `id`'s report to
+    /// `local_path`, reserve that path for it: one transaction that checks
+    /// no record of a category other than `category_key` holds the path
+    /// (stored or reserved, in any state, compared as spelled) and sets the
+    /// record's `local_path`, guarded by `owner` and `rendered`. A write
+    /// that lands but is never recorded still holds the path; the same
+    /// record retrying the same path is allowed. SQLite: the reserving
+    /// UPDATE first (write lock); PostgreSQL: a transaction-scoped advisory
+    /// lock on the path first.
+    async fn reserve_local_path(
+        &self,
+        id: i64,
+        owner: &str,
         category_key: &str,
         local_path: &str,
-    ) -> Result<Option<LocalPathHolder>, StorageError>;
-    /// B1: failed-unknown records of `category_key` (report date
-    /// `report_date_from` or later) initialised for a destination other than
-    /// `target_identity`, or for none: this target cannot settle them, so the
-    /// settle reports them skipped (read-only). Lowest ids first, at most
-    /// `limit`.
+        now: OffsetDateTime,
+    ) -> Result<LocalPathReservation, StorageError>;
+    /// B1: in-scope failed-unknown records initialised for a destination
+    /// other than `scope.target_identity`, or for none: this target cannot
+    /// settle them, so the settle reports them skipped (read-only). Lowest
+    /// ids first, at most `limit`.
     async fn list_settle_skipped(
         &self,
-        category_key: &str,
-        target_identity: &str,
-        report_date_from: &str,
+        scope: &SettleScope<'_>,
         limit: u32,
     ) -> Result<Vec<SettleCandidate>, StorageError>;
+    /// R7 L3: every failed-unknown record, or those of `category_key`,
+    /// lowest ids first (read-only).
+    async fn list_failed_unknown(
+        &self,
+        category_key: Option<&str>,
+    ) -> Result<Vec<FailedUnknownRecord>, StorageError>;
+    /// R7 L3 / review #5: an operator confirmed failed-unknown record `id`'s
+    /// report at `destination` (its path, receipt and target identity; the
+    /// blob is ignored). One transaction checks that no record of another
+    /// category holds that destination (the authorisation's holder rule,
+    /// PostgreSQL under the same destination lock; SQLite after the record
+    /// UPDATE took the write lock), then does what [`Self::settle_found`]
+    /// does.
+    async fn confirm_settle_found(
+        &self,
+        id: i64,
+        destination: &WriteAuthorization<'_>,
+        receipt: &PublishAdvanceExtras,
+        now: OffsetDateTime,
+    ) -> Result<ConfirmFoundOutcome, StorageError>;
     /// B1: the settle found failed-unknown record `id`'s report. One
     /// transaction: `published_remote` with the receipt (`receipt` as in a
     /// stage advance), mark, path and candidates cleared, and the snapshot's
@@ -492,13 +590,16 @@ pub trait PublishRecordRepository: Send + Sync {
     /// cleared, so its articles are selectable again. `false` = the record
     /// is no longer failed-unknown.
     async fn settle_absent(&self, id: i64, now: OffsetDateTime) -> Result<bool, StorageError>;
-    /// B1: a settle of failed-unknown record `id` that decided nothing; only
-    /// `updated_at` moves, so the next run tries the others first. `false` =
-    /// the record is no longer failed-unknown.
+    /// B1: a settle of failed-unknown record `id` that decided nothing:
+    /// `updated_at` moves, so the next run tries the others first, and
+    /// `next_attempt_at` becomes `retry_not_before` (S-b: the reset of a rate
+    /// limit the lookup met; `None` clears a wait). `false` = the record is
+    /// no longer failed-unknown.
     async fn touch_settle_attempt(
         &self,
         id: i64,
         now: OffsetDateTime,
+        retry_not_before: Option<OffsetDateTime>,
     ) -> Result<bool, StorageError>;
     async fn reclaim_expired_leases(&self, now: OffsetDateTime) -> Result<u64, StorageError>;
     /// W15 §4 sweep：阶段态（pending/snapshot_frozen/rendered/stored_local）+
