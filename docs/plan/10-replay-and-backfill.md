@@ -187,8 +187,9 @@ rss-ai-news --category ai backfill --target ai --date-from 2026-05-01 \
 返回 `BackfillAiSummary { new_prompt_version_id, articles_scanned, ai_tasks_inserted, ai_tasks_conflict }`。
 
 后续该分类的 `ai-run` 按 `feed_sources.category_key` claim 这些行，使用该分类**当前**的模板
-与凭证，链首模型为行内 `model_id`。不覆盖已有结果；成功后只推进处于 `ai_pending` / `ai_done`
-的 article，已发布文章不回退。
+与凭证，链首模型为行内 `model_id`。不覆盖已有结果；成功后推进处于 `ai_pending` / `ai_done` 的 article，
+以及原结果已把它过滤成 `publish_skipped`、而本次是保留结果的 article（只向上，DR-S6，见 [./03-ai.md](./03-ai.md) §5.3）；
+已就绪、已发布与 retired 的文章不回退。
 
 **已知限制（2026-10-16 登记，生产未使用，暂不修复）**：
 - `model_id` 取全局模型而非分类有效模型：自带 `base_url` / 模型的分类会用全局模型名调用

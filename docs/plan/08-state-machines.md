@@ -173,6 +173,10 @@ ReindexJob 无 retry 预算：claim 不过滤 attempt_count，失败经 `mark_fa
 - 全部 Failed 且无 Succeeded → 保持 `AiPending`（等待新版本补跑）
 - 全部 Filtered → `PublishSkipped`
 
+各行完成时逐次推导：过滤结果在尚无 Succeeded 时就把文章置为 `PublishSkipped`（软终态）。之后完成的 Succeeded 保留结果
+把它向上改为 `AiDone` / `ReadyForPublish`（DR-S6），所以最终状态与完成顺序无关。`ReadyForPublish` 不被迟到的低分结果降级，
+`Published` / `Retired` 不被任何 AI 结果改变。
+
 ### 5.3 retryable 不作为持久状态
 
 retryable 失败**不**作为独立状态。语义上"暂时失败、稍后再试"由 worker 把 `Running` 直接

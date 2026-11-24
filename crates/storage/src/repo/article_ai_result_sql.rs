@@ -321,10 +321,18 @@ SET state = $1, updated_at = $2
 WHERE id = $3 AND state = 'persisted'
 "#;
 
+/// Success-release article transition (both dialects). From `ai_pending` /
+/// `ai_done` as before; DR-S6: also from `publish_skipped`, but only upward
+/// (`$1` = `ai_done` / `ready_for_publish`), so a kept result that completes
+/// after the article's filtering result corrects the filter-first
+/// `publish_skipped` (plan/08 §5.2: any kept result → at least `ai_done`).
+/// `ready_for_publish`, `published` and `retired` never match.
 pub(super) const ADVANCE_ARTICLE_FROM_AI_PHASE_SQL: &str = r#"
 UPDATE articles
 SET state = $1, updated_at = $2
-WHERE id = $3 AND state IN ('ai_pending', 'ai_done')
+WHERE id = $3
+  AND (state IN ('ai_pending', 'ai_done')
+       OR (state = 'publish_skipped' AND $1 IN ('ai_done', 'ready_for_publish')))
 "#;
 
 pub(super) const OTHER_SUCCEEDED_AI_EXISTS_SQL: &str = r#"
