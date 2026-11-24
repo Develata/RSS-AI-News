@@ -1628,6 +1628,35 @@ async fn pg_releases_apply_the_candidate_update_and_the_final_kind_rule() {
         assert_eq!(state, "failed");
         assert_eq!(pg_candidates(&ctx, record).await, expected);
     }
+
+    // The exhaustion sweep keeps the set and with it the mark.
+    let swept = ids[0];
+    sqlx::query("UPDATE publish_records SET state = 'stored_local' WHERE id = $1")
+        .bind(swept)
+        .execute(ctx.pg_pool())
+        .await
+        .unwrap();
+    arm(&repo, swept, "s1", &["h1"]).await;
+    sqlx::query(
+        "UPDATE publish_records SET last_error_kind = NULL, stage_attempt_count = 9, \
+         lease_expires_at = $1 WHERE id = $2",
+    )
+    .bind(at - time::Duration::seconds(1))
+    .bind(swept)
+    .execute(ctx.pg_pool())
+    .await
+    .unwrap();
+    assert_eq!(repo.terminalize_exhausted(5, at).await.unwrap(), 1);
+    let state: String = sqlx::query_scalar("SELECT state FROM publish_records WHERE id = $1")
+        .bind(swept)
+        .fetch_one(ctx.pg_pool())
+        .await
+        .unwrap();
+    assert_eq!(state, "failed");
+    assert_eq!(
+        pg_candidates(&ctx, swept).await,
+        (pg_some(PG_MARK), pg_some(path), pg_some("h1"))
+    );
     ctx.cleanup().await;
 }
 

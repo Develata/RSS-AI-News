@@ -616,6 +616,7 @@ impl PublishFlow {
                 &error,
                 ReleaseContext {
                     written: None,
+                    // R6-stage2: was `claimed_write: None`.
                     claimed_candidates: &[],
                     recovering: unverified_write,
                     write_sent: false,
@@ -943,6 +944,7 @@ impl PublishFlow {
                     &error,
                     ReleaseContext {
                         written: None,
+                        // R6-stage2: was `claimed_write: None`.
                         claimed_candidates: &[],
                         recovering,
                         write_sent: false,
@@ -1066,6 +1068,7 @@ impl PublishFlow {
                             &error,
                             ReleaseContext {
                                 written: None,
+                                // R6-stage2: was `claimed_write: None`.
                                 claimed_candidates: &[],
                                 recovering: true,
                                 write_sent: false,
@@ -1096,6 +1099,7 @@ impl PublishFlow {
                         &hold,
                         ReleaseContext {
                             written: None,
+                            // R6-stage2: was `claimed_write: None`.
                             claimed_candidates: &[],
                             recovering: true,
                             write_sent: false,
@@ -1462,6 +1466,8 @@ impl PublishFlow {
                     owner,
                     &message,
                     REMOTE_WRITE_UNVERIFIED_KIND,
+                    // R6-stage2: the permanent release now takes an update;
+                    // the authorisation rolled back, so C0 is intact.
                     UnverifiedWriteUpdate::Keep,
                     now,
                 )
@@ -2013,6 +2019,7 @@ impl PublishFlow {
                     &error,
                     ReleaseContext {
                         written: None,
+                        // R6-stage2: was `claimed_write: None`.
                         claimed_candidates: &[],
                         recovering: unverified_write,
                         write_sent: false,
