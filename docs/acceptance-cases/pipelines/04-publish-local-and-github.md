@@ -235,6 +235,7 @@
 | `non_atomic_target_publishes_a_batch_member_by_member` | 同上 | 非原子目标：批量逐个成员走单报告路径，第一个推进、第二个 409 删掉其 blob、不在 `stored_local` 的成员报告自己的 id，无批次 commit |
 | `settle_finds_a_recorded_write_and_publishes_the_record`、`settle_absent_releases_the_articles_to_the_same_freeze` | 同上 | settle：找到 → `published_remote`、文章晋升；缺失 → `remote_write_absent`、同一次 freeze 选中其文章 |
 | `settle_reports_a_legacy_record_as_operator_required` | 同上 | R7 L2：旧行不读远端、不改动，文章持续被持有，事件 `operator_required` 带 `publish-audit` 与当前路径 |
+| `settle_reports_why_a_legacy_current_path_is_missing` | 同上 | R7 L2：当前路径渲染不出（报告日期无法解析）时，`current_path` 为空，原因写入事件 `reason` |
 | `settle_absent_waits_out_the_quiet_period` | 同上 | R7 N2：授权 50 分钟前（lease 30 s + 1 h 内）→ `unsettled`（`quiet_period`），61 分钟前 → `remote_write_absent` |
 | `rate_limited_settle_stops_and_waits_for_the_reset` | 同上 | R7 S-b：限流 → 写入等待（约 1 h）、本次其余记录 `skipped` 不查；下一次运行跳过等待中的记录 |
 | `settle_covers_an_old_report_date_holding_a_new_article` | 同上 | R7 N4：报告日期在十天前、文章是今天的 → 照样判定 |
