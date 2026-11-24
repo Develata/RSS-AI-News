@@ -17,12 +17,14 @@ use super::feed_entry::{
 };
 use super::feed_entry_sql::{
     ACQUIRE_LINK_HASH_WRITE_LOCK_SQL, CLAIM_PENDING_FETCH_PG_SQL, CLAIM_PENDING_FETCH_SQLITE_SQL,
+    COUNT_DISCOVERED_IN_WINDOW_SQL, COUNT_DISCOVERED_IN_WINDOW_SQLITE_SQL,
     COUNT_FEED_ENTRIES_IN_WINDOW_SQL, COUNT_FEED_ENTRIES_IN_WINDOW_SQLITE_SQL,
     DEMOTE_LINK_HASH_GROUPS_SQL, EXISTS_BY_LINK_HASH_SQL, INSERT_FEED_ENTRY_SQL,
     LIST_FOR_LINK_HASH_REINDEX_SQL, LIST_RECENT_FEED_ENTRIES_PG_SQL,
     LIST_RECENT_FEED_ENTRIES_SQLITE_SQL, LOCK_FEED_ENTRIES_FOR_REINDEX_PG_SQL,
     PROMOTE_LINK_HASH_CANONICAL_SQL, RECLAIM_FEED_ENTRY_LEASES_SQL,
-    RECLAIM_FEED_ENTRY_LEASES_SQLITE_SQL, RELEASE_DEDUP_SKIPPED_SQL,
+    RECLAIM_FEED_ENTRY_LEASES_SQLITE_SQL, RECOVER_DISCOVERED_IN_WINDOW_SQL,
+    RECOVER_DISCOVERED_IN_WINDOW_SQLITE_SQL, RELEASE_DEDUP_SKIPPED_SQL,
     RELEASE_FALLBACK_PERSISTED_SQL, RELEASE_FEED_FAILURE_SQL, RELEASE_FEED_RETRYABLE_FAILURE_SQL,
     RELEASE_SUCCESS_SQL, RESET_FAILED_IN_WINDOW_SQL, RESET_FAILED_IN_WINDOW_SQLITE_SQL,
     SELECT_FEED_ENTRY_BY_ID_SQL, SELECT_LINK_HASH_BY_ID_SQL, SELECT_LINK_HASH_SHADOW_BY_ID_SQL,
@@ -490,21 +492,47 @@ async fn sqlite_reset_failed_in_window(
     let examined = sqlx::query_scalar::<_, i64>(COUNT_FEED_ENTRIES_IN_WINDOW_SQLITE_SQL)
         .bind(filter.date_from.map(super::sqlite_utc_seconds))
         .bind(filter.date_to.map(super::sqlite_utc_seconds))
+        .bind(filter.category_key.as_deref())
         .fetch_one(pool)
         .await
         .map_err(StorageError::from)?;
 
-    let result = sqlx::query(RESET_FAILED_IN_WINDOW_SQLITE_SQL)
+    let now = OffsetDateTime::now_utc();
+    let failed = sqlx::query(RESET_FAILED_IN_WINDOW_SQLITE_SQL)
         .bind(filter.date_from.map(super::sqlite_utc_seconds))
         .bind(filter.date_to.map(super::sqlite_utc_seconds))
-        .bind(OffsetDateTime::now_utc())
+        .bind(now)
+        .bind(filter.category_key.as_deref())
         .execute(pool)
+        .await
+        .map_err(StorageError::from)?
+        .rows_affected();
+    let discovered = if filter.include_legacy_discovered {
+        sqlx::query(RECOVER_DISCOVERED_IN_WINDOW_SQLITE_SQL)
+            .bind(filter.date_from.map(super::sqlite_utc_seconds))
+            .bind(filter.date_to.map(super::sqlite_utc_seconds))
+            .bind(now)
+            .bind(filter.category_key.as_deref())
+            .execute(pool)
+            .await
+            .map_err(StorageError::from)?
+            .rows_affected()
+    } else {
+        0
+    };
+    let skipped = sqlx::query_scalar::<_, i64>(COUNT_DISCOVERED_IN_WINDOW_SQLITE_SQL)
+        .bind(filter.date_from.map(super::sqlite_utc_seconds))
+        .bind(filter.date_to.map(super::sqlite_utc_seconds))
+        .bind(filter.category_key.as_deref())
+        .fetch_one(pool)
         .await
         .map_err(StorageError::from)?;
 
     Ok(ResetFailedOutcome {
         examined: u32::try_from(examined).unwrap_or(u32::MAX),
-        reset: u32::try_from(result.rows_affected()).unwrap_or(u32::MAX),
+        reset: u32::try_from(failed + discovered).unwrap_or(u32::MAX),
+        discovered_reset: u32::try_from(discovered).unwrap_or(u32::MAX),
+        discovered_skipped: u32::try_from(skipped).unwrap_or(u32::MAX),
     })
 }
 
@@ -813,21 +841,47 @@ async fn pg_reset_failed_in_window(
     let examined = sqlx::query_scalar::<_, i64>(COUNT_FEED_ENTRIES_IN_WINDOW_SQL)
         .bind(filter.date_from)
         .bind(filter.date_to)
+        .bind(filter.category_key.as_deref())
         .fetch_one(pool)
         .await
         .map_err(StorageError::from)?;
 
-    let result = sqlx::query(RESET_FAILED_IN_WINDOW_SQL)
+    let now = OffsetDateTime::now_utc();
+    let failed = sqlx::query(RESET_FAILED_IN_WINDOW_SQL)
         .bind(filter.date_from)
         .bind(filter.date_to)
-        .bind(OffsetDateTime::now_utc())
+        .bind(now)
+        .bind(filter.category_key.as_deref())
         .execute(pool)
+        .await
+        .map_err(StorageError::from)?
+        .rows_affected();
+    let discovered = if filter.include_legacy_discovered {
+        sqlx::query(RECOVER_DISCOVERED_IN_WINDOW_SQL)
+            .bind(filter.date_from)
+            .bind(filter.date_to)
+            .bind(now)
+            .bind(filter.category_key.as_deref())
+            .execute(pool)
+            .await
+            .map_err(StorageError::from)?
+            .rows_affected()
+    } else {
+        0
+    };
+    let skipped = sqlx::query_scalar::<_, i64>(COUNT_DISCOVERED_IN_WINDOW_SQL)
+        .bind(filter.date_from)
+        .bind(filter.date_to)
+        .bind(filter.category_key.as_deref())
+        .fetch_one(pool)
         .await
         .map_err(StorageError::from)?;
 
     Ok(ResetFailedOutcome {
         examined: u32::try_from(examined).unwrap_or(u32::MAX),
-        reset: u32::try_from(result.rows_affected()).unwrap_or(u32::MAX),
+        reset: u32::try_from(failed + discovered).unwrap_or(u32::MAX),
+        discovered_reset: u32::try_from(discovered).unwrap_or(u32::MAX),
+        discovered_skipped: u32::try_from(skipped).unwrap_or(u32::MAX),
     })
 }
 

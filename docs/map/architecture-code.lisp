@@ -310,7 +310,7 @@
       :path "crates/feed/src/lib.rs"
       :kind module
       :state active
-      :notes "parse_feed(bytes, FeedKind) + FeedClient。")
+      :notes "parse_feed(bytes, FeedKind) / parse_feed_with_charset(bytes, FeedKind, Option<TransportCharset>)（DR-S5：BOM > HTTP charset > XML 声明，charset.rs）+ FeedClient。")
 
 (node :id extractor-crate
       :label "extractor crate"

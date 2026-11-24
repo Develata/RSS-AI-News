@@ -6,6 +6,7 @@
 pub mod dto;
 pub mod error;
 pub mod link_normalizer;
+pub mod media_type;
 pub mod model;
 pub mod score;
 pub mod secret;

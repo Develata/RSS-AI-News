@@ -5,6 +5,9 @@ edition.workspace = true
 
 [dependencies]
 async-trait = "0.1"
+# DR-S5: decode the body by its HTTP charset before XML parsing (already in the
+# tree through the extractor).
+encoding_rs = "0.8"
 rss-ai-news-domain.workspace = true
 feed-rs.workspace = true
 reqwest.workspace = true

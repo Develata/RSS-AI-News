@@ -321,10 +321,29 @@ SET state = $1, updated_at = $2
 WHERE id = $3 AND state = 'persisted'
 "#;
 
+/// Success-release article transition (both dialects), DR-S6. The guard is
+/// the transition table, so it holds against the row as committed when the
+/// UPDATE runs, not as the transaction read it earlier:
+///
+/// | from                           | `$1` allowed                      |
+/// |--------------------------------|-----------------------------------|
+/// | `ai_pending`                   | any derived state                 |
+/// | `ai_done`, `publish_skipped`   | `ai_done`, `ready_for_publish`    |
+///
+/// So a kept result that completes after the article's filtering result
+/// corrects the filter-first `publish_skipped` (plan/08 §5.2: any kept
+/// result → at least `ai_done`), and `publish_skipped` is entered only from
+/// `ai_pending`: an `ai_done` article always has a succeeded result, so a
+/// filtering result that read `ai_pending` before a concurrent kept result
+/// committed (PostgreSQL READ COMMITTED re-evaluates this WHERE on the new
+/// row) matches nothing instead of overwriting it. `ready_for_publish`,
+/// `published` and `retired` never match.
 pub(super) const ADVANCE_ARTICLE_FROM_AI_PHASE_SQL: &str = r#"
 UPDATE articles
 SET state = $1, updated_at = $2
-WHERE id = $3 AND state IN ('ai_pending', 'ai_done')
+WHERE id = $3
+  AND (state = 'ai_pending'
+       OR (state IN ('ai_done', 'publish_skipped') AND $1 IN ('ai_done', 'ready_for_publish')))
 "#;
 
 pub(super) const OTHER_SUCCEEDED_AI_EXISTS_SQL: &str = r#"

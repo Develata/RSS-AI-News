@@ -880,19 +880,27 @@ async fn sqlite_release_success_and_advance(
         .await
         .map_err(StorageError::from)?;
 
-    let mut article_advance = match current_article_state.as_deref() {
-        Some("ai_pending") | Some("ai_done") => {
-            sqlite_compute_article_advance(
-                &mut tx,
-                id,
-                article_id,
-                keep_decision,
-                importance_score,
-                min_importance_score,
-            )
-            .await?
-        }
-        _ => AiCompleteArticleAdvance::NoChange,
+    // DR-S6: besides the AI phase, a kept result may arrive after the
+    // article's filtering result already made it `publish_skipped`; it then
+    // decides the state as if it had completed first. Published, retired and
+    // ready articles are not re-derived.
+    let may_advance = match current_article_state.as_deref() {
+        Some("ai_pending") | Some("ai_done") => true,
+        Some("publish_skipped") => keep_decision == Some(true),
+        _ => false,
+    };
+    let mut article_advance = if may_advance {
+        sqlite_compute_article_advance(
+            &mut tx,
+            id,
+            article_id,
+            keep_decision,
+            importance_score,
+            min_importance_score,
+        )
+        .await?
+    } else {
+        AiCompleteArticleAdvance::NoChange
     };
 
     if let Some(next_state) = article_advance.as_article_state_str() {
@@ -1392,19 +1400,27 @@ async fn pg_release_success_and_advance(
         .await
         .map_err(StorageError::from)?;
 
-    let mut article_advance = match current_article_state.as_deref() {
-        Some("ai_pending") | Some("ai_done") => {
-            pg_compute_article_advance(
-                &mut tx,
-                id,
-                article_id,
-                keep_decision,
-                importance_score,
-                min_importance_score,
-            )
-            .await?
-        }
-        _ => AiCompleteArticleAdvance::NoChange,
+    // DR-S6: besides the AI phase, a kept result may arrive after the
+    // article's filtering result already made it `publish_skipped`; it then
+    // decides the state as if it had completed first. Published, retired and
+    // ready articles are not re-derived.
+    let may_advance = match current_article_state.as_deref() {
+        Some("ai_pending") | Some("ai_done") => true,
+        Some("publish_skipped") => keep_decision == Some(true),
+        _ => false,
+    };
+    let mut article_advance = if may_advance {
+        pg_compute_article_advance(
+            &mut tx,
+            id,
+            article_id,
+            keep_decision,
+            importance_score,
+            min_importance_score,
+        )
+        .await?
+    } else {
+        AiCompleteArticleAdvance::NoChange
     };
 
     if let Some(next_state) = article_advance.as_article_state_str() {

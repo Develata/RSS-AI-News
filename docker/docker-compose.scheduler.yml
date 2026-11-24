@@ -49,14 +49,19 @@ services:
       - OPENAI_BASE_URL=${OPENAI_BASE_URL}
       # RSSHub 占位符；如果 categories/*.toml 没用 {RSSHUB}/{RSSHUB_BASE_URL} 可留空
       - RSSHUB_BASE_URL=${RSSHUB_BASE_URL:-}
-      # 发布到 GitHub 用的 PAT（contents:write on target repo）
-      - GITHUB_TOKEN=${GH_PUBLISH_TOKEN:-}
+      # 发布到 GitHub 用的 PAT（contents:write on target repo）。在 .env 里写
+      # GITHUB_TOKEN（README / .env.example 的写法）即可；旧部署用的别名
+      # GH_PUBLISH_TOKEN 仍然有效，两者都设时 GH_PUBLISH_TOKEN 优先。这里的
+      # environment 值会覆盖 env_file 里同名变量，所以必须回退到 GITHUB_TOKEN，
+      # 不能只写 ${GH_PUBLISH_TOKEN:-}（否则只填 GITHUB_TOKEN 时容器里是空串）。
+      # 插值时宿主 shell 的同名变量优先于 .env。
+      - GITHUB_TOKEN=${GH_PUBLISH_TOKEN:-${GITHUB_TOKEN:-}}
       # 调度配置 —— 单行模式：改这两个 env 就能调节奏。
       # 多行模式（推荐用于"多次抓取 + 每天一次推送"等分离节奏）请挂
       # ./crontab 到 /app/crontab，entrypoint 检测到非空文件即自动使用，
       # 此时下面这两个 env 被忽略。crontab 文件示例：
       #   0 */3 * * * sh -c '/usr/local/bin/rss-ai-news --config-dir /app/configs ingest && /usr/local/bin/rss-ai-news --config-dir /app/configs ai-run'
-      #   30 21 * * * /usr/local/bin/rss-ai-news --config-dir /app/configs publish
+      #   30 21 * * * /usr/local/bin/rss-ai-news --config-dir /app/configs publish-all
       - RSS_CRON_SCHEDULE=${RSS_CRON_SCHEDULE:-15 8 * * *}
       - RSS_CRON_COMMAND=${RSS_CRON_COMMAND:-run}
       # 可选：自定义 crontab 路径（默认 /app/crontab）

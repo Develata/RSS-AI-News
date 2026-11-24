@@ -83,9 +83,13 @@ CLI 参数错（clap 解析失败）。看 stderr 的 clap 提示，按 `--help`
 rss-ai-news migrate check
 ```
 
-可能原因：
-- DB 是低版本 schema（旧部署没升级）→ `migrate run` 升
-- 代码是旧 commit、DB 已新（回滚场景）→ 检查 git checkout 是否正确
+`migrate check` 只有在库的迁移历史与本二进制内嵌的完全一致时才 exit 0（版本、checksum 都一致，且没有额外版本），
+与写命令打开库时 sqlx 的判定相同。两种失败（都是 exit 1）：
+- `migrate_check_pending`：列出尚未应用的版本（每个一次）。DB 是低版本 schema（旧部署没升级）→ 按升级清单 `migrate run`
+- `migrate_check_drift`：没有待应用版本但历史不一致：
+  - 有本二进制不认识的额外版本：代码是旧 commit、DB 已新（回滚场景）→ 换回与库匹配的镜像 / checkout
+  - 某版本 checksum 不同：已应用的迁移文件被改过，或库由另一套迁移建立 → 不要 `migrate run`，先查来源
+  - 有未成功的行：上次迁移中途失败 → 先排查该版本
 - 双方言 migration 文件不对齐 → 看 CI 是否近期改过 migrations/
 
 ### 8. doctor `--deep` 报 I4 / I4'a / I6 违规
@@ -150,11 +154,16 @@ WHERE target_kind = 'article' AND target_id = ?;
 
 ## 升级 / 回滚清单
 
-升级：
-1. `migrate check` —— 确认目标版本与当前是否兼容
-2. 关 scheduler（避免升级窗口 cron 触发）
-3. `migrate run`（如有变更）
-4. 启新版镜像
+升级（详见 [./docker-and-scheduler.md](./docker-and-scheduler.md) §升级顺序）：
+1. 核对镜像：`docker compose -f docker-compose.scheduler.yml config --images` 只输出目标 `<version>-scheduler`。
+   compose 把镜像写死时只改 `.env` 无效，这一步会暴露出来；一次性 migrate 经同一服务解析镜像，所以放在 migrate 之前
+2. 有活动 reindex job 时先决定：用旧版二进制把它跑完，或准备升级后用新二进制 `reindex --abort <id>` 中止
+   （有待应用迁移时新二进制不能续跑它）
+3. 停 scheduler 并排空：确认没有 job 还在跑；同时停宿主 cron / systemd timer 和所有手工 writer（手工 `run`、`backfill` 等）
+4. 只跑**一次**显式 `migrate run`（单进程）。SQLite 上 sqlx 0.9.1 的迁移锁是空操作，两个新版进程同时从旧 schema 启动会重做
+   同一迁移（从 0007 升级时报 `duplicate column name: stage_attempt_count`）；旧版进程遇到新迁移则因未知版本失败。
+   之后 `migrate check` 应 exit 0；若仍报活动 reindex job，只能用新二进制 `reindex --abort <id>` 中止后再迁移
+5. 启动第 1 步核对过的镜像（`docker compose ... up -d`），再恢复宿主 cron
 
 回滚（仅 minor patch 间）：
 1. 关 scheduler

@@ -1,0 +1,14 @@
+<rss version="2.0">
+  <channel>
+    <title>中文频道</title>
+    <link>https://example.test/</link>
+    <description>GBK 编码、无 BOM、无 XML 声明的源</description>
+    <item>
+      <guid>gbk-1</guid>
+      <title>中文标题：量子计算新进展</title>
+      <link>https://example.test/gbk/1</link>
+      <description>摘要内容，含全角标点。</description>
+      <pubDate>Wed, 01 Jan 2025 00:00:00 GMT</pubDate>
+    </item>
+  </channel>
+</rss>

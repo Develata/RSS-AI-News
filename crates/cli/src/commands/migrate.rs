@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use rss_ai_news_config as config;
 use rss_ai_news_storage::{
     ReindexJobRepo, ReindexJobRepository, StorageError, StoragePool, applied_migration_versions,
-    pending_migration_versions, run_migrations,
+    ensure_migration_state_exact, pending_migration_versions, run_migrations,
 };
 use serde::Serialize;
 
@@ -72,15 +72,74 @@ pub async fn check(cli: &Cli) -> Result<MigrateCommandSummary, CliError> {
     // 改：对比 embedded vs applied，任一 embedded 版本未 applied 即视为
     // pending drift，返 `CliError::MigrateCheckPending`（exit code 1，CI
     // 可据此分类）。
-    let result = summary("check", &pool).await?;
-    let pending = pending_migration_versions(&pool, &result.applied_versions);
+    check_pool(&pool).await
+}
+
+/// `migrate check` on an open pool (DR-S1). Exit 0 only when the database
+/// history is exactly the embedded one, the same rule writers (sqlx) and
+/// `doctor` apply:
+/// 1. versions of embedded **up** scripts not yet applied → [`CliError::MigrateCheckPending`]
+///    (each version once, ascending);
+/// 2. otherwise [`ensure_migration_state_exact`]: a checksum mismatch, an
+///    unknown extra version or an unsuccessful row → [`CliError::MigrateCheckDrift`].
+///
+/// Read-only: neither step writes.
+pub(crate) async fn check_pool(pool: &StoragePool) -> Result<MigrateCommandSummary, CliError> {
+    let result = summary("check", pool).await?;
+    let pending = pending_migration_versions(pool, &result.applied_versions);
     if !pending.is_empty() {
         return Err(CliError::MigrateCheckPending {
             pending,
             applied_count: result.applied_versions.len(),
         });
     }
+    ensure_migration_state_exact(pool)
+        .await
+        .map_err(|error| match error {
+            StorageError::Migration(detail) => CliError::MigrateCheckDrift { detail },
+            other => CliError::Storage(other),
+        })?;
     Ok(result)
+}
+
+/// The migration step every write command takes when it opens the database
+/// (`open_write_storage`, DR-S3).
+///
+/// When embedded migrations are pending it applies the same reindex
+/// exclusion as an explicit `migrate run` (F15-11): with a `pending` /
+/// `running` reindex job the schema is left as it is and the command fails
+/// with [`CliError::PendingMigrationsBlockedByRunningReindex`]; otherwise a
+/// cron-triggered `run` would change the schema the explicit command just
+/// refused to. With nothing pending there is no schema change and no gate.
+///
+/// `run_migrations` is called in every other case, also when nothing is
+/// pending, so sqlx's rejection of a drifted history (checksum mismatch,
+/// unknown version) still stops every writer.
+pub(crate) async fn migrate_for_write(pool: &StoragePool) -> Result<(), CliError> {
+    let applied = applied_migration_versions(pool).await?;
+    let pending = pending_migration_versions(pool, &applied);
+    if !pending.is_empty() {
+        match assert_no_running_reindex(pool).await {
+            Ok(()) => {}
+            Err(CliError::MigrateBlockedByRunningReindex { job_ids, .. }) => {
+                return Err(CliError::PendingMigrationsBlockedByRunningReindex {
+                    pending,
+                    job_ids,
+                });
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    run_migrations(pool).await?;
+    Ok(())
+}
+
+/// Whether the embedded migrations are all applied (read-only, no gate).
+/// `reindex --abort` uses it to stay usable while the write gate above
+/// blocks: aborting the job is the remedy that gate names.
+pub(crate) async fn has_pending_migrations(pool: &StoragePool) -> Result<bool, CliError> {
+    let applied = applied_migration_versions(pool).await?;
+    Ok(!pending_migration_versions(pool, &applied).is_empty())
 }
 
 /// `migrate run` 阻塞门（F15-11）。若有 `pending`/`running` 状态的
@@ -347,5 +406,111 @@ mod tests {
             }
             other => panic!("expected block, got {other:?}"),
         }
+    }
+
+    // ── DR-S1: `migrate check` exactness ──────────────────────────────
+    // Versions are derived from the embedded up scripts, never hard-coded,
+    // so a later migration does not invalidate these tests.
+
+    fn embedded_up_versions() -> Vec<i64> {
+        sqlx::migrate!("../../migrations/sqlite")
+            .iter()
+            .filter(|migration| migration.migration_type.is_up_migration())
+            .map(|migration| migration.version)
+            .collect()
+    }
+
+    /// A database migrated up to `target` (inclusive) only.
+    async fn make_pool_up_to(target: i64) -> (tempfile::TempDir, sqlx::SqlitePool) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pool = build_sqlite_pool(&dir.path().join("partial.sqlite"), 1, 5_000)
+            .await
+            .expect("pool");
+        sqlx::migrate!("../../migrations/sqlite")
+            .run_to(target, &pool)
+            .await
+            .expect("partial migrations");
+        (dir, pool)
+    }
+
+    #[tokio::test]
+    async fn check_passes_on_the_exact_embedded_history() {
+        let (_dir, pool) = make_test_pool().await;
+        let summary = check_pool(&StoragePool::Sqlite(pool))
+            .await
+            .expect("exact history → Ok");
+        assert_eq!(summary.applied_versions, embedded_up_versions());
+        assert_eq!(
+            summary.current_version,
+            embedded_up_versions().last().copied()
+        );
+    }
+
+    #[tokio::test]
+    async fn check_lists_each_pending_version_once() {
+        let versions = embedded_up_versions();
+        let latest = *versions.last().expect("embedded migrations");
+        let previous = versions[versions.len() - 2];
+        let (_dir, pool) = make_pool_up_to(previous).await;
+
+        let error = check_pool(&StoragePool::Sqlite(pool))
+            .await
+            .expect_err("one migration pending");
+        match error {
+            CliError::MigrateCheckPending {
+                pending,
+                applied_count,
+            } => {
+                // Up and down scripts share a version; it is listed once.
+                assert_eq!(pending, vec![latest]);
+                assert_eq!(applied_count, versions.len() - 1);
+            }
+            other => panic!("expected MigrateCheckPending, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn check_rejects_a_checksum_mismatch() {
+        let (_dir, pool) = make_test_pool().await;
+        let first = embedded_up_versions()[0];
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = X'00' WHERE version = ?")
+            .bind(first)
+            .execute(&pool)
+            .await
+            .expect("tamper checksum");
+
+        let error = check_pool(&StoragePool::Sqlite(pool))
+            .await
+            .expect_err("checksum drift must not exit 0");
+        assert_eq!(error.error_kind(), "migrate_check_drift");
+        assert!(matches!(
+            error.exit_code(),
+            crate::exit_code::ExitCode::RuntimeError
+        ));
+        assert!(
+            error.display_user().contains("checksum mismatch"),
+            "{}",
+            error.display_user()
+        );
+    }
+
+    #[tokio::test]
+    async fn check_rejects_an_unknown_extra_version() {
+        let (_dir, pool) = make_test_pool().await;
+        let extra = embedded_up_versions().last().copied().expect("embedded") + 1;
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+             VALUES (?, 'from a newer build', TRUE, X'00', 0)",
+        )
+        .bind(extra)
+        .execute(&pool)
+        .await
+        .expect("extra version row");
+
+        let error = check_pool(&StoragePool::Sqlite(pool))
+            .await
+            .expect_err("a version this build does not know must not exit 0");
+        assert_eq!(error.error_kind(), "migrate_check_drift");
+        assert_eq!(error.command_name(), "migrate");
     }
 }

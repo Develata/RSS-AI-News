@@ -220,7 +220,7 @@ rss-ai-news --config-dir configs run
 ```bash
 rss-ai-news --config-dir configs ingest
 rss-ai-news --config-dir configs ai-run
-rss-ai-news --config-dir configs publish
+rss-ai-news --config-dir configs publish-all
 ```
 
 常用限制参数：
@@ -404,6 +404,10 @@ GITHUB_TOKEN=ghp_...
 ```
 
 `--local-only` 可以临时强制只写本地，不校验 GitHub token。
+
+用 `docker/docker-compose.scheduler.yml` 部署时同样只需在 `.env` 填 `GITHUB_TOKEN`。该 compose 还接受旧别名
+`GH_PUBLISH_TOKEN`：两者都设时 `GH_PUBLISH_TOKEN` 优先，都不设时容器内 `GITHUB_TOKEN` 为空（远端模式预检报 exit 78）。
+compose 插值时宿主 shell 里的同名变量优先于 `.env`。
 
 远端最终路径按下面规则拼接：
 
@@ -669,12 +673,15 @@ RSS_CRON_COMMAND=run               # 完整 ingest -> ai-run -> publish
 # 每 3 小时抓取 + AI 评分
 0 */3 * * * sh -c '/usr/local/bin/rss-ai-news --config-dir /app/configs ingest && /usr/local/bin/rss-ai-news --config-dir /app/configs ai-run'
 # 每天 21:30 推送当日报
-30 21 * * * /usr/local/bin/rss-ai-news --config-dir /app/configs publish
+30 21 * * * /usr/local/bin/rss-ai-news --config-dir /app/configs publish-all
 ```
 
 compose 里取消注释 `./crontab:/app/crontab:ro` 那行，`docker compose up -d` 重建即可。覆盖默认路径用 `RSS_CRONTAB_FILE` 环境变量。
 
-`publish` 对 `(category, date, render_version)` 是幂等的——同日多次推送只走 `init: already_exists:published_*`，**不会重复 commit 到 GitHub**。但需要注意：第一次 publish 之后新抓的文章不会自动并入当日报告，所以 publish 应安排在最后一次抓取之后。
+推送行用 `publish-all`（与 `run` 相同，逐分类发布）。裸 `publish` 是单分类命令：配置了多个分类而未给全局
+`--category` 时直接以 exit 1 拒绝，当天不会发出任何报告；只发一个分类时写 `--category <KEY> publish`。
+
+`publish` / `publish-all` 对 `(category, date, render_version)` 是幂等的——同日多次推送只走 `init: already_exists:published_*`，**不会重复 commit 到 GitHub**。但需要注意：第一次 publish 之后新抓的文章不会自动并入当日报告，所以 publish 应安排在最后一次抓取之后。
 
 首次 migrate / 手动 doctor 建议一次性跑（不动 scheduler 容器的调度节奏），并复用 scheduler 的 compose 服务，让版本、挂载与
 网络一致（见 [docs/operations/docker-and-scheduler.md](docs/operations/docker-and-scheduler.md)）：

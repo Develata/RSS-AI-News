@@ -324,6 +324,10 @@ pub struct BackfillArgs {
     /// 本次使用的模型（仅 --target ai；默认 [ai].model）
     #[arg(long = "model")]
     pub model: Option<String>,
+    /// 同时恢复时间窗内 v0.5.2 及更早版本遗留的 `discovered` 条目（仅 --target extract；
+    /// 带守卫，只恢复可安全重抓的行）。不加时这些行原样保留、只计数
+    #[arg(long = "include-legacy-discovered")]
+    pub include_legacy_discovered: bool,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]

@@ -146,8 +146,16 @@ pub trait ArticleRepository: Send + Sync {
         batch_size: u32,
         after_id: i64,
     ) -> Result<Vec<ArticleAiTaskCandidate>, StorageError>;
+    /// `backfill --target ai` candidates (DR-S7): non-`retired` articles of
+    /// `category_key` created in `[date_from, date_to)`, by id after the
+    /// keyset cursor `after_id`. An article belongs to the category of the
+    /// source of its origin entry (`articles.origin_feed_entry_id →
+    /// feed_entries.source_id → feed_sources.category_key`), the mapping the
+    /// AI claim uses; another category's entry dedup-skipped onto it does not
+    /// make it that category's.
     async fn list_in_window_for_backfill(
         &self,
+        category_key: &str,
         date_from: Option<OffsetDateTime>,
         date_to: Option<OffsetDateTime>,
         batch_size: u32,
@@ -411,27 +419,35 @@ ORDER BY source_at ASC, article_id ASC
 LIMIT $4
 "#;
 
+/// DR-S7: `$5` is the category; articles map to it through their origin
+/// entry's source, as in the AI claim.
 const LIST_ARTICLES_IN_WINDOW_FOR_BACKFILL_SQL: &str = r#"
-SELECT id AS article_id, state
-FROM articles
-WHERE state <> 'retired'
-  AND id > $1
-  AND ($2 IS NULL OR created_at >= $2)
-  AND ($3 IS NULL OR created_at < $3)
-ORDER BY id ASC
+SELECT a.id AS article_id, a.state
+FROM articles a
+JOIN feed_entries fe ON fe.id = a.origin_feed_entry_id
+JOIN feed_sources fs ON fs.id = fe.source_id
+WHERE a.state <> 'retired'
+  AND a.id > $1
+  AND ($2 IS NULL OR a.created_at >= $2)
+  AND ($3 IS NULL OR a.created_at < $3)
+  AND fs.category_key = $5
+ORDER BY a.id ASC
 LIMIT $4
 "#;
 
 // SQLite TEXT `created_at`: compare normalised UTC text, see `feed_entry_sql.rs`
 // and `super::sqlite_utc_seconds`. PostgreSQL keeps the shared SQL.
 const LIST_ARTICLES_IN_WINDOW_FOR_BACKFILL_SQLITE_SQL: &str = r#"
-SELECT id AS article_id, state
-FROM articles
-WHERE state <> 'retired'
-  AND id > $1
-  AND ($2 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') >= $2)
-  AND ($3 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') < $3)
-ORDER BY id ASC
+SELECT a.id AS article_id, a.state
+FROM articles a
+JOIN feed_entries fe ON fe.id = a.origin_feed_entry_id
+JOIN feed_sources fs ON fs.id = fe.source_id
+WHERE a.state <> 'retired'
+  AND a.id > $1
+  AND ($2 IS NULL OR replace(substr(a.created_at, 1, 19), 'T', ' ') >= $2)
+  AND ($3 IS NULL OR replace(substr(a.created_at, 1, 19), 'T', ' ') < $3)
+  AND fs.category_key = $5
+ORDER BY a.id ASC
 LIMIT $4
 "#;
 
@@ -555,6 +571,7 @@ impl ArticleRepository for ArticleRepo {
 
     async fn list_in_window_for_backfill(
         &self,
+        category_key: &str,
         date_from: Option<OffsetDateTime>,
         date_to: Option<OffsetDateTime>,
         batch_size: u32,
@@ -562,11 +579,26 @@ impl ArticleRepository for ArticleRepo {
     ) -> Result<Vec<BackfillArticleCandidate>, StorageError> {
         match &self.pool {
             StoragePool::Sqlite(p) => {
-                sqlite_list_in_window_for_backfill(p, date_from, date_to, batch_size, after_id)
-                    .await
+                sqlite_list_in_window_for_backfill(
+                    p,
+                    category_key,
+                    date_from,
+                    date_to,
+                    batch_size,
+                    after_id,
+                )
+                .await
             }
             StoragePool::Postgres(p) => {
-                pg_list_in_window_for_backfill(p, date_from, date_to, batch_size, after_id).await
+                pg_list_in_window_for_backfill(
+                    p,
+                    category_key,
+                    date_from,
+                    date_to,
+                    batch_size,
+                    after_id,
+                )
+                .await
             }
         }
     }
@@ -839,6 +871,7 @@ async fn sqlite_find_by_id(pool: &SqlitePool, id: i64) -> Result<Option<Article>
 
 async fn sqlite_list_in_window_for_backfill(
     pool: &SqlitePool,
+    category_key: &str,
     date_from: Option<OffsetDateTime>,
     date_to: Option<OffsetDateTime>,
     batch_size: u32,
@@ -851,6 +884,7 @@ async fn sqlite_list_in_window_for_backfill(
     .bind(date_from.map(super::sqlite_utc_seconds))
     .bind(date_to.map(super::sqlite_utc_seconds))
     .bind(i64::from(batch_size))
+    .bind(category_key)
     .fetch_all(pool)
     .await
     .map(|rows| {
@@ -1070,6 +1104,7 @@ async fn pg_find_by_id(pool: &PgPool, id: i64) -> Result<Option<Article>, Storag
 
 async fn pg_list_in_window_for_backfill(
     pool: &PgPool,
+    category_key: &str,
     date_from: Option<OffsetDateTime>,
     date_to: Option<OffsetDateTime>,
     batch_size: u32,
@@ -1080,6 +1115,7 @@ async fn pg_list_in_window_for_backfill(
         .bind(date_from)
         .bind(date_to)
         .bind(i64::from(batch_size))
+        .bind(category_key)
         .fetch_all(pool)
         .await
         .map(|rows| {

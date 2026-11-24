@@ -18,7 +18,7 @@ use rss_ai_news_domain::{
     state::{ArtifactKind, FeedKind},
 };
 use rss_ai_news_extractor::{ContentStrategy, decode_html};
-use rss_ai_news_feed::parse_feed;
+use rss_ai_news_feed::{TransportCharset, parse_feed_with_charset};
 use rss_ai_news_storage::{HtmlReplaySource, ReplayProjectionRepository};
 
 use crate::error::RuntimeError;
@@ -189,7 +189,10 @@ impl ReplayFlow {
 
         let (parsed, diff) = match options.kind {
             ReplayKind::Feed => {
-                let entries = parse_feed(bytes, FeedKind::Rss)?;
+                // DR-S5: the transport charset ingest recorded with the payload.
+                let charset =
+                    TransportCharset::from_artifact_content_encoding(&artifact.content_encoding);
+                let entries = parse_feed_with_charset(bytes, FeedKind::Rss, charset)?;
                 let entry_count = entries.len();
                 let mut samples = entries;
                 samples.truncate(REPLAY_FEED_SAMPLE_LIMIT);
@@ -532,6 +535,61 @@ mod tests {
                 html_strategies: vec![strategy],
             })
         }
+
+        async fn feed_artifact(&self, key: &str, body: &[u8], content_encoding: &str) -> i64 {
+            self.artifacts
+                .upsert_inline(&NewRawArtifact {
+                    kind: "feed_payload".to_string(),
+                    artifact_key: key.to_string(),
+                    content_encoding: content_encoding.to_string(),
+                    byte_size: i64::try_from(body.len()).expect("size"),
+                    inline_body: body.to_vec(),
+                    sha256: "sha".to_string(),
+                    retention_policy: "always".to_string(),
+                    expires_at: None,
+                })
+                .await
+                .expect("artifact")
+        }
+    }
+
+    /// DR-S5: a feed payload whose response declared `charset=GBK` (no BOM,
+    /// no XML declaration) replays with the charset ingest recorded in
+    /// `content_encoding`; a legacy artifact (`utf-8`) has none to use.
+    #[tokio::test]
+    async fn feed_replay_decodes_by_the_recorded_transport_charset() {
+        const GBK_FEED: &[u8] =
+            include_bytes!("../../../feed/tests/fixtures/rss_2.0_gbk_no_declaration.xml");
+        let fixture = Fixture::new().await;
+        let recorded = fixture.feed_artifact("1", GBK_FEED, "charset=GBK").await;
+        let legacy = fixture.feed_artifact("2", GBK_FEED, "utf-8").await;
+        let flow = fixture.flow(Arc::new(RecordingStrategy::default()));
+        let replay = |id| {
+            let flow = &flow;
+            async move {
+                flow.execute(&ReplayOptions {
+                    kind: ReplayKind::Feed,
+                    selector: ReplaySelector::Id(id),
+                    diff: false,
+                })
+                .await
+            }
+        };
+
+        let outcome = replay(recorded).await.expect("replay").expect("found");
+        let ReplayParsed::Feed { samples, .. } = outcome.parsed else {
+            panic!("feed replay");
+        };
+        assert_eq!(samples[0].title_raw, "中文标题：量子计算新进展");
+
+        let legacy_title = match replay(legacy).await {
+            Ok(Some(super::ReplayOutcome {
+                parsed: ReplayParsed::Feed { samples, .. },
+                ..
+            })) => samples.into_iter().next().map(|entry| entry.title_raw),
+            _ => None,
+        };
+        assert_ne!(legacy_title.as_deref(), Some("中文标题：量子计算新进展"));
     }
 
     fn html(selector: ReplaySelector, diff: bool) -> ReplayOptions {

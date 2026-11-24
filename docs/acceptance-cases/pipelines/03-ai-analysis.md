@@ -25,6 +25,9 @@ AI-off 直通模式跳过整段。
 - AI 成功 + 高分 → article → `ReadyForPublish`、ai_result → `Succeeded`
 - AI 成功 + 低分 → article → `AiDone`（不入发布候选）
 - AI 返回 `keep=false` → article → `PublishSkipped`、ai_result → `Filtered`
+- 同一文章两个任务、过滤结果先完成：后完成的保留结果把 `PublishSkipped` 改为 `ReadyForPublish`（达门槛）或 `AiDone`；
+  `ReadyForPublish` / `Published` / `Retired` 不被迟到结果改变（DR-S6，两方言）
+- 两个任务并发完成、过滤结果读到旧的 `AiPending`：保留结果先提交 `AiDone` 后，过滤结果不再写 `PublishSkipped`（DR-S6，两方言）
 - ai_raw_response artifact 在 lease release **之前**写入（保证 replay-ai 可回放）
 - 进程仅 claim 自己 category 的任务
 - AI-off 直通：`[ai].enabled=false` 时 `Persisted` article 直接进入候选
@@ -87,6 +90,9 @@ AI-off 直通模式跳过整段。
 | `process_succeeds_high_score_advances_article_to_ready_for_publish` | 同上 | 高分 happy |
 | `process_succeeds_low_score_advances_article_to_ai_done` | 同上 | 低分跳过候选 |
 | `process_filtered_advances_article_to_publish_skipped` | 同上 | keep=false |
+| `sqlite_late_kept_result_corrects_publish_skipped` / `pg_…` | `crates/storage/tests/article_ai_completion_order_tests.rs` | DR-S6 迟到保留结果纠正 publish_skipped |
+| `sqlite_settled_articles_are_not_rederived` / `pg_…` | 同上 | DR-S6 就绪 / 已发布 / retired 不动 |
+| `pg_stale_filtering_result_does_not_overwrite_a_concurrent_kept_result` / `sqlite_…` | 同上 | DR-S6 两事务交错：迟到的过滤结果不覆盖并发提交的保留结果 |
 | `process_writes_ai_raw_response_artifact_before_release` | 同上 | release 后 artifact 已关联（事后验证；严格顺序保证由实现侧承担） |
 | `process_only_claims_requested_category` | 同上 | claim 隔离 |
 | `process_releases_retryable_on_5xx_error` | 同上 | 5xx 可重试 |

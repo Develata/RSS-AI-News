@@ -24,7 +24,9 @@ use serde::Serialize;
 use crate::{
     args::{Cli, ReindexArgs},
     commands::backfill::sha256_hex,
-    context_factory::{build_reindex_deps, open_read_storage, open_write_storage},
+    context_factory::{
+        build_reindex_deps, open_read_storage, open_reindex_abort_storage, open_write_storage,
+    },
     error::CliError,
     exit_code::ExitCode,
     output::{CommandSummary, RenderedError},
@@ -195,7 +197,8 @@ pub async fn run(cli: &Cli, args: &ReindexArgs) -> Result<ReindexCommandSummary,
             .ok_or_else(|| CliError::ReindexAbortInvalidJobId { raw: raw.clone() })?;
 
         let loaded = config::load_skip_env_checks(&cli.config_dir, None, cli.to_cli_overrides())?;
-        let pool = open_write_storage(&loaded).await?;
+        // DR-S3: not gated by pending migrations, the abort is the way out.
+        let pool = open_reindex_abort_storage(&loaded).await?;
         let ctx = build_reindex_deps(&loaded, &pool)?;
         let outcome = ReindexFlow::new(ctx)
             .abort(job_id, "cli reindex --abort")
