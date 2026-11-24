@@ -103,8 +103,9 @@ entrypoint 拼一行 `<RSS_CRON_SCHEDULE> /usr/local/bin/rss-ai-news --config-di
 - 任何**写命令**（`ingest`、`ai-run`、`publish`、`publish-all`、`run`、`backfill`、`reindex`（非 dry-run）、`decision-run`）打开数据库时都会先
   应用 pending migrations 并轮换 active config 版本，所以 cron 触发的第一条写命令会自动完成首次迁移；
 - 有待应用迁移、且存在 `pending` / `running` 的 reindex job 时，写命令与显式 `migrate run` 一样拒绝迁移：schema 不动，命令以 exit 1
-  （`pending_migrations_blocked_by_running_reindex`）退出。先等 job 完成或 `reindex --abort <id>`；`reindex --abort` 不受此限，
-  且在有待应用迁移时既不迁移也不轮换 config（DR-S3）。没有待应用迁移时活动 reindex job 不影响写命令；
+  （`pending_migrations_blocked_by_running_reindex`）退出。此时这些 job 在新二进制上也续跑不了（`reindex --target` 走同一道门），
+  出路只有两条：用新二进制 `reindex --abort <id>`（不受此限，且在有待应用迁移时既不迁移也不轮换 config），或在停掉写者**之前**用旧版
+  二进制把 job 跑完（DR-S3）。没有待应用迁移时活动 reindex job 不影响写命令；
 - 只读命令（`doctor`、`recent-entries`、`replay`、`rebuild-report`、`reindex --dry-run`）不 migrate；遇到 pending migration 时
   `doctor` 跳过 deep scan，其余报错退出。
 
@@ -148,13 +149,16 @@ docker run --rm --env-file .env \
    `docker compose -f docker-compose.scheduler.yml config --images`，输出应只有一行
    `ghcr.io/develata/rss-ai-news:<version>-scheduler`，`<version>` 为目标版本。较早版本随附的 compose 把 `image:` 写死
    （v0.10.4 随附的文件写的是 `0.7.0-scheduler`），不读 `RSS_AI_NEWS_VERSION`，只改 `.env` 无效；输出不对就先换成新版 compose。
-   下一步的一次性 migrate 也经同一个 compose 服务解析镜像，所以核对放在 migrate 之前。
-2. **停止并排空所有写者**。`docker compose -f docker-compose.scheduler.yml stop`（或 `down`），确认 scheduler 容器已退出、
+   第 4 步的一次性 migrate 也经同一个 compose 服务解析镜像，所以核对放在 migrate 之前。
+2. **先处理活动 reindex job**。有 `pending` / `running` 的 reindex job（查
+   `SELECT id, target, state FROM reindex_jobs WHERE state IN ('pending', 'running')`）时，要么现在用**旧版**二进制把它跑完，
+   要么接受中止：升级后有待应用迁移，新二进制不能续跑它，只能 `reindex --abort <id>`。
+3. **停止并排空所有写者**。`docker compose -f docker-compose.scheduler.yml stop`（或 `down`），确认 scheduler 容器已退出、
    `docker ps` 里没有其它 `rss-ai-news` 容器仍在跑 job；同时停掉宿主 cron / systemd timer，以及任何手工 writer
    （手工 `run`、`backfill`、`reindex`、`decision-run` 等）。
-3. **只跑一次显式迁移**：上面的 compose 一次性 `migrate run`，之后 `migrate check` 应 exit 0。报活动 reindex job 时先处理
-   （等其完成或 `reindex --abort <id>`）。
-4. **启动第 1 步核对过的镜像**：`docker compose -f docker-compose.scheduler.yml up -d`，再按需恢复宿主 cron。
+4. **只跑一次显式迁移**：上面的 compose 一次性 `migrate run`，之后 `migrate check` 应 exit 0。若仍报活动 reindex job，
+   写者已停、新二进制又不能续跑它，只能用新二进制 `reindex --abort <id>` 中止后再 `migrate run`。
+5. **启动第 1 步核对过的镜像**：`docker compose -f docker-compose.scheduler.yml up -d`，再按需恢复宿主 cron。
 
 宿主 cron + 一次性容器的部署同理：先停宿主 cron 并等正在跑的容器退出，跑一次 `migrate run`，再恢复 cron。
 

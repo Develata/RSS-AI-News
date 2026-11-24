@@ -32,19 +32,25 @@ pub enum CliError {
     /// cli-semantics §4.8 line 312：`migrate run` 与 `running` reindex_job
     /// 互斥——规则升级走 reindex、schema 升级走 migrate，二者职责边界明确。
     /// migrate run 启动时若存在 `pending`/`running` 状态的 reindex_jobs 则
-    /// 拒绝执行；用户应当先等 reindex 完成或 `reindex --abort <id>`。
+    /// 拒绝执行：`reindex --abort <id>`，或先把 job 跑完。有待应用迁移时本二进制
+    /// 续跑不了这些 job（`reindex --target` 同样受 DR-S3 的门控），只能在停写者之前
+    /// 用旧版二进制跑完。
     /// 归为 RuntimeError → exit 1（操作前提不满足，非参数错）。
     #[error(
         "migrate run blocked: {count} reindex job(s) still active — \
-         abort them with `reindex --abort <id>` first; ids: {job_ids:?}"
+         abort them with `reindex --abort <id>`, or finish them first \
+         (while migrations are pending, only the previous binary can); ids: {job_ids:?}"
     )]
     MigrateBlockedByRunningReindex { job_ids: Vec<i64>, count: usize },
     /// DR-S3：写命令打开库时有待应用迁移，但存在 `pending`/`running` 的
     /// reindex_jobs。与显式 `migrate run` 同一互斥：schema 不动，命令不执行。
+    /// 这些 job 在新二进制上也续跑不了（`reindex --target` 走同一道门），
+    /// 只能用本二进制 abort，或在停写者之前用旧版二进制跑完。
     /// 归为 RuntimeError → exit 1。
     #[error(
         "{pending_count} pending migration(s) {pending:?} not applied: {count} reindex job(s) still active — \
-         let them finish or abort them with `reindex --abort <id>`, then run `migrate run`; ids: {job_ids:?}",
+         this binary cannot resume them while migrations are pending: abort them with \
+         `reindex --abort <id>`, or finish them with the previous binary, then run `migrate run`; ids: {job_ids:?}",
         pending_count = pending.len(),
         count = job_ids.len()
     )]
@@ -172,10 +178,7 @@ impl CliError {
                 "reindex requires --target unless --abort is given".to_string()
             }
             Self::ReindexCategoryFilterUnsupported => self.to_string(),
-            Self::MigrateBlockedByRunningReindex { job_ids, count } => format!(
-                "migrate run blocked: {count} reindex job(s) still active — \
-                 abort them with `reindex --abort <id>` first; ids: {job_ids:?}"
-            ),
+            Self::MigrateBlockedByRunningReindex { .. } => self.to_string(),
             Self::MigrateCheckPending {
                 pending,
                 applied_count,
