@@ -227,7 +227,7 @@
       :upstream (cli-commands)
       :downstream (backfill-deps repo-feed-entry repo-article-ai-result repo-rule-version)
       :state active
-      :notes "extract / ai 两个方法。详见 plan/10-replay-and-backfill.md。")
+      :notes "extract / ai / repair_publish_skipped（DR-S6b 一次性修复）三个方法。详见 plan/10-replay-and-backfill.md、plan/03-ai.md §8.1。")
 
 (node :id flow-rebuild-report
       :label "RebuildReportFlow"
@@ -402,7 +402,8 @@
       :crate storage
       :path "crates/storage/src/repo/article_ai_result.rs"
       :kind trait
-      :state active)
+      :state active
+      :notes "含 repair_publish_skipped（RepairPublishSkippedRequest / Outcome，DR-S6b）。")
 
 (node :id repo-publish-record
       :label "PublishRecordRepository"

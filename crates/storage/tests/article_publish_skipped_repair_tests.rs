@@ -171,6 +171,41 @@ async fn repair_rederives_only_provable_rows(pool: &StoragePool) {
     assert!(after.contains(&(9308, "publish_skipped".to_string())));
 }
 
+/// A kept result without a score counts as 0, as in a success release, so
+/// with a threshold of 0 (a valid config) it makes the article ready.
+async fn a_missing_score_counts_as_zero(pool: &StoragePool) {
+    let outcome = ArticleAiResultRepo::new_with_storage(pool.clone())
+        .repair_publish_skipped(&RepairPublishSkippedRequest {
+            min_importance_score: 0,
+            ..request("cat_a", None)
+        })
+        .await
+        .expect("repair");
+    assert_eq!(outcome.to_ai_done, 0, "every kept score reaches 0");
+    assert!(
+        states(pool)
+            .await
+            .contains(&(9303, "ready_for_publish".to_string()))
+    );
+}
+
+#[tokio::test]
+async fn sqlite_a_missing_score_counts_as_zero() {
+    let (_dir, raw) = common::make_test_pool().await;
+    let pool = StoragePool::Sqlite(raw);
+    seed(&pool).await;
+    a_missing_score_counts_as_zero(&pool).await;
+}
+
+#[tokio::test]
+#[ignore = "需要 docker daemon"]
+async fn pg_a_missing_score_counts_as_zero() {
+    let ctx = common::pg::make_pg_test_pool().await;
+    seed(ctx.storage_pool()).await;
+    a_missing_score_counts_as_zero(ctx.storage_pool()).await;
+    ctx.cleanup().await;
+}
+
 #[tokio::test]
 async fn sqlite_repair_rederives_only_provable_rows() {
     let (_dir, raw) = common::make_test_pool().await;
