@@ -8,10 +8,13 @@ use crate::context::BackfillDeps;
 use crate::error::RuntimeError;
 use crate::events::RunEventEmitter;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct BackfillExtractOptions {
     pub date_from: Option<OffsetDateTime>,
     pub date_to: Option<OffsetDateTime>,
+    /// DR-S4: also recover the window's legacy `discovered` entries
+    /// (`--include-legacy-discovered`); off for a routine extract backfill.
+    pub include_legacy_discovered: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -73,7 +76,10 @@ impl BackfillFlow {
                 None,
                 None,
                 "backfill extract started",
-                Some(json!({ "target": "extract" })),
+                Some(json!({
+                    "target": "extract",
+                    "include_legacy_discovered": opts.include_legacy_discovered,
+                })),
             )
             .await;
 
@@ -83,6 +89,7 @@ impl BackfillFlow {
             .reset_failed_in_window(&ResetFailedFilter {
                 date_from: opts.date_from,
                 date_to: opts.date_to,
+                include_legacy_discovered: opts.include_legacy_discovered,
             })
             .await?;
 

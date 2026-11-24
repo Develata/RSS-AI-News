@@ -25,8 +25,11 @@ pub struct BackfillCommandSummary {
     /// DR-S4: legacy `discovered` entries recovered (included in
     /// `feed_entries_reset`).
     pub feed_entries_discovered_reset: u32,
-    /// DR-S4: legacy `discovered` entries left in place by the guard.
+    /// DR-S4: legacy `discovered` entries left in place (all of them without
+    /// `--include-legacy-discovered`, else those the guard held back).
     pub feed_entries_discovered_skipped: u32,
+    /// Whether `--include-legacy-discovered` was given (`--target extract`).
+    pub include_legacy_discovered: bool,
     /// 仅 `--target ai` 填充：runtime 写入的新 prompt_version 行 id。
     pub new_prompt_version_id: Option<i64>,
     /// 仅 `--target ai` 填充：用户给定的 `--prompt-version-tag`，或
@@ -57,9 +60,15 @@ impl CommandSummary for BackfillCommandSummary {
         if self.feed_entries_discovered_reset > 0 || self.feed_entries_discovered_skipped > 0 {
             writeln!(
                 writer,
-                "  Legacy discovered:     {} recovered, {} left (shadow / has article / leased)",
+                "  Legacy discovered:     {} recovered, {} left",
                 self.feed_entries_discovered_reset, self.feed_entries_discovered_skipped
             )?;
+            if !self.include_legacy_discovered && self.feed_entries_discovered_skipped > 0 {
+                writeln!(
+                    writer,
+                    "                         (left untouched; --include-legacy-discovered recovers the eligible ones)"
+                )?;
+            }
         }
         if let Some(id) = self.new_prompt_version_id {
             writeln!(writer, "  New prompt version:    {id}")?;
@@ -98,7 +107,11 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
     match args.target {
         BackfillTarget::Extract => {
             let summary = flow
-                .extract(BackfillExtractOptions { date_from, date_to })
+                .extract(BackfillExtractOptions {
+                    date_from,
+                    date_to,
+                    include_legacy_discovered: args.include_legacy_discovered,
+                })
                 .await?;
             Ok(BackfillCommandSummary {
                 target: "extract".to_string(),
@@ -108,6 +121,7 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
                 feed_entries_reset: summary.reset,
                 feed_entries_discovered_reset: summary.discovered_reset,
                 feed_entries_discovered_skipped: summary.discovered_skipped,
+                include_legacy_discovered: args.include_legacy_discovered,
                 new_prompt_version_id: None,
                 new_prompt_version_tag: None,
                 model_id: None,
@@ -154,6 +168,7 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
                 feed_entries_reset: 0,
                 feed_entries_discovered_reset: 0,
                 feed_entries_discovered_skipped: 0,
+                include_legacy_discovered: false,
                 new_prompt_version_id: Some(summary.new_prompt_version_id),
                 new_prompt_version_tag: Some(tag),
                 model_id: Some(model_id),
@@ -282,6 +297,7 @@ mod tests {
             prompt_version_tag: None,
             prompt_version_description: None,
             model: None,
+            include_legacy_discovered: false,
         }
     }
 
@@ -323,6 +339,7 @@ mod tests {
             prompt_version_tag: Some("exp-A".to_string()),
             prompt_version_description: Some("prompt v2 rerun".to_string()),
             model: Some("gpt-4o".to_string()),
+            include_legacy_discovered: false,
         };
         let options = build_backfill_ai_options(
             &args,
@@ -367,6 +384,7 @@ mod tests {
             feed_entries_reset: 0,
             feed_entries_discovered_reset: 0,
             feed_entries_discovered_skipped: 0,
+            include_legacy_discovered: false,
             new_prompt_version_id: Some(7),
             new_prompt_version_tag: Some("exp-A".to_string()),
             model_id: Some("gpt-4o".to_string()),
@@ -392,6 +410,7 @@ mod tests {
             feed_entries_reset: 2,
             feed_entries_discovered_reset: 0,
             feed_entries_discovered_skipped: 0,
+            include_legacy_discovered: false,
             new_prompt_version_id: None,
             new_prompt_version_tag: None,
             model_id: None,
@@ -421,6 +440,7 @@ mod tests {
             feed_entries_reset: 3,
             feed_entries_discovered_reset: 2,
             feed_entries_discovered_skipped: 1,
+            include_legacy_discovered: true,
             new_prompt_version_id: None,
             new_prompt_version_tag: None,
             model_id: None,
@@ -432,5 +452,32 @@ mod tests {
         summary.render_pretty(&mut buf).unwrap();
         let text = String::from_utf8(buf).unwrap();
         assert!(text.contains("Legacy discovered:     2 recovered, 1 left"));
+        assert!(!text.contains("--include-legacy-discovered"));
+    }
+
+    #[test]
+    fn summary_pretty_points_at_the_flag_when_legacy_rows_were_left_alone() {
+        // DR-S4: without the flag the rows are only counted; say how to recover them.
+        let summary = BackfillCommandSummary {
+            target: "extract".to_string(),
+            date_from: None,
+            date_to: None,
+            feed_entries_examined: 5,
+            feed_entries_reset: 1,
+            feed_entries_discovered_reset: 0,
+            feed_entries_discovered_skipped: 3,
+            include_legacy_discovered: false,
+            new_prompt_version_id: None,
+            new_prompt_version_tag: None,
+            model_id: None,
+            articles_scanned: 0,
+            ai_tasks_inserted: 0,
+            ai_tasks_conflict: 0,
+        };
+        let mut buf = Vec::new();
+        summary.render_pretty(&mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("Legacy discovered:     0 recovered, 3 left"));
+        assert!(text.contains("--include-legacy-discovered recovers the eligible ones"));
     }
 }

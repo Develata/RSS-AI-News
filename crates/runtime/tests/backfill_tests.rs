@@ -21,10 +21,56 @@ async fn backfill_extract_resets_failed_entries_in_window() {
         .extract(BackfillExtractOptions {
             date_from: None,
             date_to: None,
+            ..BackfillExtractOptions::default()
         })
         .await
         .unwrap();
     assert_eq!(summary.reset, 1);
+}
+
+/// DR-S4: legacy `discovered` entries are recovered only with
+/// `include_legacy_discovered`; a routine extract backfill leaves them.
+#[tokio::test]
+async fn backfill_extract_recovers_legacy_discovered_entries_only_when_asked() {
+    let (_dir, pool) = common::make_test_pool().await;
+    seed_failed_entry(&pool, "discovered", OffsetDateTime::now_utc()).await;
+    let routine = backfill(&pool)
+        .extract(BackfillExtractOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            routine.reset,
+            routine.discovered_reset,
+            routine.discovered_skipped
+        ),
+        (0, 0, 1)
+    );
+    assert_eq!(entry_states(&pool).await, vec!["discovered".to_string()]);
+
+    let asked = backfill(&pool)
+        .extract(BackfillExtractOptions {
+            include_legacy_discovered: true,
+            ..BackfillExtractOptions::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            asked.reset,
+            asked.discovered_reset,
+            asked.discovered_skipped
+        ),
+        (1, 1, 0)
+    );
+    assert_eq!(entry_states(&pool).await, vec!["pending_fetch".to_string()]);
+}
+
+async fn entry_states(pool: &SqlitePool) -> Vec<String> {
+    sqlx::query_scalar("SELECT state FROM feed_entries ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -35,6 +81,7 @@ async fn backfill_extract_does_not_touch_persisted_entries() {
         .extract(BackfillExtractOptions {
             date_from: None,
             date_to: None,
+            ..BackfillExtractOptions::default()
         })
         .await
         .unwrap();
@@ -51,6 +98,7 @@ async fn backfill_extract_with_no_window_resets_all_failed() {
         .extract(BackfillExtractOptions {
             date_from: None,
             date_to: None,
+            ..BackfillExtractOptions::default()
         })
         .await
         .unwrap();
@@ -67,6 +115,7 @@ async fn backfill_extract_examined_counts_window_intersection() {
         .extract(BackfillExtractOptions {
             date_from: Some(now - Duration::days(1)),
             date_to: None,
+            ..BackfillExtractOptions::default()
         })
         .await
         .unwrap();

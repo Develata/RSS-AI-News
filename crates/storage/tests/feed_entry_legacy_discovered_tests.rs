@@ -2,10 +2,12 @@
 //!
 //! Up to v0.5.2 `reset_failed_in_window` (`backfill --target extract`) reset
 //! `failed` rows to 'discovered', which no claim, reclaim or backfill path
-//! consumes. The same backfill now moves them to 'pending_fetch', guarded:
-//! only a canonical row with no article, no lease and no other row of its
-//! link holding an article is moved; every other 'discovered' row is left in
-//! place and counted.
+//! consumes. The same backfill moves them to 'pending_fetch' only when asked
+//! (`--include-legacy-discovered`, `ResetFailedFilter::include_legacy_discovered`),
+//! inside its time window, and guarded: only a canonical row with no article,
+//! no lease and no other row of its link holding an article is moved; every
+//! other 'discovered' row is left in place and counted. Without the flag a
+//! routine extract backfill touches none of them.
 
 mod common;
 
@@ -72,10 +74,42 @@ async fn seed(pool: &StoragePool) {
     .expect("seed");
 }
 
-async fn legacy_discovered_rows_are_recovered_only_when_safe(pool: &StoragePool) {
+fn with_flag() -> ResetFailedFilter {
+    ResetFailedFilter {
+        include_legacy_discovered: true,
+        ..ResetFailedFilter::default()
+    }
+}
+
+async fn a_routine_extract_backfill_leaves_legacy_rows_alone(pool: &StoragePool) {
     let repo = FeedEntryRepo::new_with_storage(pool.clone());
     let outcome = repo
         .reset_failed_in_window(&ResetFailedFilter::default())
+        .await
+        .expect("reset");
+    assert_eq!(outcome.examined, 8);
+    assert_eq!(outcome.reset, 1, "only the failed row 9208");
+    assert_eq!(outcome.discovered_reset, 0);
+    assert_eq!(
+        outcome.discovered_skipped, 5,
+        "every discovered row counted"
+    );
+    for (id, state) in states(pool).await {
+        let expected = match id {
+            9208 => "pending_fetch",
+            9203 | 9207 => "persisted",
+            9201 => "discovered",
+            _ if LEFT_IN_PLACE.contains(&id) => "discovered",
+            other => panic!("unexpected row {other}"),
+        };
+        assert_eq!(state, expected, "entry {id}");
+    }
+}
+
+async fn legacy_discovered_rows_are_recovered_only_when_safe(pool: &StoragePool) {
+    let repo = FeedEntryRepo::new_with_storage(pool.clone());
+    let outcome = repo
+        .reset_failed_in_window(&with_flag())
         .await
         .expect("reset");
     assert_eq!(outcome.examined, 8);
@@ -116,7 +150,7 @@ async fn legacy_discovered_rows_are_recovered_only_when_safe(pool: &StoragePool)
 
     // A second backfill changes nothing more.
     let again = repo
-        .reset_failed_in_window(&ResetFailedFilter::default())
+        .reset_failed_in_window(&with_flag())
         .await
         .expect("reset again");
     assert_eq!(again.reset, 0);
@@ -125,13 +159,19 @@ async fn legacy_discovered_rows_are_recovered_only_when_safe(pool: &StoragePool)
 }
 
 async fn window_bounds_legacy_rows(pool: &StoragePool) {
-    // Rows created before the window are not touched, discovered or not.
+    // With the flag, the recoverable row 9201 created before the window stays
+    // `discovered`; the failed row inside the window is reset as usual.
+    let backdate = "UPDATE feed_entries SET created_at = '2020-01-01 00:00:00' WHERE id = 9201";
+    match pool {
+        StoragePool::Sqlite(p) => sqlx::query(backdate).execute(p).await.map(drop),
+        StoragePool::Postgres(p) => sqlx::query(backdate).execute(p).await.map(drop),
+    }
+    .expect("backdate 9201");
     let repo = FeedEntryRepo::new_with_storage(pool.clone());
-    let tomorrow = OffsetDateTime::now_utc() + Duration::days(1);
     let outcome = repo
         .reset_failed_in_window(&ResetFailedFilter {
-            date_from: Some(tomorrow),
-            date_to: None,
+            date_from: Some(OffsetDateTime::now_utc() - Duration::days(1)),
+            ..with_flag()
         })
         .await
         .expect("reset");
@@ -142,14 +182,28 @@ async fn window_bounds_legacy_rows(pool: &StoragePool) {
             outcome.discovered_reset,
             outcome.discovered_skipped
         ),
-        (0, 0, 0, 0)
+        (7, 1, 0, 4)
     );
-    assert!(
-        states(pool)
-            .await
-            .iter()
-            .any(|(id, state)| *id == 9201 && state == "discovered")
-    );
+    let states = states(pool).await;
+    assert!(states.contains(&(9201, "discovered".to_string())));
+    assert!(states.contains(&(9208, "pending_fetch".to_string())));
+}
+
+#[tokio::test]
+async fn sqlite_a_routine_extract_backfill_leaves_legacy_rows_alone() {
+    let (_dir, raw) = common::make_test_pool().await;
+    let pool = StoragePool::Sqlite(raw);
+    seed(&pool).await;
+    a_routine_extract_backfill_leaves_legacy_rows_alone(&pool).await;
+}
+
+#[tokio::test]
+#[ignore = "需要 docker daemon"]
+async fn pg_a_routine_extract_backfill_leaves_legacy_rows_alone() {
+    let ctx = common::pg::make_pg_test_pool().await;
+    seed(ctx.storage_pool()).await;
+    a_routine_extract_backfill_leaves_legacy_rows_alone(ctx.storage_pool()).await;
+    ctx.cleanup().await;
 }
 
 #[tokio::test]

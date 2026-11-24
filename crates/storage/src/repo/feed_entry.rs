@@ -116,6 +116,10 @@ pub struct ClaimedFeedEntry {
 pub struct ResetFailedFilter {
     pub date_from: Option<OffsetDateTime>,
     pub date_to: Option<OffsetDateTime>,
+    /// DR-S4: also recover the window's legacy `discovered` rows (guarded).
+    /// Off by default: a routine extract backfill leaves them untouched and
+    /// only counts them (`backfill --include-legacy-discovered`).
+    pub include_legacy_discovered: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -125,11 +129,13 @@ pub struct ResetFailedOutcome {
     /// [`Self::discovered_reset`].
     pub reset: u32,
     /// DR-S4: legacy `discovered` rows (written by `reset_failed_in_window`
-    /// up to v0.5.2) moved to `pending_fetch` because they passed the guard.
+    /// up to v0.5.2) moved to `pending_fetch` because they passed the guard;
+    /// always 0 without [`ResetFailedFilter::include_legacy_discovered`].
     pub discovered_reset: u32,
-    /// DR-S4: `discovered` rows left in the window because the guard held
-    /// them back (shadow row, existing article, lease, or another row of the
-    /// same link already holding an article).
+    /// DR-S4: `discovered` rows left in the window: all of them without
+    /// [`ResetFailedFilter::include_legacy_discovered`], otherwise those the
+    /// guard held back (shadow row, existing article, lease, or another row
+    /// of the same link already holding an article).
     pub discovered_skipped: u32,
 }
 
@@ -250,8 +256,9 @@ pub trait FeedEntryRepository: Send + Sync {
         now: OffsetDateTime,
     ) -> Result<bool, StorageError>;
     /// `backfill --target extract`: `failed` rows of the window back to
-    /// `pending_fetch` with a fresh budget, and (DR-S4) the guarded legacy
-    /// `discovered` rows with them; see [`ResetFailedOutcome`].
+    /// `pending_fetch` with a fresh budget and, only when
+    /// [`ResetFailedFilter::include_legacy_discovered`] is set (DR-S4), the
+    /// guarded legacy `discovered` rows with them; see [`ResetFailedOutcome`].
     async fn reset_failed_in_window(
         &self,
         filter: &ResetFailedFilter,

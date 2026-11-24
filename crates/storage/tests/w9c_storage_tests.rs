@@ -104,6 +104,7 @@ async fn reset_failed_honors_window() {
         .reset_failed_in_window(&ResetFailedFilter {
             date_from: Some(now - Duration::days(1)),
             date_to: None,
+            ..ResetFailedFilter::default()
         })
         .await
         .unwrap();
@@ -137,6 +138,7 @@ fn may_first_day() -> ResetFailedFilter {
     ResetFailedFilter {
         date_from: Some(day.midnight().assume_utc()),
         date_to: Some(day.next_day().unwrap().midnight().assume_utc()),
+        ..ResetFailedFilter::default()
     }
 }
 

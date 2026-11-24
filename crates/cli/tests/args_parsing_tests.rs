@@ -165,7 +165,27 @@ async fn args_parsing_parses_backfill_with_target_extract() {
         Command::Backfill(args) => {
             assert_eq!(args.target, BackfillTarget::Extract);
             assert_eq!(args.batch_size, 50);
+            assert!(
+                !args.include_legacy_discovered,
+                "DR-S4: legacy recovery is opt-in"
+            );
         }
+        other => panic!("unexpected command: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn args_parsing_backfill_include_legacy_discovered_flag() {
+    let cli = Cli::try_parse_from([
+        "rss-ai-news",
+        "backfill",
+        "--target",
+        "extract",
+        "--include-legacy-discovered",
+    ])
+    .expect("parse");
+    match cli.command {
+        Command::Backfill(args) => assert!(args.include_legacy_discovered),
         other => panic!("unexpected command: {other:?}"),
     }
 }

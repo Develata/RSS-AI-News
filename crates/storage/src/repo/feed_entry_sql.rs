@@ -373,8 +373,9 @@ WHERE state = 'failed'
 // DR-S4: `reset_failed_in_window` up to v0.5.2 reset `failed` rows to
 // 'discovered', which nothing consumes, so a database that ran
 // `backfill --target extract` on those releases still holds such rows. The
-// same backfill now moves them to 'pending_fetch' as well, but only rows the
-// extract claim may safely take: no article (`article_id`, or an article
+// same backfill moves them to 'pending_fetch' when asked to
+// (`--include-legacy-discovered`, `ResetFailedFilter::include_legacy_discovered`),
+// and only rows the extract claim may safely take: no article (`article_id`, or an article
 // originating in the row), no lease, the canonical row of its link
 // (`link_dedup_shadow = FALSE`), and no other row of the same link already
 // holding an article. Every other 'discovered' row is left as it is and

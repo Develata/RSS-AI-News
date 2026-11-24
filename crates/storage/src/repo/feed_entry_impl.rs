@@ -505,14 +505,18 @@ async fn sqlite_reset_failed_in_window(
         .await
         .map_err(StorageError::from)?
         .rows_affected();
-    let discovered = sqlx::query(RECOVER_DISCOVERED_IN_WINDOW_SQLITE_SQL)
-        .bind(filter.date_from.map(super::sqlite_utc_seconds))
-        .bind(filter.date_to.map(super::sqlite_utc_seconds))
-        .bind(now)
-        .execute(pool)
-        .await
-        .map_err(StorageError::from)?
-        .rows_affected();
+    let discovered = if filter.include_legacy_discovered {
+        sqlx::query(RECOVER_DISCOVERED_IN_WINDOW_SQLITE_SQL)
+            .bind(filter.date_from.map(super::sqlite_utc_seconds))
+            .bind(filter.date_to.map(super::sqlite_utc_seconds))
+            .bind(now)
+            .execute(pool)
+            .await
+            .map_err(StorageError::from)?
+            .rows_affected()
+    } else {
+        0
+    };
     let skipped = sqlx::query_scalar::<_, i64>(COUNT_DISCOVERED_IN_WINDOW_SQLITE_SQL)
         .bind(filter.date_from.map(super::sqlite_utc_seconds))
         .bind(filter.date_to.map(super::sqlite_utc_seconds))
@@ -846,14 +850,18 @@ async fn pg_reset_failed_in_window(
         .await
         .map_err(StorageError::from)?
         .rows_affected();
-    let discovered = sqlx::query(RECOVER_DISCOVERED_IN_WINDOW_SQL)
-        .bind(filter.date_from)
-        .bind(filter.date_to)
-        .bind(now)
-        .execute(pool)
-        .await
-        .map_err(StorageError::from)?
-        .rows_affected();
+    let discovered = if filter.include_legacy_discovered {
+        sqlx::query(RECOVER_DISCOVERED_IN_WINDOW_SQL)
+            .bind(filter.date_from)
+            .bind(filter.date_to)
+            .bind(now)
+            .execute(pool)
+            .await
+            .map_err(StorageError::from)?
+            .rows_affected()
+    } else {
+        0
+    };
     let skipped = sqlx::query_scalar::<_, i64>(COUNT_DISCOVERED_IN_WINDOW_SQL)
         .bind(filter.date_from)
         .bind(filter.date_to)
