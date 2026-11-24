@@ -362,7 +362,8 @@ PATCH refs/heads 时如果 base SHA 不再是 HEAD（并发 push 了别的 commi
 
 处理：
 - 单次 retry：重新获取 base SHA，重新构造 tree/commit/ref
-- MAX_ATTEMPTS=2，第二次仍失败 → 返 `PublishError::GitHubApiError`，状态转 `Failed`
+- MAX_ATTEMPTS=2，第二次仍失败 → 返 `PublishError::GitHubApiError`，状态转 `Failed`；批量的写入已获授权、候选从不删除，
+  因此持久化的是 failed-unknown（`remote_write_unverified`，文章继续被持有，由 settle 判定；R6）
 
 `is_branch_concurrently_updated()` 用正则匹配 message lowercase 含 `"fast forward"` / `"not a fast-forward"`。
 
@@ -374,10 +375,10 @@ PATCH refs/heads 时如果 base SHA 不再是 HEAD（并发 push 了别的 commi
 3. store_local(markdown) → 写文件（state='stored_local'）
    - 可重试失败 → 保持 'rendered'，计本阶段预算（耗尽 → 'failed'）；不可重试 → 'failed'（§7）
 4. publish_remote(markdown) → GitHub atomic commit
-   - 422 non-fast-forward → 同一次尝试内 retry 1 次；第二次 422 → 永久错误 → 'failed'
+   - 422 non-fast-forward → 同一次尝试内 retry 1 次；第二次 422 → 永久错误 → 'failed'（候选保留 → failed-unknown，R6）
    - 成功 → state='published_remote'
    - 可重试失败（5xx / 传输失败 / 超时 / 限流 / 409）→ 保持 'stored_local'，计本阶段预算（耗尽 → 'failed'）；
-     不可重试 → 'failed'（本地文件保留）
+     不可重试 → 'failed'（本地文件保留；候选未清空时为 failed-unknown，由 settle 判定，R6）
 5. UPDATE articles SET state='published' WHERE id IN (...) AND state='ready_for_publish'
 ```
 
@@ -424,10 +425,10 @@ Markdown **byte-equal**；跨渲染器版本（例如 YAML 引号规则调整）
 | 阶段内读库 / 冻结写入失败 | `ReportError::Storage` / `StorageError`（保留类型） | 按 `is_retryable()`：可重试 → 维持阶段态 + 计预算（耗尽 → `failed`）；否则 `failed` |
 | 本地落盘失败 | `PublishError::LocalIoError` | `Interrupted` / `WouldBlock` / `TimedOut` → 保持 `rendered` + 计预算；其它 IO 错误（权限、空间等）→ `failed` |
 | 路径越界 / 非法 | `PublishError::InvalidPath` | `failed` |
-| GitHub 401；无限流信号的 403 | `PublishError::GitHubAuthFailed`（`context.http_status` 区分 401 / 403） | `failed` |
+| GitHub 401；无限流信号的 403 | `PublishError::GitHubAuthFailed`（`context.http_status` 区分 401 / 403） | `failed`；单报告新记录被拒的 blob 删除后为普通 `failed`，批量或恢复中的记录候选未清空时为 failed-unknown（见下文 R6 行） |
 | GitHub 429；带限流信号的 403（`x-ratelimit-remaining: 0`、存在 `retry-after`，或 message 含 "rate limit" / "secondary rate limit"，见 GitHub REST 文档 "Exceeding the rate limit"） | `PublishError::GitHubRateLimit { reset_at }`（适用期限中最晚者：`retry-after`，以及配额耗尽（`remaining: 0`）或无可用 `retry-after` 时的 `x-ratelimit-reset`；都没有 → now+60s，R3F-S12；`retry-after` 接受秒数与 HTTP 日期（RFC 9110 §10.2.3；日期按 §5.6.7 接受 IMF-fixdate、RFC 850、asctime 三种形式，经 `httpdate` 解析，R3F-S11），秒数封顶 24 h、受检加法，过去的日期视为 now；只要有 `retry-after` 头（即使无法解析）403 就算限流；message 中的 "rate limit" 从完整文本提取，R1-P-S11） | retryable：维持阶段态；`reset_at`（钳制到 1 h 内）写入 `next_attempt_at`，claim 到点前不领取（R1-P-S12）；任何限流尝试都**不计预算**（退还 claim，最后一次预算也不 `failed`；R3F-S12，R4-4）：期限已到 / 已过（如 `Retry-After: 0`）时不写等待，下一次运行即可再领取 |
-| GitHub 422 lost-update | `GitHubApiError { status: 422 }`（`is_branch_concurrently_updated`） | 同一次尝试内重新取 HEAD 再试 1 次；第二次 422 为永久错误 → `failed`（不保持 `stored_local`） |
-| 其它 GitHub 4xx（如 400 / 404 / 其它 422） | `GitHubApiError { status }` | `failed` |
+| GitHub 422 lost-update | `GitHubApiError { status: 422 }`（`is_branch_concurrently_updated`） | 同一次尝试内重新取 HEAD 再试 1 次；第二次 422 为永久错误 → `failed`（不保持 `stored_local`）；批量从不删除候选，持久化 kind 为 `remote_write_unverified`（failed-unknown，文章在 settle 判定前继续被持有；R6） |
+| 其它 GitHub 4xx（如 400 / 404 / 其它 422） | `GitHubApiError { status }` | `failed`；候选未清空时为 failed-unknown（同上） |
 | GitHub 409 | `GitHubApiError { status: 409 }` | 保持 `stored_local` + 计预算 |
 | GitHub 5xx / 传输失败 / 2xx 响应体读取失败 | `GitHubApiError { status: 5xx }`（传输类与 2xx 响应体读取失败归为 503） | 写请求之后的歧义失败先只读核对 HEAD（已落地 → 成功，ADR 0012 §3）；确认未落地 → 保持 `stored_local` + 计预算，本地文件保留；候选保留（R6） |
 | 已收到 4xx / 429 状态，响应体读取中断 | 按真实状态分类（`GitHubApiError { status }` / `GitHubAuthFailed` / `GitHubRateLimit`，诊断 `response body unreadable`；R6） | 与同状态码的完整响应相同（409 计预算、其它 4xx `failed`、429 限流），不做歧义核对 |
@@ -446,7 +447,8 @@ Markdown **byte-equal**；跨渲染器版本（例如 YAML 引号规则调整）
 
 **本地落盘成功 + GitHub 失败**：可重试错误时 record 保持 `stored_local`，同日再跑 `publish` / `publish-all` 续跑远端阶段；
 永久错误（或预算耗尽）时转 `failed`，本地文件保留，同 `(category, date, version)` 再跑报 `PublishConflict`，需 `--force`
-（新 render version）重发。
+（新 render version）重发。候选集合未清空时它是 failed-unknown：文章在 settle 判定之前继续被持有，判定为缺失后才进入之后的报告
+（R6，ADR 0012 §3）。
 
 ## 8. 当前实现入口
 

@@ -48,7 +48,8 @@
 - 远端 429（及带限流信号的 403）→ `GithubRateLimit`，article 不晋升；该次尝试**不计预算**（退还 claim、state 保持 `stored_local`，
   最后一次预算也不转 `failed`，R3F-S12 / R4-4）；GitHub 要求的重试时刻（适用期限中最晚者，钳制 1 h）在未来时写入 `next_attempt_at`，
   到点前的运行 `NothingToClaim`；期限已到 / 已过（`Retry-After: 0`）时不写等待，下一次运行即可再领取
-- 远端 422 non-fast-forward：同一次尝试内重试一次；第二次 422 为永久错误 → record `failed`（`github_api_error`），文章不晋升
+- 远端 422 non-fast-forward：同一次尝试内重试一次；第二次 422 为永久错误 → record `failed`（事件 `github_api_error`），文章不晋升；
+  批量不删除候选，持久化 kind 为 `remote_write_unverified`（failed-unknown，文章在 settle 判定前继续被持有，R6）
 - 远端 5xx / 传输失败 / 远端超时 / 409 → retryable：保持 `StoredLocal`、计本阶段预算（耗尽 → `failed`）；
   写请求之后的 5xx / 传输失败 / 超时先走下面的歧义写入核对，只有"确认未落地"才按此计预算
 - 多报告批次重试：HEAD 已逐字节包含整批内容（上次 ref 更新落地、响应丢失）→ 不新建 commit，回执指向该 HEAD
@@ -163,7 +164,7 @@
 | `publish_many_creates_one_commit_for_multiple_reports` | `crates/publish/tests/github_target_tests.rs` | target 层 batch |
 | `publish_many_retries_once_after_non_fast_forward_then_succeeds` | 同上 | 422 重试 |
 | `publish_many_surfaces_422_after_max_retries` | 同上 | 422 超限 |
-| `publish_remote_batch_second_non_fast_forward_fails_the_records` | `crates/runtime/tests/publish_remote_tests.rs` | 第二次 422 → 记录 `failed`（持久状态断言），PATCH 恰 2 次 |
+| `publish_remote_batch_second_non_fast_forward_fails_the_records` | `crates/runtime/tests/publish_remote_tests.rs` | 第二次 422 → 记录 `failed` 且 kind 为 `remote_write_unverified`（failed-unknown，候选保留），文章保持 `ready_for_publish`，PATCH 恰 2 次 |
 | `retry_after_lost_ref_update_response_records_existing_head_without_new_commit` | `crates/publish/tests/github_batch_idempotency_tests.rs` | ref 更新已落地但响应丢失：重试不新建 commit，按 HEAD 记回执 |
 | `one_differing_blob_still_creates_a_commit` | 同上 | 任一 blob 不一致照常提交 |
 | `blob_lookup_error_is_not_treated_as_already_published` | 同上 | 查询出错不当作已发布 |
