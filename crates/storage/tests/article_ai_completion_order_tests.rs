@@ -47,6 +47,7 @@ VALUES (9301, 'dr-s6-1', 'https://example.test/e1', 't', 'b', 'readability', 900
        (9306, 'dr-s6-6', 'https://example.test/e6', 't', 'b', 'readability', 9002, 'high', 9206, 'persisted');
 ";
 
+#[derive(Clone)]
 struct Tasks {
     repo: ArticleAiResultRepo,
     owner: String,
@@ -281,4 +282,123 @@ async fn pg_settled_articles_are_not_rederived() {
     seed(ctx.storage_pool()).await;
     settled_articles_are_not_rederived(ctx.storage_pool()).await;
     ctx.cleanup().await;
+}
+
+// ── Concurrent completion: a stale filtering result ───────────────────
+// Two workers finish the two tasks of article 9301 at the same time: the
+// filtering one (`original`) reads the article as `ai_pending` with no other
+// succeeded result, then the kept one (`backfill`, score below the
+// threshold) commits `ai_done` before the filtering one writes. The stale
+// `publish_skipped` must not land: the article keeps `ai_done`.
+//
+// The kept completion is played by a second connection (the holder) that
+// writes what its release writes — its result row `succeeded`/kept and the
+// article `ai_done` — and commits at the chosen moment.
+
+const KEPT_LOW_RESULT_SQL: &str = "UPDATE article_ai_results \
+     SET state = 'succeeded', keep_decision = 1, importance_score = 10, \
+         lease_owner = NULL, lease_expires_at = NULL \
+     WHERE id = $1";
+const KEPT_LOW_ARTICLE_SQL: &str = "UPDATE articles SET state = 'ai_done' WHERE id = $1";
+
+/// PostgreSQL READ COMMITTED: the holder locks the article row first, so the
+/// filtering release does its reads (state `ai_pending`, no other succeeded
+/// result) and then waits in its article UPDATE; the holder commits the kept
+/// completion; the waiting UPDATE re-evaluates its guard on the committed
+/// `ai_done` row. Without the DR-S6 guard (`publish_skipped` only from
+/// `ai_pending`) it matched and wrote `publish_skipped`.
+#[tokio::test]
+#[ignore = "需要 docker daemon"]
+async fn pg_stale_filtering_result_does_not_overwrite_a_concurrent_kept_result() {
+    let ctx = common::pg::make_pg_test_pool().await;
+    seed(ctx.storage_pool()).await;
+    let tasks = running_tasks(ctx.storage_pool(), 9301, &["original", "backfill"]).await;
+    assert_eq!(article_state(ctx.storage_pool(), 9301).await, "ai_pending");
+
+    let mut holder = ctx.pg_pool().begin().await.expect("holder tx");
+    sqlx::query("SELECT id FROM articles WHERE id = $1 FOR UPDATE")
+        .bind(9301_i64)
+        .execute(&mut *holder)
+        .await
+        .expect("lock the article row");
+
+    let filtering = tokio::spawn({
+        let tasks = tasks.clone();
+        async move { tasks.complete("original", false, None).await }
+    });
+    wait_for_article_update_to_block(ctx.pg_pool()).await;
+
+    sqlx::query(KEPT_LOW_RESULT_SQL)
+        .bind(tasks.id("backfill"))
+        .execute(&mut *holder)
+        .await
+        .expect("kept result");
+    sqlx::query(KEPT_LOW_ARTICLE_SQL)
+        .bind(9301_i64)
+        .execute(&mut *holder)
+        .await
+        .expect("kept article state");
+    holder.commit().await.expect("kept completion commits");
+
+    let advance = filtering.await.expect("filtering release task");
+    assert_eq!(advance, AiCompleteArticleAdvance::NoChange);
+    assert_eq!(article_state(ctx.storage_pool(), 9301).await, "ai_done");
+    ctx.cleanup().await;
+}
+
+/// Polls until some backend waits on a lock inside an `UPDATE articles`.
+async fn wait_for_article_update_to_block(pool: &sqlx::PgPool) {
+    for _ in 0..500 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock' \
+               AND query LIKE '%UPDATE articles%'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("pg_stat_activity");
+        if waiting > 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the filtering release never blocked on the article row");
+}
+
+/// SQLite gives the same answer: the holder's first write takes the
+/// database write lock, so the filtering release (whose first statement is
+/// its own result row UPDATE) waits until the kept completion has committed,
+/// then reads `ai_done` and another succeeded result and leaves the article.
+#[tokio::test]
+async fn sqlite_stale_filtering_result_does_not_overwrite_a_concurrent_kept_result() {
+    let (_dir, raw) = common::make_test_pool_with_connections(2).await;
+    let pool = StoragePool::Sqlite(raw.clone());
+    seed(&pool).await;
+    let tasks = running_tasks(&pool, 9301, &["original", "backfill"]).await;
+
+    let mut holder = raw.begin().await.expect("holder tx");
+    sqlx::query(KEPT_LOW_RESULT_SQL)
+        .bind(tasks.id("backfill"))
+        .execute(&mut *holder)
+        .await
+        .expect("kept result takes the write lock");
+
+    let filtering = tokio::spawn({
+        let tasks = tasks.clone();
+        async move { tasks.complete("original", false, None).await }
+    });
+    // Let the filtering release start and wait on the write lock.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!filtering.is_finished(), "it waits for the holder's commit");
+
+    sqlx::query(KEPT_LOW_ARTICLE_SQL)
+        .bind(9301_i64)
+        .execute(&mut *holder)
+        .await
+        .expect("kept article state");
+    holder.commit().await.expect("kept completion commits");
+
+    let advance = filtering.await.expect("filtering release task");
+    assert_eq!(advance, AiCompleteArticleAdvance::NoChange);
+    assert_eq!(article_state(&pool, 9301).await, "ai_done");
 }
