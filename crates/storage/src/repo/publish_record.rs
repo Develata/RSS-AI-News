@@ -1,5 +1,4 @@
 use async_trait::async_trait;
-use rss_ai_news_domain::dto::publish::RemoteBlob;
 use sqlx::{FromRow, SqlitePool};
 use time::OffsetDateTime;
 
@@ -64,61 +63,106 @@ pub struct ClaimedPublishRecord {
     /// write may have landed, so its next attempt starts with a read-only
     /// HEAD check instead of a write.
     pub last_error_kind: Option<String>,
-    /// R5-2: destination path of the write the record was last released
-    /// with as `remote_write_unverified` (with
-    /// [`Self::unverified_write_blob_sha`]); see [`Self::unverified_write`].
+    /// R5-2: destination path of the writes in the candidate set
+    /// (`unverified_write_blob_shas`); one path per record (R5-4).
     pub unverified_write_path: Option<String>,
-    pub unverified_write_blob_sha: Option<String>,
+    /// R6: the candidate set as stored — distinct git blob ids separated by
+    /// commas, in the order the sends were authorised; read it with
+    /// [`Self::unverified_candidates`].
+    pub unverified_write_blob_shas: Option<String>,
 }
 
 impl ClaimedPublishRecord {
-    /// R5-2: the recorded write whose outcome is not on record — its
-    /// recovery checks exactly this blob at this path. `None` when nothing
-    /// is recorded (or half of it is missing). Meaningful only while
-    /// `last_error_kind` is `remote_write_unverified`.
-    pub fn unverified_write(&self) -> Option<RemoteBlob> {
-        match (&self.unverified_write_path, &self.unverified_write_blob_sha) {
-            (Some(path), Some(blob_sha)) => Some(RemoteBlob {
-                path: path.clone(),
-                blob_sha: blob_sha.clone(),
-            }),
-            _ => None,
-        }
+    /// R6: the git blob ids this record was cleared to send to
+    /// [`Self::unverified_write_path`] whose landing is not settled, oldest
+    /// first; empty when none. Only a send authorisation
+    /// ([`PublishRecordRepository::authorize_remote_write`]) adds one.
+    pub fn unverified_candidates(&self) -> Vec<String> {
+        parse_candidates(self.unverified_write_blob_shas.as_deref())
     }
 }
 
-/// R5-2: what a deferred release does with the recorded write whose outcome
-/// is not on record (`unverified_write_path` / `_blob_sha`).
-#[derive(Debug, Clone, Copy)]
-pub enum UnverifiedWriteUpdate<'a> {
-    /// Leave it as it is: a recovery attempt that settled nothing keeps
-    /// checking the write it inherited.
-    Keep,
-    /// Record this write (`None`: nothing to record — the target records no
-    /// blobs, or nothing is unsettled; clears the columns).
-    Record(Option<&'a RemoteBlob>),
+/// A settle candidate (B1): a failed-unknown record as
+/// [`PublishRecordRepository::list_settle_candidates`] reads it. Same
+/// projection as a claim, but nothing is leased.
+pub type SettleCandidate = ClaimedPublishRecord;
+
+/// Splits a stored candidate set; empty items are ignored.
+pub(super) fn parse_candidates(stored: Option<&str>) -> Vec<String> {
+    stored
+        .unwrap_or_default()
+        .split(',')
+        .filter(|blob| !blob.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
-/// R5-5: the destination check of [`PublishRecordRepository::record_remote_write`]:
-/// the recording record's category and target identity, and the receipt a
-/// write at the blob's path would get. Compared ASCII-case-insensitively.
-#[derive(Debug, Clone, Copy)]
-pub struct DestinationCheck<'a> {
+/// `last_error_kind` of a record whose remote write may have landed (the
+/// recovery mark). Same value as the publish crate's
+/// `REMOTE_WRITE_UNVERIFIED_KIND`; the SQL of this crate spells it out.
+pub const UNVERIFIED_WRITE_MARK_KIND: &str = "remote_write_unverified";
+/// `last_error_kind` the settle (B1) leaves on a failed-unknown record whose
+/// earlier write it confirmed absent: the record no longer holds its
+/// snapshot's articles.
+pub const REMOTE_WRITE_ABSENT_KIND: &str = "remote_write_absent";
+/// `last_error` an authorised send leaves until the attempt records how it
+/// ended (R5-3).
+pub const PENDING_WRITE_NOTE: &str =
+    "github write intent recorded; whether it was sent and how it ended is not known yet";
+/// Largest candidate set a record may hold; an authorisation that would add
+/// one more is refused ([`AuthorizeOutcome::CandidatesFull`]).
+pub const MAX_UNVERIFIED_CANDIDATES: usize = 8;
+/// Largest set of records one authorisation or ownership check may name
+/// (keeps every statement far below SQLite's bound-variable limit; claims
+/// are much smaller).
+pub const MAX_RECORDS_PER_WRITE_CHECK: usize = 500;
+
+/// R6: what a release does with the candidate set. Whatever it does, the
+/// release persists [`UNVERIFIED_WRITE_MARK_KIND`] instead of the caller's
+/// kind while the set is not empty afterwards, and clears the path once it
+/// is empty (the final-kind rule).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnverifiedWriteUpdate<'a> {
+    /// Leave the set as it is: any write it names may still land.
+    Keep,
+    /// Remove this blob id: its single request was refused outright.
+    Remove(&'a str),
+    /// Empty the set: nothing of this attempt was sent and nothing earlier
+    /// is unsettled.
+    Clear,
+}
+
+/// R6: one record's send to check and record in
+/// [`PublishRecordRepository::authorize_remote_write`]: the record, its
+/// category and target identity (`publish_records.remote_target` at init),
+/// the receipt a write at `path` would get, and the git blob id it sends.
+/// Destinations compare with ASCII letters folded (R5-8). An empty
+/// `target_identity` or `receipt_target` matches no holder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteAuthorization<'a> {
+    pub id: i64,
     pub category_key: &'a str,
     pub target_identity: &'a str,
     pub receipt_target: &'a str,
+    pub path: &'a str,
+    pub blob_sha: &'a str,
 }
 
-/// Outcome of [`PublishRecordRepository::record_remote_write`].
+/// Outcome of [`PublishRecordRepository::authorize_remote_write`]; anything
+/// but `Authorized` wrote nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RecordedWrite {
-    /// Recorded: send the write.
-    Recorded,
-    /// Another category's record (this id) holds the destination; nothing
-    /// was recorded.
-    HeldBy(i64),
-    /// The lease was lost; nothing was recorded.
+pub enum AuthorizeOutcome {
+    /// Every member's blob is in its candidate set: send.
+    Authorized,
+    /// `owner` no longer holds every member in `stored_local`.
     LeaseLost,
+    /// `holder_id`, a record of another category, holds member
+    /// `record_id`'s destination (its write there is unsettled, or it is
+    /// published there).
+    HeldBy { record_id: i64, holder_id: i64 },
+    /// Member `record_id` already holds [`MAX_UNVERIFIED_CANDIDATES`] other
+    /// blobs.
+    CandidatesFull { record_id: i64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,6 +280,8 @@ pub trait PublishRecordRepository: Send + Sync {
     ) -> Result<bool, StorageError>;
     /// W15 §3 折叠：retryable 失败按 `stage_attempt_count >= max_attempts` 在 SQL 内
     /// 决定维持原阶段态 / 转 `failed`。`last_error*` 写真实底层错误。
+    /// The candidate set is cleared ([`UnverifiedWriteUpdate::Clear`]): this
+    /// release is for an attempt with nothing in flight.
     async fn release_retryable_failure(
         &self,
         id: i64,
@@ -250,7 +296,8 @@ pub trait PublishRecordRepository: Send + Sync {
     }
     /// [`Self::release_retryable_failure`] that also persists the earliest
     /// time the record may be claimed again (`next_attempt_at`, R1-P-S12):
-    /// `Some` after a rate limit, `None` clears any earlier wait.
+    /// `Some` after a rate limit, `None` clears any earlier wait. Clears the
+    /// candidate set, like [`Self::release_retryable_failure`].
     #[allow(clippy::too_many_arguments)]
     async fn release_retryable_failure_until(
         &self,
@@ -284,7 +331,8 @@ pub trait PublishRecordRepository: Send + Sync {
     ) -> Result<bool, StorageError>;
     /// Releases a record claimed in `state` whose snapshot shares an article
     /// with a winning snapshot (P-B1): lease cleared, claim refunded, state
-    /// kept, `last_error*` set. Returns `false` when the lease was lost.
+    /// kept, `last_error*` set (the candidate set is kept, and with it the
+    /// mark). Returns `false` when the lease was lost.
     async fn release_ownership_conflict(
         &self,
         id: i64,
@@ -298,9 +346,9 @@ pub trait PublishRecordRepository: Send + Sync {
     /// lease cleared, claim refunded on both counters, `state` kept,
     /// `last_error*` set and `next_attempt_at = retry_not_before` (`None`
     /// clears a wait; SQLite stores it rounded up to the millisecond like
-    /// every deadline); `unverified_write` keeps or records the write whose
-    /// outcome is not on record (R5-2). Returns `false` when the lease was
-    /// lost.
+    /// every deadline); `unverified_write` updates the candidate set (R6;
+    /// the persisted kind follows the final-kind rule of
+    /// [`UnverifiedWriteUpdate`]). Returns `false` when the lease was lost.
     #[allow(clippy::too_many_arguments)]
     async fn release_deferred_retry(
         &self,
@@ -313,32 +361,44 @@ pub trait PublishRecordRepository: Send + Sync {
         unverified_write: UnverifiedWriteUpdate<'_>,
         now: OffsetDateTime,
     ) -> Result<bool, StorageError>;
-    /// R5-3 / R5-7: records the remote write about to be sent by the claimed
-    /// record (`error` / `kind` = the in-flight note and the recovery kind,
-    /// `blob` = its final path and git blob id, `None` records none), keeping
-    /// the lease and the counters — and, with `check`, only if no other
-    /// category's record holds that destination (R5-5). Recording and the
-    /// check are one transaction, serialised per destination (SQLite: the
-    /// guarded UPDATE first takes the write lock; PostgreSQL: a
-    /// transaction-scoped advisory lock on the folded destination, under READ
-    /// COMMITTED), so two records cannot both be cleared for one path.
-    #[allow(clippy::too_many_arguments)]
-    async fn record_remote_write(
+    /// R6: the send authorisation, asked right before a remote write goes
+    /// out. One transaction (SQLite: the guarded UPDATE first takes the
+    /// write lock; PostgreSQL: READ COMMITTED and a transaction-scoped
+    /// advisory lock per folded destination, taken in sorted order):
+    /// 1. `owner` holds every member in `stored_local` (one statement),
+    ///    else [`AuthorizeOutcome::LeaseLost`];
+    /// 2. per member, in order: no record of another category holds its
+    ///    destination (one whose write there is unsettled — `stored_local`
+    ///    or failed, marked, recorded at that path for the same target — or
+    ///    one published there), else [`AuthorizeOutcome::HeldBy`]; then its
+    ///    blob joins its candidate set (deduplicated; more than
+    ///    [`MAX_UNVERIFIED_CANDIDATES`] → [`AuthorizeOutcome::CandidatesFull`])
+    ///    with the path, the mark kind and [`PENDING_WRITE_NOTE`], lease and
+    ///    counters kept. A member checked later sees the earlier members'
+    ///    records.
+    ///
+    /// Anything but `Authorized` rolls the whole transaction back. More than
+    /// [`MAX_RECORDS_PER_WRITE_CHECK`] members, a repeated id or a blob id
+    /// that is empty or contains a comma is an error; no members is
+    /// `Authorized` with nothing written.
+    async fn authorize_remote_write(
         &self,
-        id: i64,
         owner: &str,
-        state: PublishState,
-        error: &str,
-        kind: &str,
-        blob: Option<&RemoteBlob>,
-        check: Option<DestinationCheck<'_>>,
+        members: &[WriteAuthorization<'_>],
         now: OffsetDateTime,
-    ) -> Result<RecordedWrite, StorageError>;
+    ) -> Result<AuthorizeOutcome, StorageError>;
+    /// R6: the holder check of [`Self::authorize_remote_write`] for one
+    /// member, read-only (`blob_sha` is ignored): the lowest id of another
+    /// category's record holding `member`'s destination. Lets a caller skip
+    /// work for a held record; only the authorisation is authoritative.
+    async fn find_remote_destination_holder(
+        &self,
+        member: &WriteAuthorization<'_>,
+    ) -> Result<Option<i64>, StorageError>;
     /// R5-6: a charged retryable release (same budget fold as
-    /// [`Self::release_retryable_failure_until`]) that keeps the recovery
-    /// mark, for an attempt that may leave a write in flight; `kind` is the
-    /// recovery kind the caller persists, `unverified_write` keeps the
-    /// recorded write or sets it (e.g. back to the one recorded at claim).
+    /// [`Self::release_retryable_failure_until`]) that applies
+    /// `unverified_write` to the candidate set; the persisted kind follows
+    /// the final-kind rule of [`UnverifiedWriteUpdate`].
     #[allow(clippy::too_many_arguments)]
     async fn release_retryable_failure_keeping_mark(
         &self,
@@ -353,19 +413,61 @@ pub trait PublishRecordRepository: Send + Sync {
     ) -> Result<ReleaseFailureOutcome, StorageError>;
     /// R5-9: `true` iff `owner` still holds every record of `ids` in `state`
     /// — one statement, so one snapshot for the whole set. Compares the lease
-    /// owner, not the expiry, so no clock is involved.
+    /// owner, not the expiry, so no clock is involved. The lease check of a
+    /// write that records no blob; more than [`MAX_RECORDS_PER_WRITE_CHECK`]
+    /// ids is an error.
     async fn owns_publish_records(
         &self,
         ids: &[i64],
         owner: &str,
         state: PublishState,
     ) -> Result<bool, StorageError>;
+    /// `failed`, with `unverified_write` applied to the candidate set; while
+    /// the set is not empty afterwards the record is failed-unknown (the
+    /// mark kind is persisted instead of `kind`) and keeps its snapshot's
+    /// articles until the settle decides.
     async fn release_permanent_failure(
         &self,
         id: i64,
         owner: &str,
         error: &str,
         kind: &str,
+        unverified_write: UnverifiedWriteUpdate<'_>,
+        now: OffsetDateTime,
+    ) -> Result<bool, StorageError>;
+    /// B1: failed-unknown records (`failed`, marked) of `category_key`
+    /// initialised for `target_identity` (exact) whose `report_date` is
+    /// `report_date_from` or later, least recently touched first
+    /// (`updated_at`, then id), at most `limit`.
+    async fn list_settle_candidates(
+        &self,
+        category_key: &str,
+        target_identity: &str,
+        report_date_from: &str,
+        limit: u32,
+    ) -> Result<Vec<SettleCandidate>, StorageError>;
+    /// B1: the settle found failed-unknown record `id`'s report. One
+    /// transaction: `published_remote` with the receipt (`receipt` as in a
+    /// stage advance), mark, path and candidates cleared, and the snapshot's
+    /// articles still `ready_for_publish` promoted (others are skipped).
+    /// `false` = the record is no longer failed-unknown; nothing written.
+    async fn settle_found(
+        &self,
+        id: i64,
+        receipt: &PublishAdvanceExtras,
+        now: OffsetDateTime,
+    ) -> Result<bool, StorageError>;
+    /// B1: the settle confirmed failed-unknown record `id`'s earlier write
+    /// absent: kind [`REMOTE_WRITE_ABSENT_KIND`], path and candidates
+    /// cleared, so its articles are selectable again. `false` = the record
+    /// is no longer failed-unknown.
+    async fn settle_absent(&self, id: i64, now: OffsetDateTime) -> Result<bool, StorageError>;
+    /// B1: a settle of failed-unknown record `id` that decided nothing; only
+    /// `updated_at` moves, so the next run tries the others first. `false` =
+    /// the record is no longer failed-unknown.
+    async fn touch_settle_attempt(
+        &self,
+        id: i64,
         now: OffsetDateTime,
     ) -> Result<bool, StorageError>;
     async fn reclaim_expired_leases(&self, now: OffsetDateTime) -> Result<u64, StorageError>;

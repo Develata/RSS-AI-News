@@ -166,12 +166,15 @@ WHERE a.state = 'ready_for_publish'
   AND COALESCE(fe.published_at, fe.discovered_at) <= $4
   AND NOT EXISTS (
       -- Snapshot ownership (ADR 0012): an article frozen into another
-      -- publish record that has not failed belongs to that snapshot.
+      -- publish record that has not failed belongs to that snapshot; so
+      -- does one of a failed-unknown record (failed, marked: its report
+      -- may have landed) until the settle decides (R6, B1).
       SELECT 1
       FROM publish_items owned
       JOIN publish_records owner_record ON owner_record.id = owned.publish_record_id
       WHERE owned.article_id = a.id
-        AND owner_record.state <> 'failed'
+        AND (owner_record.state <> 'failed'
+             OR owner_record.last_error_kind = 'remote_write_unverified')
   )
 ORDER BY aar.importance_score DESC, a.created_at DESC, a.id ASC
 LIMIT $5
@@ -204,12 +207,15 @@ WHERE fs.category_key = $1
   )
   AND NOT EXISTS (
       -- Snapshot ownership (ADR 0012): an article frozen into another
-      -- publish record that has not failed belongs to that snapshot.
+      -- publish record that has not failed belongs to that snapshot; so
+      -- does one of a failed-unknown record (failed, marked: its report
+      -- may have landed) until the settle decides (R6, B1).
       SELECT 1
       FROM publish_items owned
       JOIN publish_records owner_record ON owner_record.id = owned.publish_record_id
       WHERE owned.article_id = a.id
-        AND owner_record.state <> 'failed'
+        AND (owner_record.state <> 'failed'
+             OR owner_record.last_error_kind = 'remote_write_unverified')
   )
 ORDER BY a.created_at DESC, a.id ASC
 LIMIT $4
@@ -238,12 +244,15 @@ WHERE fs.category_key = $1
   )
   AND NOT EXISTS (
       -- Snapshot ownership (ADR 0012): an article frozen into another
-      -- publish record that has not failed belongs to that snapshot.
+      -- publish record that has not failed belongs to that snapshot; so
+      -- does one of a failed-unknown record (failed, marked: its report
+      -- may have landed) until the settle decides (R6, B1).
       SELECT 1
       FROM publish_items owned
       JOIN publish_records owner_record ON owner_record.id = owned.publish_record_id
       WHERE owned.article_id = a.id
-        AND owner_record.state <> 'failed'
+        AND (owner_record.state <> 'failed'
+             OR owner_record.last_error_kind = 'remote_write_unverified')
   )
 ORDER BY a.created_at DESC, a.id ASC
 LIMIT $4
@@ -257,7 +266,10 @@ WHERE id = $2 AND state = 'persisted'
 
 const SELECT_ARTICLE_STATE_SQL: &str = "SELECT state FROM articles WHERE id = $1";
 
-/// Another not-failed publish record that already owns the article.
+/// Another not-failed publish record that already owns the article. A
+/// failed-unknown record is not an owner here (R6, A3): selection already
+/// left its articles out, and a record frozen before it became
+/// failed-unknown must not be blocked by it.
 const SELECT_ACTIVE_SNAPSHOT_OWNER_SQL: &str = r#"
 SELECT owner_record.id
 FROM publish_items owned
@@ -296,7 +308,7 @@ SET state = 'snapshot_frozen',
     stage_attempt_count = 0,
     next_attempt_at = NULL,
     unverified_write_path = NULL,
-    unverified_write_blob_sha = NULL,
+    unverified_write_blob_shas = NULL,
     last_error = NULL,
     last_error_kind = NULL,
     updated_at = $2
@@ -308,6 +320,7 @@ WHERE id = $3 AND lease_owner = $4 AND state = 'pending'
 /// lowest record id. Record `$1` loses an article to every holder ranked above
 /// it, and the reported owner is the top-ranked one, so every loser names the
 /// same winner (a published holder even when a lower unpublished one exists).
+/// A failed-unknown record is no holder here either (R6, A3).
 const SELECT_SNAPSHOT_OWNERSHIP_CONFLICT_SQL: &str = r#"
 SELECT mine.article_id AS article_id, owner_record.id AS owner_record_id
 FROM publish_items mine

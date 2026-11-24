@@ -27,7 +27,7 @@ pub use repo::{
     ClaimedFeedEntry, ClaimedPublishRecord, ClaimedReindexJob, ConfigRotation,
     ContentHashReindexCandidate, DecisionArticle, DecisionAttemptRecord, DecisionExecution,
     DecisionFailure, DecisionFailureMode, DecisionIdentity, DecisionRawRecord, DecisionResultRepo,
-    DecisionResultRepository, DecisionResultState, DecisionSuccess, DestinationCheck, FeedEntry,
+    DecisionResultRepository, DecisionResultState, DecisionSuccess, FeedEntry,
     FeedEntryInsertOutcome, FeedEntryRepo, FeedEntryRepository, FeedSourceRepo,
     FeedSourceRepository, FinishReindexTxOutcome, FreezeSnapshotItem, FreezeSnapshotOutcome,
     FreezeSnapshotStatus, GeneratedPage, InsertPendingOutcome, LeaseGuardedWriteOutcome,
@@ -36,11 +36,15 @@ pub use repo::{
     PublishItemRepository, PublishRecord, PublishRecordRepo, PublishRecordRepository, PublishState,
     PublishTimestampField, RawArtifactRepo, RawArtifactRepository, RecentFeedEntry,
     RecentFeedEntryFilter, RecentFeedEntryRepository, RecentFeedSourceHealth,
-    RecentFeedSourceHealthRepository, RecordedWrite, ReindexBatchCheckpoint, ReindexJob,
-    ReindexJobRepo, ReindexJobRepository, ReleaseSuccessOutcome, ResetFailedFilter,
-    ResetFailedOutcome, ResumeReindexOutcome, RuleVersion, RuleVersionRepo, RuleVersionRepository,
-    RunEventRepo, RunEventRepository, StartReindexTxOutcome, TerminalAdvanceOutcome,
-    TerminalAdvanceStatus, UnverifiedWriteUpdate, UpdateContentHashOutcome, UpdateLinkHashOutcome,
+    RecentFeedSourceHealthRepository, ReindexBatchCheckpoint, ReindexJob, ReindexJobRepo,
+    ReindexJobRepository, ReleaseSuccessOutcome, ResetFailedFilter, ResetFailedOutcome,
+    ResumeReindexOutcome, RuleVersion, RuleVersionRepo, RuleVersionRepository, RunEventRepo,
+    RunEventRepository, StartReindexTxOutcome, TerminalAdvanceOutcome, TerminalAdvanceStatus,
+    UnverifiedWriteUpdate, UpdateContentHashOutcome, UpdateLinkHashOutcome,
+};
+pub use repo::{
+    AuthorizeOutcome, MAX_RECORDS_PER_WRITE_CHECK, MAX_UNVERIFIED_CANDIDATES, PENDING_WRITE_NOTE,
+    REMOTE_WRITE_ABSENT_KIND, SettleCandidate, UNVERIFIED_WRITE_MARK_KIND, WriteAuthorization,
 };
 pub use repo::{FeedEndpoint, FreshWindow, ShareMark, ShareSide, ShareStage};
 pub use repo::{

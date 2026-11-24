@@ -98,6 +98,14 @@ const PINNED_UP_MIGRATIONS: &[(&str, &str)] = &[
         "migrations/postgres/0010_publish_unverified_write_blob.up.sql",
         "e438a45421cc3cb7593aa57a168f4fa26bd5b05c30b24ed42f983ec3cfbadb6c",
     ),
+    (
+        "migrations/sqlite/0011_publish_unverified_write_candidates.up.sql",
+        "3141391c9f6b967124837754ca29ec212667d0f562342658a70c4e3b82a61ec2",
+    ),
+    (
+        "migrations/postgres/0011_publish_unverified_write_candidates.up.sql",
+        "3141391c9f6b967124837754ca29ec212667d0f562342658a70c4e3b82a61ec2",
+    ),
 ];
 
 fn repo_root() -> std::path::PathBuf {

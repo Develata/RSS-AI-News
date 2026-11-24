@@ -210,6 +210,8 @@ impl PublishFlow {
                             &owner,
                             &error.display_user(),
                             error.error_kind(),
+                            // R6-stage2: a `rendered` record holds no candidates.
+                            rss_ai_news_storage::UnverifiedWriteUpdate::Keep,
                             now,
                         )
                         .await

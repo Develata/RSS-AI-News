@@ -23,9 +23,10 @@ use rss_ai_news_runtime::{
     PublishRemoteStatus,
 };
 use rss_ai_news_storage::{
-    ClaimRequest, ClaimedPublishRecord, DestinationCheck, NewPublishRecord, PublishAdvanceExtras,
-    PublishRecord, PublishRecordRepository, PublishState, PublishTimestampField, RecordedWrite,
-    ReleaseFailureOutcome, StorageError, TerminalAdvanceOutcome, UnverifiedWriteUpdate,
+    AuthorizeOutcome, ClaimRequest, ClaimedPublishRecord, NewPublishRecord, PublishAdvanceExtras,
+    PublishRecord, PublishRecordRepository, PublishState, PublishTimestampField,
+    ReleaseFailureOutcome, SettleCandidate, StorageError, TerminalAdvanceOutcome,
+    UnverifiedWriteUpdate, WriteAuthorization,
 };
 use sqlx::SqlitePool;
 use time::OffsetDateTime;
@@ -1014,29 +1015,63 @@ impl PublishRecordRepository for UnrecordedReceipts {
         owner: &str,
         error: &str,
         kind: &str,
+        unverified_write: UnverifiedWriteUpdate<'_>,
         now: OffsetDateTime,
     ) -> Result<bool, StorageError> {
         self.inner
-            .release_permanent_failure(id, owner, error, kind, now)
+            .release_permanent_failure(id, owner, error, kind, unverified_write, now)
             .await
     }
-    async fn record_remote_write(
+    // R6-stage2: the double's lost lease moved from `record_remote_write` to
+    // the send authorisation that replaces it.
+    async fn authorize_remote_write(
+        &self,
+        owner: &str,
+        members: &[WriteAuthorization<'_>],
+        now: OffsetDateTime,
+    ) -> Result<AuthorizeOutcome, StorageError> {
+        if members
+            .iter()
+            .any(|member| self.lose_lease_of == Some(member.id))
+        {
+            return Ok(AuthorizeOutcome::LeaseLost);
+        }
+        self.inner.authorize_remote_write(owner, members, now).await
+    }
+    async fn find_remote_destination_holder(
+        &self,
+        member: &WriteAuthorization<'_>,
+    ) -> Result<Option<i64>, StorageError> {
+        self.inner.find_remote_destination_holder(member).await
+    }
+    async fn list_settle_candidates(
+        &self,
+        category_key: &str,
+        target_identity: &str,
+        report_date_from: &str,
+        limit: u32,
+    ) -> Result<Vec<SettleCandidate>, StorageError> {
+        self.inner
+            .list_settle_candidates(category_key, target_identity, report_date_from, limit)
+            .await
+    }
+    async fn settle_found(
         &self,
         id: i64,
-        owner: &str,
-        state: PublishState,
-        error: &str,
-        kind: &str,
-        blob: Option<&RemoteBlob>,
-        check: Option<DestinationCheck<'_>>,
+        receipt: &PublishAdvanceExtras,
         now: OffsetDateTime,
-    ) -> Result<RecordedWrite, StorageError> {
-        if self.lose_lease_of == Some(id) {
-            return Ok(RecordedWrite::LeaseLost);
-        }
-        self.inner
-            .record_remote_write(id, owner, state, error, kind, blob, check, now)
-            .await
+    ) -> Result<bool, StorageError> {
+        self.inner.settle_found(id, receipt, now).await
+    }
+    async fn settle_absent(&self, id: i64, now: OffsetDateTime) -> Result<bool, StorageError> {
+        self.inner.settle_absent(id, now).await
+    }
+    async fn touch_settle_attempt(
+        &self,
+        id: i64,
+        now: OffsetDateTime,
+    ) -> Result<bool, StorageError> {
+        self.inner.touch_settle_attempt(id, now).await
     }
     async fn release_retryable_failure_keeping_mark(
         &self,
@@ -1350,10 +1385,10 @@ async fn batch_receipt_not_recorded_defers_only_that_record() {
 
 // === R5-2: recovery checks the recorded write, not the current paths ===
 
-/// `(unverified_write_path, unverified_write_blob_sha)`.
+/// `(unverified_write_path, unverified_write_blob_shas)`.
 async fn recorded_write(pool: &SqlitePool, id: i64) -> (Option<String>, Option<String>) {
     sqlx::query_as(
-        "SELECT unverified_write_path, unverified_write_blob_sha FROM publish_records \
+        "SELECT unverified_write_path, unverified_write_blob_shas FROM publish_records \
          WHERE id = ?",
     )
     .bind(id)
@@ -1535,7 +1570,7 @@ async fn unrecorded_receipt_is_found_at_its_recorded_path_after_a_prefix_change(
 async fn record_unverified_write(pool: &SqlitePool, id: i64, path: &str, blob_sha: &str) {
     mark_unverified(pool, id).await;
     sqlx::query(
-        "UPDATE publish_records SET unverified_write_path = ?, unverified_write_blob_sha = ? \
+        "UPDATE publish_records SET unverified_write_path = ?, unverified_write_blob_shas = ? \
          WHERE id = ?",
     )
     .bind(path)

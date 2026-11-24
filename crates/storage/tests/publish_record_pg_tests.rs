@@ -983,160 +983,6 @@ async fn pg_deferred_retry_keeps_state_refunds_the_claim_and_persists_the_wait()
     assert_eq!(scanned[0].last_error_kind.as_deref(), Some("y"));
 }
 
-/// R5-2 on PostgreSQL: a deferred release records the unverified write, a
-/// later one keeps it, both claims project it, and a charged retryable
-/// release and a stage advance clear it.
-#[tokio::test]
-#[ignore = "需要 docker daemon"]
-async fn pg_deferred_retry_records_keeps_and_clears_the_unverified_write() {
-    use rss_ai_news_domain::dto::publish::RemoteBlob;
-    use rss_ai_news_storage::UnverifiedWriteUpdate;
-    let ctx = make_pg_test_pool().await;
-    let (render, policy) = seed_render_and_policy_rules(&ctx, "recorded").await;
-    let repo = PublishRecordRepo::new_with_storage(ctx.storage_pool().clone());
-    let id = repo
-        .create_if_new(&new_record("idem-recorded", "ai", render, policy))
-        .await
-        .unwrap()
-        .unwrap();
-    sqlx::query("UPDATE publish_records SET state = 'stored_local' WHERE id = $1")
-        .bind(id)
-        .execute(ctx.pg_pool())
-        .await
-        .unwrap();
-    let at = OffsetDateTime::now_utc();
-    let request = |owner: &str| ClaimRequest {
-        owner: owner.to_string(),
-        now: at,
-        lease_expires_at: lease_expires(at),
-        batch_size: 1,
-        max_attempts: 5,
-    };
-    let columns = || {
-        let pool = ctx.pg_pool().clone();
-        async move {
-            sqlx::query_as::<_, (Option<String>, Option<String>)>(
-                "SELECT unverified_write_path, unverified_write_blob_sha FROM publish_records \
-                 WHERE id = $1",
-            )
-            .bind(id)
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-        }
-    };
-    let blob = RemoteBlob {
-        path: "reports/ai/2026/20260517.md".to_string(),
-        blob_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
-    };
-    async fn defer(
-        repo: &PublishRecordRepo,
-        id: i64,
-        owner: &str,
-        update: UnverifiedWriteUpdate<'_>,
-        at: OffsetDateTime,
-    ) {
-        assert!(
-            repo.release_deferred_retry(
-                id,
-                owner,
-                PublishState::StoredLocal,
-                "unverified",
-                "remote_write_unverified",
-                None,
-                update,
-                at,
-            )
-            .await
-            .unwrap(),
-            "{owner}"
-        );
-    }
-    let blob = &blob;
-
-    let by_id = |owner: &'static str| {
-        let repo = repo.clone();
-        async move {
-            let claimed = repo
-                .claim_publish_by_ids(&request(owner), PublishState::StoredLocal, &[id])
-                .await
-                .unwrap();
-            assert_eq!(claimed.len(), 1, "{owner}");
-            claimed.into_iter().next().unwrap()
-        }
-    };
-    assert_eq!(by_id("p1").await.unverified_write(), None);
-    defer(
-        &repo,
-        id,
-        "p1",
-        UnverifiedWriteUpdate::Record(Some(blob)),
-        at,
-    )
-    .await;
-    let scanned = repo
-        .claim_local_for_remote_publish(&request("p2"))
-        .await
-        .unwrap();
-    assert_eq!(scanned.len(), 1);
-    assert_eq!(
-        scanned[0].unverified_write(),
-        Some(blob.clone()),
-        "scan claim"
-    );
-    defer(&repo, id, "p2", UnverifiedWriteUpdate::Keep, at).await;
-    assert_eq!(
-        by_id("p3").await.unverified_write(),
-        Some(blob.clone()),
-        "kept"
-    );
-    defer(&repo, id, "p3", UnverifiedWriteUpdate::Record(None), at).await;
-    assert_eq!(columns().await, (None, None), "Record(None) clears");
-
-    by_id("p4").await;
-    defer(
-        &repo,
-        id,
-        "p4",
-        UnverifiedWriteUpdate::Record(Some(blob)),
-        at,
-    )
-    .await;
-    by_id("p5").await;
-    let released = repo
-        .release_retryable_failure(id, "p5", "refused", "github_api_error", 5, at)
-        .await
-        .unwrap();
-    assert!(released.released && !released.exhausted);
-    assert_eq!(columns().await, (None, None), "a charged release clears");
-
-    by_id("p6").await;
-    defer(
-        &repo,
-        id,
-        "p6",
-        UnverifiedWriteUpdate::Record(Some(blob)),
-        at,
-    )
-    .await;
-    by_id("p7").await;
-    let advanced = repo
-        .release_terminal_advance_with_articles(
-            id,
-            "p7",
-            PublishState::StoredLocal,
-            PublishState::PublishedRemote,
-            PublishTimestampField::RemotePublishedAt,
-            Vec::new(),
-            PublishAdvanceExtras::default(),
-            at,
-        )
-        .await
-        .unwrap();
-    assert_eq!(advanced.status, TerminalAdvanceStatus::Advanced);
-    assert_eq!(columns().await, (None, None), "the advance clears");
-}
-
 /// Three `stored_local` records of `ctx`, initialised for `o/r:main`.
 async fn pg_destination_records(ctx: &PgTestContext, tag: &str) -> (PublishRecordRepo, Vec<i64>) {
     let (render, policy) = seed_render_and_policy_rules(ctx, tag).await;
@@ -1172,170 +1018,377 @@ fn pg_claim(owner: &str, at: OffsetDateTime) -> ClaimRequest {
     }
 }
 
-/// R5-3 / R5-5 / R5-8 on PostgreSQL: recording a write keeps the lease and
-/// is owner-guarded; the destination holder is another category's record
-/// published there or unsettled there for the same target, compared with
-/// ASCII letters folded and non-ASCII text exact (the same answers as
-/// SQLite); a held write records nothing.
-#[tokio::test]
-#[ignore = "需要 docker daemon"]
-async fn pg_record_remote_write_and_destination_holder() {
-    use rss_ai_news_domain::dto::publish::RemoteBlob;
-    use rss_ai_news_storage::{DestinationCheck, RecordedWrite};
-    let ctx = make_pg_test_pool().await;
-    let (repo, ids) = pg_destination_records(&ctx, "holder").await;
-    let (me, other) = (ids[0], ids[1]);
-    let path = "报告/AI/É.md";
-    let blob = RemoteBlob {
-        path: path.to_string(),
-        blob_sha: "abc".to_string(),
-    };
-    let check = DestinationCheck {
-        category_key: "ai",
+const PG_MARK: &str = "remote_write_unverified";
+
+/// `(last_error_kind, unverified_write_path, unverified_write_blob_shas)`.
+async fn pg_candidates(
+    ctx: &PgTestContext,
+    id: i64,
+) -> (Option<String>, Option<String>, Option<String>) {
+    sqlx::query_as(
+        "SELECT last_error_kind, unverified_write_path, unverified_write_blob_shas \
+         FROM publish_records WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(ctx.pg_pool())
+    .await
+    .unwrap()
+}
+
+fn pg_some(value: &str) -> Option<String> {
+    Some(value.to_string())
+}
+
+fn pg_member<'a>(
+    id: i64,
+    category_key: &'a str,
+    receipt_target: &'a str,
+    path: &'a str,
+    blob_sha: &'a str,
+) -> rss_ai_news_storage::WriteAuthorization<'a> {
+    rss_ai_news_storage::WriteAuthorization {
+        id,
+        category_key,
         target_identity: "o/r:main",
-        receipt_target: "github://o/r/main/报告/AI/É.md",
-    };
-    let at = OffsetDateTime::now_utc();
-    repo.claim_publish_by_ids(&pg_claim("w0", at), PublishState::StoredLocal, &[me])
+        receipt_target,
+        path,
+        blob_sha,
+    }
+}
+
+async fn pg_claim_stored(repo: &PublishRecordRepo, id: i64, owner: &str) {
+    let claimed = repo
+        .claim_publish_by_ids(
+            &pg_claim(owner, OffsetDateTime::now_utc()),
+            PublishState::StoredLocal,
+            &[id],
+        )
         .await
         .unwrap();
+    assert_eq!(claimed.len(), 1, "{owner}");
+}
+
+/// R6 on PostgreSQL: the authorisation checks ownership of every member in
+/// one statement (all or nothing), records mark, note and path and appends
+/// the blob — deduplicated, at most 8 — keeping the lease and counters;
+/// refused requests write nothing.
+#[tokio::test]
+#[ignore = "需要 docker daemon"]
+async fn pg_authorize_checks_ownership_then_appends_deduplicated_capped_candidates() {
+    use rss_ai_news_storage::{AuthorizeOutcome, PENDING_WRITE_NOTE};
+    let ctx = make_pg_test_pool().await;
+    let (repo, ids) = pg_destination_records(&ctx, "authorize").await;
+    let (me, rendered) = (ids[0], ids[1]);
+    sqlx::query("UPDATE publish_records SET state = 'rendered' WHERE id = $1")
+        .bind(rendered)
+        .execute(ctx.pg_pool())
+        .await
+        .unwrap();
+    let at = OffsetDateTime::now_utc();
+    pg_claim_stored(&repo, me, "w1").await;
+    repo.claim_publish_by_ids(&pg_claim("w1", at), PublishState::Rendered, &[rendered])
+        .await
+        .unwrap();
+    let (path, receipt) = ("reports/ai.md", "github://o/r/main/reports/ai.md");
+    let one = |blob: &'static str| [pg_member(me, "ai", receipt, path, blob)];
+
     assert_eq!(
-        repo.record_remote_write(
-            me,
-            "other",
-            PublishState::StoredLocal,
-            "x",
-            "k",
-            Some(&blob),
-            Some(check),
+        repo.authorize_remote_write("other", &one("a1"), at)
+            .await
+            .unwrap(),
+        AuthorizeOutcome::LeaseLost
+    );
+    assert_eq!(
+        repo.authorize_remote_write(
+            "w1",
+            &[
+                pg_member(me, "ai", receipt, path, "a1"),
+                pg_member(rendered, "ai", receipt, "reports/r.md", "a1"),
+            ],
             at
         )
         .await
         .unwrap(),
-        RecordedWrite::LeaseLost
+        AuthorizeOutcome::LeaseLost,
+        "one member not stored_local: nothing for anyone"
     );
-    let set_other = |sql: &'static str| {
-        let pool = ctx.pg_pool().clone();
-        async move {
-            sqlx::query(sql).bind(other).execute(&pool).await.unwrap();
-        }
-    };
+    // Ownership comes first: not `stored_local` is a lost lease even where
+    // another category holds the destination.
+    let held_receipt = "github://o/r/main/reports/r.md";
+    sqlx::query(
+        "UPDATE publish_records SET state = 'published_remote', category_key = 'theirs', \
+         remote_target = $1 WHERE id = $2",
+    )
+    .bind(held_receipt)
+    .bind(ids[2])
+    .execute(ctx.pg_pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.authorize_remote_write(
+            "w1",
+            &[pg_member(
+                rendered,
+                "ai",
+                held_receipt,
+                "reports/r.md",
+                "a1"
+            )],
+            at
+        )
+        .await
+        .unwrap(),
+        AuthorizeOutcome::LeaseLost,
+        "the ownership statement checks the state"
+    );
+    assert_eq!(pg_candidates(&ctx, me).await, (None, None, None));
+
+    for blob in ["a1", "a2", "a1", "a3", "a4", "a5", "a6", "a7", "a8"] {
+        assert_eq!(
+            repo.authorize_remote_write("w1", &one(blob), at)
+                .await
+                .unwrap(),
+            AuthorizeOutcome::Authorized,
+            "{blob}"
+        );
+    }
+    let full = pg_some("a1,a2,a3,a4,a5,a6,a7,a8");
+    assert_eq!(
+        pg_candidates(&ctx, me).await,
+        (pg_some(PG_MARK), pg_some(path), full.clone())
+    );
+    assert_eq!(
+        repo.authorize_remote_write("w1", &one("a9"), at)
+            .await
+            .unwrap(),
+        AuthorizeOutcome::CandidatesFull { record_id: me }
+    );
+    assert_eq!(pg_candidates(&ctx, me).await.2, full);
+    let row: (Option<String>, Option<String>, i64) = sqlx::query_as(
+        "SELECT lease_owner, last_error, stage_attempt_count FROM publish_records WHERE id = $1",
+    )
+    .bind(me)
+    .fetch_one(ctx.pg_pool())
+    .await
+    .unwrap();
+    assert_eq!(row, (pg_some("w1"), pg_some(PENDING_WRITE_NOTE), 1));
+    assert!(
+        repo.authorize_remote_write(
+            "w1",
+            &[pg_member(me, "ai", receipt, "reports/elsewhere.md", "b1")],
+            at
+        )
+        .await
+        .is_err(),
+        "another path while candidates are held"
+    );
+    let too_many = (0..501)
+        .map(|n| pg_member(n, "ai", receipt, path, "a1"))
+        .collect::<Vec<_>>();
+    assert!(
+        repo.authorize_remote_write("w1", &too_many, at)
+            .await
+            .is_err()
+    );
+    assert!(
+        repo.owns_publish_records(
+            &(0..501).collect::<Vec<_>>(),
+            "w1",
+            PublishState::StoredLocal
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        repo.owns_publish_records(&[me], "w1", PublishState::StoredLocal)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !repo
+            .owns_publish_records(&[me, rendered], "w1", PublishState::StoredLocal)
+            .await
+            .unwrap()
+    );
+    ctx.cleanup().await;
+}
+
+/// R5-5 / R5-8 / R6 on PostgreSQL: the same holder answers as SQLite —
+/// another category's record published there, or unsettled there for the
+/// same target (`stored_local` or failed-unknown, with that path; a marked
+/// row without a path holds nothing), ASCII letters folded, non-ASCII
+/// exact — from the authorisation and the read-only finder alike; a held
+/// member records nothing; a later member sees an earlier member's record.
+#[tokio::test]
+#[ignore = "需要 docker daemon"]
+async fn pg_authorize_and_destination_holder() {
+    use rss_ai_news_storage::AuthorizeOutcome;
+    let ctx = make_pg_test_pool().await;
+    let (repo, ids) = pg_destination_records(&ctx, "holder").await;
+    let (me, other, third) = (ids[0], ids[1], ids[2]);
+    let path = "报告/AI/É.md";
+    let receipt = "github://o/r/main/报告/AI/É.md";
+    let at = OffsetDateTime::now_utc();
     let mut round = 0;
-    for (setup, expected, why) in [
+    for (setup, held, why) in [
         (
             "UPDATE publish_records SET state = 'published_remote', \
              remote_target = 'github://o/r/main/报告/AI/É.md' WHERE id = $1",
-            RecordedWrite::Recorded,
+            false,
             "same category",
         ),
         (
             "UPDATE publish_records SET state = 'stored_local', category_key = 'theirs', \
              remote_target = 'o/x:main', last_error_kind = 'remote_write_unverified', \
              unverified_write_path = '报告/AI/É.md' WHERE id = $1",
-            RecordedWrite::Recorded,
+            false,
             "another target's write",
         ),
         (
             "UPDATE publish_records SET remote_target = 'O/R:main', \
              unverified_write_path = NULL WHERE id = $1",
-            RecordedWrite::HeldBy(other),
-            "pre-0010 recovering row holds every path of its target",
+            false,
+            "a marked row without a path holds nothing",
         ),
         (
-            "UPDATE publish_records SET remote_target = 'O/R:main', \
-             unverified_write_path = '报告/ai/É.md' WHERE id = $1",
-            RecordedWrite::HeldBy(other),
+            "UPDATE publish_records SET unverified_write_path = '报告/ai/É.md' WHERE id = $1",
+            true,
             "unsettled write, other ASCII case",
+        ),
+        (
+            "UPDATE publish_records SET state = 'failed', remote_target = 'o/r:MAIN' WHERE id = $1",
+            true,
+            "failed-unknown write, other case",
+        ),
+        (
+            "UPDATE publish_records SET last_error_kind = 'remote_write_absent' WHERE id = $1",
+            false,
+            "a settled row holds nothing",
         ),
         (
             "UPDATE publish_records SET state = 'published_remote', last_error_kind = NULL, \
              unverified_write_path = NULL, \
              remote_target = 'github://O/R/main/报告/ai/É.md' WHERE id = $1",
-            RecordedWrite::HeldBy(other),
+            true,
             "published there, other ASCII case",
         ),
         (
             "UPDATE publish_records SET remote_target = 'github://o/r/main/报告/AI/é.md' \
              WHERE id = $1",
-            RecordedWrite::Recorded,
+            false,
             "non-ASCII letters are not folded",
         ),
     ] {
-        set_other(setup).await;
-        round += 1;
-        let owner = format!("w{round}");
-        sqlx::query("UPDATE publish_records SET lease_owner = $1 WHERE id = $2")
-            .bind(&owner)
-            .bind(me)
+        sqlx::query(setup)
+            .bind(other)
             .execute(ctx.pg_pool())
             .await
             .unwrap();
+        round += 1;
+        let owner = format!("w{round}");
+        sqlx::query(
+            "UPDATE publish_records SET lease_owner = $1, lease_expires_at = $2 WHERE id = $3",
+        )
+        .bind(&owner)
+        .bind(lease_expires(at))
+        .bind(me)
+        .execute(ctx.pg_pool())
+        .await
+        .unwrap();
+        let before = pg_candidates(&ctx, me).await;
+        let request = pg_member(me, "ai", receipt, path, "abc");
         assert_eq!(
-            repo.record_remote_write(
-                me,
-                &owner,
-                PublishState::StoredLocal,
-                "in flight",
-                "remote_write_unverified",
-                Some(&blob),
-                Some(check),
-                at,
-            )
-            .await
-            .unwrap(),
+            repo.find_remote_destination_holder(&request).await.unwrap(),
+            held.then_some(other),
+            "finder: {why}"
+        );
+        let expected = if held {
+            AuthorizeOutcome::HeldBy {
+                record_id: me,
+                holder_id: other,
+            }
+        } else {
+            AuthorizeOutcome::Authorized
+        };
+        assert_eq!(
+            repo.authorize_remote_write(&owner, &[request], at)
+                .await
+                .unwrap(),
             expected,
             "{why}"
         );
+        if held {
+            assert_eq!(pg_candidates(&ctx, me).await, before, "held: {why}");
+        } else {
+            assert_eq!(
+                pg_candidates(&ctx, me).await,
+                (pg_some(PG_MARK), pg_some(path), pg_some("abc")),
+                "{why}"
+            );
+        }
     }
-    let row: (Option<String>, Option<String>, Option<String>, i64) = sqlx::query_as(
-        "SELECT lease_owner, last_error_kind, unverified_write_path, stage_attempt_count \
-         FROM publish_records WHERE id = $1",
+
+    // Two categories aimed at one free path in one authorisation.
+    sqlx::query("UPDATE publish_records SET category_key = 'bcat' WHERE id = $1")
+        .bind(third)
+        .execute(ctx.pg_pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE publish_records SET state = 'stored_local', category_key = 'acat', \
+         remote_target = 'o/r:main', last_error_kind = NULL WHERE id = $1",
     )
-    .bind(me)
-    .fetch_one(ctx.pg_pool())
+    .bind(other)
+    .execute(ctx.pg_pool())
     .await
     .unwrap();
+    for id in [other, third] {
+        pg_claim_stored(&repo, id, "wb").await;
+    }
+    let free = "github://o/r/main/free/p.md";
     assert_eq!(
-        row,
-        (
-            Some(format!("w{round}")),
-            Some("remote_write_unverified".to_string()),
-            Some(path.to_string()),
-            1
-        ),
-        "recorded, lease and counters kept"
+        repo.authorize_remote_write(
+            "wb",
+            &[
+                pg_member(other, "acat", free, "free/p.md", "abc"),
+                pg_member(third, "bcat", free, "free/p.md", "abc"),
+            ],
+            at
+        )
+        .await
+        .unwrap(),
+        AuthorizeOutcome::HeldBy {
+            record_id: third,
+            holder_id: other
+        }
     );
-    assert!(
-        repo.owns_publish_records(&[me], &format!("w{round}"), PublishState::StoredLocal)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .owns_publish_records(
-                &[me, other],
-                &format!("w{round}"),
-                PublishState::StoredLocal
-            )
-            .await
-            .unwrap()
-    );
+    for id in [other, third] {
+        assert_eq!(
+            pg_candidates(&ctx, id).await,
+            (None, None, None),
+            "rolled back"
+        );
+    }
+    ctx.cleanup().await;
 }
 
-/// R5-7 on PostgreSQL: two records of different categories race for one
-/// free path, both parked behind the destination's advisory lock held by a
-/// third session. Once it is released, exactly one records its write and the
-/// other is held by it.
+/// R5-7 / R6 on PostgreSQL: two records of different categories race for
+/// one free path, both parked behind the destination's advisory lock held by
+/// a third session. Once it is released, exactly one is authorised and the
+/// other is held by it, its kind and candidate set unchanged.
 #[tokio::test]
 #[ignore = "需要 docker daemon"]
-async fn pg_concurrent_record_remote_write_clears_one_writer_per_destination() {
-    use rss_ai_news_domain::dto::publish::RemoteBlob;
-    use rss_ai_news_storage::{DestinationCheck, RecordedWrite};
+async fn pg_concurrent_authorizations_clear_one_writer_per_destination() {
+    use rss_ai_news_storage::AuthorizeOutcome;
     let ctx = make_pg_test_pool().await;
     let (repo, ids) = pg_destination_records(&ctx, "race").await;
     let (first, second) = (ids[0], ids[1]);
     sqlx::query("UPDATE publish_records SET category_key = 'bcat' WHERE id = $1")
         .bind(second)
+        .execute(ctx.pg_pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE publish_records SET last_error_kind = 'github_api_error'")
         .execute(ctx.pg_pool())
         .await
         .unwrap();
@@ -1355,22 +1408,9 @@ async fn pg_concurrent_record_remote_write_clears_one_writer_per_destination() {
     let contend = |id: i64, owner: &'static str, category: &'static str| {
         let repo = repo.clone();
         tokio::spawn(async move {
-            let blob = RemoteBlob {
-                path: "p.md".to_string(),
-                blob_sha: "abc".to_string(),
-            };
-            repo.record_remote_write(
-                id,
+            repo.authorize_remote_write(
                 owner,
-                PublishState::StoredLocal,
-                "in flight",
-                "remote_write_unverified",
-                Some(&blob),
-                Some(DestinationCheck {
-                    category_key: category,
-                    target_identity: "o/r:main",
-                    receipt_target: receipt,
-                }),
+                &[pg_member(id, category, receipt, "p.md", "abc")],
                 at,
             )
             .await
@@ -1388,25 +1428,312 @@ async fn pg_concurrent_record_remote_write_clears_one_writer_per_destination() {
         .unwrap();
     drop(locker);
     let outcomes = [(first, a.await.unwrap()), (second, b.await.unwrap())];
-    // Exactly one winner; the loser is held by the winner and its own row
-    // was rolled back (nothing recorded on it).
     let winners = outcomes
         .iter()
-        .filter(|(_, outcome)| *outcome == RecordedWrite::Recorded)
+        .filter(|(_, outcome)| *outcome == AuthorizeOutcome::Authorized)
         .map(|(id, _)| *id)
         .collect::<Vec<_>>();
     assert_eq!(winners.len(), 1, "{outcomes:?}");
     let winner = winners[0];
     let loser = if winner == first { second } else { first };
     assert!(
-        outcomes.contains(&(loser, RecordedWrite::HeldBy(winner))),
+        outcomes.contains(&(
+            loser,
+            AuthorizeOutcome::HeldBy {
+                record_id: loser,
+                holder_id: winner
+            }
+        )),
         "{outcomes:?}"
     );
-    let recorded = |id: i64| {
+    assert_eq!(
+        pg_candidates(&ctx, winner).await,
+        (pg_some(PG_MARK), pg_some("p.md"), pg_some("abc"))
+    );
+    assert_eq!(
+        pg_candidates(&ctx, loser).await,
+        (pg_some("github_api_error"), None, None),
+        "the loser's kind and candidates are unchanged"
+    );
+    ctx.cleanup().await;
+}
+
+/// R6 on PostgreSQL: every release applies its candidate-set update and the
+/// final-kind rule (the same answers as SQLite): `Keep` keeps the mark over
+/// the caller's kind, `Remove` drops one id, the last one or `Clear` clears
+/// path and set and persists the caller's kind; a permanent failure with
+/// candidates is failed-unknown; the plain charged release, an advance
+/// clear; both claims project path and candidates.
+#[tokio::test]
+#[ignore = "需要 docker daemon"]
+async fn pg_releases_apply_the_candidate_update_and_the_final_kind_rule() {
+    use rss_ai_news_storage::UnverifiedWriteUpdate;
+    let ctx = make_pg_test_pool().await;
+    let (repo, ids) = pg_destination_records(&ctx, "releases").await;
+    let (id, keep_failed, clear_failed) = (ids[0], ids[1], ids[2]);
+    let path = "reports/ai.md";
+    let at = OffsetDateTime::now_utc();
+    let mut round = 0;
+    let mut owner = || {
+        round += 1;
+        format!("r{round}")
+    };
+    async fn arm(repo: &PublishRecordRepo, id: i64, owner: &str, blobs: &[&str]) {
+        pg_claim_stored(repo, id, owner).await;
+        for blob in blobs {
+            repo.authorize_remote_write(
+                owner,
+                &[pg_member(
+                    id,
+                    "ai",
+                    "github://o/r/main/reports/ai.md",
+                    "reports/ai.md",
+                    blob,
+                )],
+                OffsetDateTime::now_utc(),
+            )
+            .await
+            .unwrap();
+        }
+    }
+    let defer = |owner: String, update: UnverifiedWriteUpdate<'static>| {
+        let repo = repo.clone();
+        async move {
+            assert!(
+                repo.release_deferred_retry(
+                    id,
+                    &owner,
+                    PublishState::StoredLocal,
+                    "deferred",
+                    "github_rate_limit",
+                    None,
+                    update,
+                    at,
+                )
+                .await
+                .unwrap()
+            );
+        }
+    };
+
+    let w = owner();
+    arm(&repo, id, &w, &["b1", "b2"]).await;
+    defer(w, UnverifiedWriteUpdate::Keep).await;
+    assert_eq!(
+        pg_candidates(&ctx, id).await,
+        (pg_some(PG_MARK), pg_some(path), pg_some("b1,b2"))
+    );
+    let scanned = repo
+        .claim_local_for_remote_publish(&pg_claim("scan", at))
+        .await
+        .unwrap();
+    assert_eq!(scanned.len(), 1);
+    assert_eq!(scanned[0].unverified_candidates(), vec!["b1", "b2"]);
+    assert_eq!(scanned[0].unverified_write_path.as_deref(), Some(path));
+    defer("scan".to_string(), UnverifiedWriteUpdate::Remove("b1")).await;
+    assert_eq!(pg_candidates(&ctx, id).await.2, pg_some("b2"));
+    let w = owner();
+    pg_claim_stored(&repo, id, &w).await;
+    defer(w, UnverifiedWriteUpdate::Remove("b2")).await;
+    assert_eq!(
+        pg_candidates(&ctx, id).await,
+        (pg_some("github_rate_limit"), None, None)
+    );
+    let w = owner();
+    arm(&repo, id, &w, &["c1"]).await;
+    defer(w, UnverifiedWriteUpdate::Clear).await;
+    assert_eq!(
+        pg_candidates(&ctx, id).await,
+        (pg_some("github_rate_limit"), None, None)
+    );
+
+    let w = owner();
+    arm(&repo, id, &w, &["d1", "d2"]).await;
+    let charged = repo
+        .release_retryable_failure_keeping_mark(
+            id,
+            &w,
+            "charged",
+            "github_api_error",
+            50,
+            None,
+            UnverifiedWriteUpdate::Keep,
+            at,
+        )
+        .await
+        .unwrap();
+    assert!(charged.released && !charged.exhausted);
+    assert_eq!(
+        pg_candidates(&ctx, id).await,
+        (pg_some(PG_MARK), pg_some(path), pg_some("d1,d2"))
+    );
+    let w = owner();
+    pg_claim_stored(&repo, id, &w).await;
+    repo.release_retryable_failure(id, &w, "plain", "github_api_error", 50, at)
+        .await
+        .unwrap();
+    assert_eq!(
+        pg_candidates(&ctx, id).await,
+        (pg_some("github_api_error"), None, None)
+    );
+
+    let w = owner();
+    arm(&repo, id, &w, &["e1"]).await;
+    let advanced = repo
+        .release_terminal_advance_with_articles(
+            id,
+            &w,
+            PublishState::StoredLocal,
+            PublishState::PublishedRemote,
+            PublishTimestampField::RemotePublishedAt,
+            Vec::new(),
+            PublishAdvanceExtras::default(),
+            at,
+        )
+        .await
+        .unwrap();
+    assert_eq!(advanced.status, TerminalAdvanceStatus::Advanced);
+    assert_eq!(pg_candidates(&ctx, id).await, (None, None, None));
+
+    for (record, update, expected) in [
+        (
+            keep_failed,
+            UnverifiedWriteUpdate::Keep,
+            (pg_some(PG_MARK), pg_some(path), pg_some("g1")),
+        ),
+        (
+            clear_failed,
+            UnverifiedWriteUpdate::Clear,
+            (pg_some("github_auth_failed"), None, None),
+        ),
+    ] {
+        arm(&repo, record, "p1", &["g1"]).await;
+        assert!(
+            repo.release_permanent_failure(
+                record,
+                "p1",
+                "refused",
+                "github_auth_failed",
+                update,
+                at
+            )
+            .await
+            .unwrap()
+        );
+        let state: String = sqlx::query_scalar("SELECT state FROM publish_records WHERE id = $1")
+            .bind(record)
+            .fetch_one(ctx.pg_pool())
+            .await
+            .unwrap();
+        assert_eq!(state, "failed");
+        assert_eq!(pg_candidates(&ctx, record).await, expected);
+    }
+    ctx.cleanup().await;
+}
+
+/// B1 storage on PostgreSQL: the settle candidates, `settle_found` (receipt,
+/// mark / path / set cleared, the snapshot's articles still
+/// `ready_for_publish` promoted, an article published elsewhere skipped),
+/// `settle_absent` and the touch, each guarded by `failed` + mark.
+#[tokio::test]
+#[ignore = "需要 docker daemon"]
+async fn pg_settle_found_and_absent_are_guarded_by_failed_unknown() {
+    let ctx = make_pg_test_pool().await;
+    let (repo, ids) = pg_destination_records(&ctx, "settle").await;
+    let (found, absent, plain) = (ids[0], ids[1], ids[2]);
+    let ready = seed_article(
+        &ctx,
+        "hash-settle-ready",
+        "uid-settle-ready",
+        "ready_for_publish",
+    )
+    .await;
+    let taken = seed_article(
+        &ctx,
+        "hash-settle-taken",
+        "uid-settle-taken",
+        "ready_for_publish",
+    )
+    .await;
+    let released = seed_article(
+        &ctx,
+        "hash-settle-rel",
+        "uid-settle-rel",
+        "ready_for_publish",
+    )
+    .await;
+    pg_insert_item(&ctx, found, 1, ready).await;
+    pg_insert_item(&ctx, found, 2, taken).await;
+    pg_insert_item(&ctx, absent, 1, released).await;
+    let taken_at = OffsetDateTime::now_utc() - time::Duration::hours(1);
+    sqlx::query("UPDATE articles SET state = 'published', updated_at = $1 WHERE id = $2")
+        .bind(taken_at)
+        .bind(taken)
+        .execute(ctx.pg_pool())
+        .await
+        .unwrap();
+    for (id, kind, updated) in [
+        (found, PG_MARK, 2),
+        (absent, PG_MARK, 1),
+        (plain, "github_api_error", 0),
+    ] {
+        sqlx::query(
+            "UPDATE publish_records SET state = 'failed', last_error_kind = $1, \
+             unverified_write_path = 'p.md', unverified_write_blob_shas = 'a1', \
+             updated_at = $2 WHERE id = $3",
+        )
+        .bind(kind)
+        .bind(OffsetDateTime::from_unix_timestamp(1_700_000_000 + updated).unwrap())
+        .bind(id)
+        .execute(ctx.pg_pool())
+        .await
+        .unwrap();
+    }
+    let list = |target: &'static str, from: &'static str, limit: u32| {
+        let repo = repo.clone();
+        async move {
+            repo.list_settle_candidates("ai", target, from, limit)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|candidate| candidate.id)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(
+        list("o/r:main", "2026-05-01", 10).await,
+        vec![absent, found]
+    );
+    assert_eq!(list("o/r:main", "2026-05-01", 1).await, vec![absent]);
+    assert_eq!(list("O/R:main", "2026-05-01", 10).await, Vec::<i64>::new());
+    assert_eq!(list("o/r:main", "2026-05-18", 10).await, Vec::<i64>::new());
+    let at = OffsetDateTime::now_utc();
+    assert!(repo.touch_settle_attempt(absent, at).await.unwrap());
+    assert_eq!(
+        list("o/r:main", "2026-05-17", 10).await,
+        vec![found, absent]
+    );
+
+    let receipt = PublishAdvanceExtras {
+        local_path: None,
+        remote_target: Some("github://o/r/main/p.md".to_string()),
+        commit_sha: Some("c0ffee".to_string()),
+    };
+    assert!(repo.settle_found(found, &receipt, at).await.unwrap());
+    let record = repo.find_by_id(found).await.unwrap().unwrap();
+    assert_eq!(record.state, "published_remote");
+    assert_eq!(
+        record.remote_target.as_deref(),
+        Some("github://o/r/main/p.md")
+    );
+    assert_eq!(record.commit_sha.as_deref(), Some("c0ffee"));
+    assert!(record.remote_published_at.is_some());
+    assert_eq!(pg_candidates(&ctx, found).await, (None, None, None));
+    let article = |id: i64| {
         let pool = ctx.pg_pool().clone();
         async move {
-            sqlx::query_as::<_, (Option<String>, Option<String>)>(
-                "SELECT last_error_kind, unverified_write_path FROM publish_records WHERE id = $1",
+            sqlx::query_as::<_, (String, OffsetDateTime)>(
+                "SELECT state, updated_at FROM articles WHERE id = $1",
             )
             .bind(id)
             .fetch_one(&pool)
@@ -1414,18 +1741,26 @@ async fn pg_concurrent_record_remote_write_clears_one_writer_per_destination() {
             .unwrap()
         }
     };
+    assert_eq!(article(ready).await.0, "published");
+    assert_eq!(article(taken).await, ("published".to_string(), taken_at));
+    assert!(!repo.settle_found(found, &receipt, at).await.unwrap());
+
+    assert!(repo.settle_absent(absent, at).await.unwrap());
     assert_eq!(
-        recorded(winner).await,
-        (
-            Some("remote_write_unverified".to_string()),
-            Some("p.md".to_string())
-        )
+        pg_candidates(&ctx, absent).await,
+        (pg_some("remote_write_absent"), None, None)
     );
-    assert_eq!(
-        recorded(loser).await,
-        (None, None),
-        "the loser recorded nothing"
-    );
+    assert_eq!(article(released).await.0, "ready_for_publish");
+    assert!(!repo.settle_found(absent, &receipt, at).await.unwrap());
+    assert!(!repo.touch_settle_attempt(absent, at).await.unwrap());
+    for settled in [
+        repo.settle_found(plain, &receipt, at).await.unwrap(),
+        repo.settle_absent(plain, at).await.unwrap(),
+        repo.touch_settle_attempt(plain, at).await.unwrap(),
+    ] {
+        assert!(!settled, "a plain failure is not failed-unknown");
+    }
+    ctx.cleanup().await;
 }
 
 /// B2 (ADR 0012) on PostgreSQL under READ COMMITTED: a freeze locks its
@@ -1702,14 +2037,26 @@ async fn pg_ai_off_selection_excludes_article_owned_by_active_snapshot() {
             NonZeroU32::new(10).unwrap(),
         )
     };
-    for (state, expected) in [("stored_local", 0), ("failed", 1)] {
-        sqlx::query("UPDATE publish_records SET state = $1 WHERE id = $2")
+    // R6: a failed-unknown owner (failed, marked) keeps the article; one the
+    // settle released does not.
+    for (state, kind, expected) in [
+        ("stored_local", None, 0),
+        ("failed", None, 1),
+        ("failed", Some("remote_write_unverified"), 0),
+        ("failed", Some("remote_write_absent"), 1),
+    ] {
+        sqlx::query("UPDATE publish_records SET state = $1, last_error_kind = $2 WHERE id = $3")
             .bind(state)
+            .bind(kind)
             .bind(owner_record)
             .execute(ctx.pg_pool())
             .await
             .unwrap();
-        assert_eq!(select().await.unwrap().len(), expected, "owner {state}");
+        assert_eq!(
+            select().await.unwrap().len(),
+            expected,
+            "owner {state} {kind:?}"
+        );
     }
 }
 

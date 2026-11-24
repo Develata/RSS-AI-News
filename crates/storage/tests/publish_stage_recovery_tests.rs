@@ -433,209 +433,266 @@ async fn state_counters_lease(pool: &SqlitePool, id: i64) -> (String, i64, i64, 
     .unwrap()
 }
 
-/// R5-2: a deferred release records the unverified write (`Record`), a later
-/// one keeps it (`Keep`), both kinds of claim project it, and
-/// `Record(None)`, a charged retryable release and a stage advance each
-/// clear it.
-#[tokio::test]
-async fn sqlite_deferred_retry_records_keeps_and_clears_the_unverified_write() {
-    use rss_ai_news_domain::dto::publish::RemoteBlob;
-    use rss_ai_news_storage::{
-        PublishAdvanceExtras, PublishState, PublishTimestampField, TerminalAdvanceStatus,
-        UnverifiedWriteUpdate,
-    };
-    let (_dir, pool) = make_test_pool().await;
-    let id = seed_record(&pool, "recorded", "stored_local", 0, None).await;
-    let repo = PublishRecordRepo::new(pool.clone());
-    let blob = RemoteBlob {
-        path: "reports/ai/2026/20260610.md".to_string(),
-        blob_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
-    };
-    let at = now();
-    let by_id = |owner: &'static str| {
-        let repo = repo.clone();
-        async move {
-            let claimed = repo
-                .claim_publish_by_ids(&claim_at(at, owner), PublishState::StoredLocal, &[id])
-                .await
-                .unwrap();
-            assert_eq!(claimed.len(), 1, "{owner}");
-            claimed.into_iter().next().unwrap()
-        }
-    };
-    async fn defer(
-        repo: &PublishRecordRepo,
-        id: i64,
-        owner: &str,
-        update: UnverifiedWriteUpdate<'_>,
-        at: OffsetDateTime,
-    ) {
-        assert!(
-            repo.release_deferred_retry(
-                id,
-                owner,
-                PublishState::StoredLocal,
-                "unverified",
-                "remote_write_unverified",
-                None,
-                update,
-                at,
-            )
-            .await
-            .unwrap(),
-            "{owner}"
-        );
+// === R6: the candidate set of unverified writes ===
+
+const MARK: &str = "remote_write_unverified";
+
+/// `(state, last_error_kind, last_error, unverified_write_path,
+/// unverified_write_blob_shas)` of `id`.
+type CandidateRow = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+async fn candidate_row(pool: &SqlitePool, id: i64) -> CandidateRow {
+    sqlx::query_as(
+        "SELECT state, last_error_kind, last_error, unverified_write_path, \
+         unverified_write_blob_shas FROM publish_records WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// `(last_error_kind, unverified_write_path, unverified_write_blob_shas)`.
+async fn kind_path_candidates(
+    pool: &SqlitePool,
+    id: i64,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let (_, kind, _, path, candidates) = candidate_row(pool, id).await;
+    (kind, path, candidates)
+}
+
+fn some(value: &str) -> Option<String> {
+    Some(value.to_string())
+}
+
+/// The receipt the scripted GitHub destination `o/r:main` gives `path`.
+fn receipt(path: &str) -> String {
+    format!("github://o/r/main/{path}")
+}
+
+fn member<'a>(
+    id: i64,
+    category_key: &'a str,
+    receipt_target: &'a str,
+    path: &'a str,
+    blob_sha: &'a str,
+) -> rss_ai_news_storage::WriteAuthorization<'a> {
+    rss_ai_news_storage::WriteAuthorization {
+        id,
+        category_key,
+        target_identity: "o/r:main",
+        receipt_target,
+        path,
+        blob_sha,
     }
-    let columns = || {
-        let pool = pool.clone();
-        async move {
-            sqlx::query_as::<_, (Option<String>, Option<String>)>(
-                "SELECT unverified_write_path, unverified_write_blob_sha FROM publish_records \
-                 WHERE id = ?",
-            )
-            .bind(id)
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-        }
+}
+
+/// Claims `id` in `stored_local` for `owner` (a generous budget: the budget
+/// is not what these tests are about).
+async fn claim_stored(repo: &PublishRecordRepo, id: i64, owner: &str) {
+    let claim = ClaimRequest {
+        max_attempts: 50,
+        ..claim_at(now(), owner)
     };
-
-    assert_eq!(by_id("r1").await.unverified_write(), None);
-    defer(
-        &repo,
-        id,
-        "r1",
-        UnverifiedWriteUpdate::Record(Some(&blob)),
-        at,
-    )
-    .await;
-    let scanned = repo
-        .claim_local_for_remote_publish(&claim_at(at, "r2"))
-        .await
-        .unwrap();
-    assert_eq!(scanned.len(), 1);
-    assert_eq!(
-        scanned[0].unverified_write(),
-        Some(blob.clone()),
-        "scan claim"
-    );
-    defer(&repo, id, "r2", UnverifiedWriteUpdate::Keep, at).await;
-    assert_eq!(
-        by_id("r3").await.unverified_write(),
-        Some(blob.clone()),
-        "kept, by-id claim"
-    );
-    defer(&repo, id, "r3", UnverifiedWriteUpdate::Record(None), at).await;
-    assert_eq!(columns().await, (None, None), "Record(None) clears");
-
-    by_id("r4").await;
-    defer(
-        &repo,
-        id,
-        "r4",
-        UnverifiedWriteUpdate::Record(Some(&blob)),
-        at,
-    )
-    .await;
-    by_id("r5").await;
-    let released = repo
-        .release_retryable_failure(id, "r5", "refused", "github_api_error", MAX_ATTEMPTS, at)
-        .await
-        .unwrap();
-    assert!(released.released && !released.exhausted);
-    assert_eq!(columns().await, (None, None), "a charged release clears");
-
-    by_id("r6").await;
-    defer(
-        &repo,
-        id,
-        "r6",
-        UnverifiedWriteUpdate::Record(Some(&blob)),
-        at,
-    )
-    .await;
-    by_id("r7").await;
-    let advanced = repo
-        .release_terminal_advance_with_articles(
-            id,
-            "r7",
-            PublishState::StoredLocal,
-            PublishState::PublishedRemote,
-            PublishTimestampField::RemotePublishedAt,
-            Vec::new(),
-            PublishAdvanceExtras::default(),
-            at,
+    let claimed = repo
+        .claim_publish_by_ids(
+            &claim,
+            rss_ai_news_storage::PublishState::StoredLocal,
+            &[id],
         )
         .await
         .unwrap();
-    assert_eq!(advanced.status, TerminalAdvanceStatus::Advanced);
-    assert_eq!(columns().await, (None, None), "the advance clears");
+    assert_eq!(claimed.len(), 1, "{owner}");
 }
 
-/// R5-3: recording a write before it is sent sets the recovery kind, path
-/// and blob, keeps the lease and both counters, and is owner- and
-/// state-guarded (a lost lease records nothing).
+/// A `stored_local` record of `category` initialised for `o/r:main`,
+/// released.
+async fn destination_record(pool: &SqlitePool, key: &str, category: &str) -> i64 {
+    let id = seed_record(pool, key, "stored_local", 0, None).await;
+    sqlx::query(
+        "UPDATE publish_records SET category_key = ?, remote_target = 'o/r:main' WHERE id = ?",
+    )
+    .bind(category)
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+/// R6: the authorisation checks ownership of every member in one statement
+/// (owner and `stored_local`, all or nothing), then records the mark, the
+/// pending note and the path and appends the blob to the candidate set —
+/// deduplicated, at most `MAX_UNVERIFIED_CANDIDATES` — keeping the lease
+/// and both counters. Malformed requests write nothing.
 #[tokio::test]
-async fn sqlite_record_remote_write_records_the_write_and_keeps_the_lease() {
-    use rss_ai_news_domain::dto::publish::RemoteBlob;
-    use rss_ai_news_storage::{PublishState, RecordedWrite};
+async fn sqlite_authorize_checks_ownership_then_appends_deduplicated_capped_candidates() {
+    use rss_ai_news_storage::{
+        AuthorizeOutcome, MAX_UNVERIFIED_CANDIDATES, PENDING_WRITE_NOTE, PublishState,
+    };
     let (_dir, pool) = make_test_pool().await;
-    let id = seed_record(&pool, "pending-write", "stored_local", 1, None).await;
     let repo = PublishRecordRepo::new(pool.clone());
-    let at = now();
-    repo.claim_publish_by_ids(&claim_at(at, "w1"), PublishState::StoredLocal, &[id])
+    let id = destination_record(&pool, "authorize", "ai").await;
+    let rendered = destination_record(&pool, "authorize-rendered", "ai").await;
+    sqlx::query("UPDATE publish_records SET state = 'rendered' WHERE id = ?")
+        .bind(rendered)
+        .execute(&pool)
         .await
         .unwrap();
-    let blob = RemoteBlob {
-        path: "reports/ai.md".to_string(),
-        blob_sha: "abc".to_string(),
+    claim_stored(&repo, id, "w1").await;
+    repo.claim_publish_by_ids(&claim_at(now(), "w1"), PublishState::Rendered, &[rendered])
+        .await
+        .unwrap();
+    const PATH: &str = "reports/ai.md";
+    const RECEIPT: &str = "github://o/r/main/reports/ai.md";
+    let (path, receipt) = (PATH, RECEIPT);
+    let authorize = |members: Vec<rss_ai_news_storage::WriteAuthorization<'static>>,
+                     owner: &'static str| {
+        let repo = repo.clone();
+        async move { repo.authorize_remote_write(owner, &members, now()).await }
     };
-    for (owner, state) in [
-        ("other", PublishState::StoredLocal),
-        ("w1", PublishState::Rendered),
-    ] {
-        assert_eq!(
-            repo.record_remote_write(id, owner, state, "x", "k", Some(&blob), None, at)
-                .await
-                .unwrap(),
-            RecordedWrite::LeaseLost
-        );
-    }
+    let one = |blob: &'static str| vec![member(id, "ai", RECEIPT, PATH, blob)];
+    let untouched = candidate_row(&pool, id).await;
+
     assert_eq!(
-        repo.record_remote_write(
-            id,
-            "w1",
-            PublishState::StoredLocal,
-            "in flight",
-            "remote_write_unverified",
-            Some(&blob),
-            None,
-            at,
+        authorize(one("a1"), "other").await.unwrap(),
+        AuthorizeOutcome::LeaseLost,
+        "another owner"
+    );
+    assert_eq!(
+        authorize(
+            vec![
+                member(id, "ai", receipt, path, "a1"),
+                member(rendered, "ai", receipt, "reports/r.md", "a1"),
+            ],
+            "w1"
         )
         .await
         .unwrap(),
-        RecordedWrite::Recorded
+        AuthorizeOutcome::LeaseLost,
+        "one member owned but not stored_local: nothing for anyone"
     );
-    assert_eq!(
-        state_counters_lease(&pool, id).await,
-        ("stored_local".to_string(), 2, 2, Some("w1".to_string())),
-        "lease and counters kept"
-    );
-    let recorded: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT last_error_kind, unverified_write_path, unverified_write_blob_sha \
-         FROM publish_records WHERE id = ?",
+    // Ownership comes first: a member that is not `stored_local` is a lost
+    // lease even where another category holds its destination.
+    const HELD_RECEIPT: &str = "github://o/r/main/reports/r.md";
+    let holder = destination_record(&pool, "authorize-holder", "theirs").await;
+    sqlx::query(
+        "UPDATE publish_records SET state = 'published_remote', remote_target = ? WHERE id = ?",
     )
-    .bind(id)
-    .fetch_one(&pool)
+    .bind(HELD_RECEIPT)
+    .bind(holder)
+    .execute(&pool)
     .await
     .unwrap();
     assert_eq!(
-        recorded,
-        (
-            Some("remote_write_unverified".to_string()),
-            Some("reports/ai.md".to_string()),
-            Some("abc".to_string())
+        authorize(
+            vec![member(rendered, "ai", HELD_RECEIPT, "reports/r.md", "a1")],
+            "w1"
         )
+        .await
+        .unwrap(),
+        AuthorizeOutcome::LeaseLost,
+        "the ownership statement checks the state"
+    );
+    assert_eq!(candidate_row(&pool, id).await, untouched);
+
+    assert_eq!(
+        authorize(one("a1"), "w1").await.unwrap(),
+        AuthorizeOutcome::Authorized
+    );
+    assert_eq!(
+        candidate_row(&pool, id).await,
+        (
+            "stored_local".to_string(),
+            some(MARK),
+            some(PENDING_WRITE_NOTE),
+            some(path),
+            some("a1")
+        )
+    );
+    assert_eq!(
+        state_counters_lease(&pool, id).await,
+        ("stored_local".to_string(), 1, 1, some("w1")),
+        "lease and counters kept"
+    );
+    authorize(one("a2"), "w1").await.unwrap();
+    assert_eq!(kind_path_candidates(&pool, id).await.2, some("a1,a2"));
+    authorize(one("a1"), "w1").await.unwrap();
+    assert_eq!(
+        kind_path_candidates(&pool, id).await.2,
+        some("a1,a2"),
+        "an authorised blob is not added twice"
+    );
+
+    let fill = ["a3", "a4", "a5", "a6", "a7", "a8"];
+    for blob in fill {
+        assert_eq!(
+            authorize(one(blob), "w1").await.unwrap(),
+            AuthorizeOutcome::Authorized
+        );
+    }
+    let full = some("a1,a2,a3,a4,a5,a6,a7,a8");
+    assert_eq!(MAX_UNVERIFIED_CANDIDATES, 8);
+    assert_eq!(kind_path_candidates(&pool, id).await.2, full);
+    assert_eq!(
+        authorize(one("a9"), "w1").await.unwrap(),
+        AuthorizeOutcome::CandidatesFull { record_id: id }
+    );
+    assert_eq!(
+        kind_path_candidates(&pool, id).await.2,
+        full,
+        "nothing added"
+    );
+    assert_eq!(
+        authorize(one("a8"), "w1").await.unwrap(),
+        AuthorizeOutcome::Authorized,
+        "a full set still authorises a blob it holds"
+    );
+
+    // Requests the repository refuses: nothing written.
+    let before = candidate_row(&pool, id).await;
+    for (members, why) in [
+        (
+            vec![member(id, "ai", receipt, "reports/elsewhere.md", "b1")],
+            "another path while candidates are held",
+        ),
+        (
+            vec![
+                member(id, "ai", receipt, path, "a1"),
+                member(id, "ai", receipt, path, "a2"),
+            ],
+            "a repeated id",
+        ),
+        (one("b,1"), "a blob id with a comma"),
+        (one(""), "an empty blob id"),
+    ] {
+        assert!(authorize(members, "w1").await.is_err(), "{why}");
+    }
+    let too_many = (0..501)
+        .map(|n| member(n, "ai", receipt, path, "a1"))
+        .collect::<Vec<_>>();
+    assert!(authorize(too_many, "w1").await.is_err(), "more than 500");
+    assert!(
+        repo.owns_publish_records(
+            &(0..501).collect::<Vec<_>>(),
+            "w1",
+            PublishState::StoredLocal
+        )
+        .await
+        .is_err(),
+        "the ownership check has the same cap"
+    );
+    assert_eq!(candidate_row(&pool, id).await, before);
+    assert_eq!(
+        authorize(Vec::new(), "w1").await.unwrap(),
+        AuthorizeOutcome::Authorized,
+        "no members: nothing to check"
     );
     assert!(
         repo.owns_publish_records(&[id], "w1", PublishState::StoredLocal)
@@ -650,24 +707,27 @@ async fn sqlite_record_remote_write_records_the_write_and_keeps_the_lease() {
     );
 }
 
-/// `(category, remote_target, recorded path)` of `id`; a recorded path also
-/// marks it `remote_write_unverified`.
+/// `(state, category, remote_target, last_error_kind, path)` of `id`,
+/// released.
 async fn set_destination(
     pool: &SqlitePool,
     id: i64,
     state: &str,
     category: &str,
     remote_target: &str,
+    kind: Option<&str>,
     path: Option<&str>,
 ) {
     sqlx::query(
         "UPDATE publish_records SET state = ?, category_key = ?, remote_target = ?, \
-         last_error_kind = CASE WHEN ? IS NULL THEN NULL ELSE 'remote_write_unverified' END, \
-         unverified_write_path = ?, lease_owner = NULL, lease_expires_at = NULL WHERE id = ?",
+         last_error_kind = ?, unverified_write_path = ?, \
+         unverified_write_blob_shas = CASE WHEN ? IS NULL THEN NULL ELSE 'theirs' END, \
+         lease_owner = NULL, lease_expires_at = NULL WHERE id = ?",
     )
     .bind(state)
     .bind(category)
     .bind(remote_target)
+    .bind(kind)
     .bind(path)
     .bind(path)
     .bind(id)
@@ -676,176 +736,234 @@ async fn set_destination(
     .unwrap();
 }
 
-/// R5-5 / R5-8: the holder of a remote destination is another category's
-/// record published there, or another category's record whose write there
-/// is unsettled for the same target — never the record itself or one of the
-/// same category. Owner, repository, branch and path compare with ASCII
-/// letters folded (GitHub owner/repo are case-insensitive), non-ASCII text
-/// exactly; a held write records nothing.
+/// R5-5 / R5-8 / R6: the holder of a remote destination is another
+/// category's record published there, or another category's record whose
+/// write there is unsettled for the same target — `stored_local` or
+/// failed-unknown, with that recorded path (a marked row without a path
+/// holds nothing since migration 0011). Owner, repository, branch and path
+/// compare with ASCII letters folded, non-ASCII text exactly. A held member
+/// records nothing; the read-only finder gives the same answers; a later
+/// member of one authorisation sees an earlier member's record.
 #[tokio::test]
-async fn sqlite_record_remote_write_is_held_by_another_categorys_destination() {
-    use rss_ai_news_domain::dto::publish::RemoteBlob;
-    use rss_ai_news_storage::{DestinationCheck, PublishState, RecordedWrite};
+async fn sqlite_authorize_is_held_by_another_categorys_destination() {
+    use rss_ai_news_storage::AuthorizeOutcome;
     let (_dir, pool) = make_test_pool().await;
     let repo = PublishRecordRepo::new(pool.clone());
-    let me = seed_record(&pool, "me", "stored_local", 0, None).await;
-    let other = seed_record(&pool, "other", "stored_local", 0, None).await;
-    let at = now();
+    let me = destination_record(&pool, "me", "mine").await;
+    let other = destination_record(&pool, "other", "theirs").await;
     let path = "报告/AI/É.md";
-    let blob = RemoteBlob {
-        path: path.to_string(),
-        blob_sha: "abc".to_string(),
-    };
-    let check = DestinationCheck {
-        category_key: "mine",
-        target_identity: "o/r:main",
-        receipt_target: "github://o/r/main/报告/AI/É.md",
-    };
+    let receipt = receipt(path);
     let mut round = 0;
-    let mut attempt = |expected: RecordedWrite, why: &'static str| {
+    let cases: [HolderCase; 10] = [
+        (
+            "published_remote",
+            "mine",
+            "github://o/r/main/报告/AI/É.md",
+            None,
+            None,
+            false,
+            "same category",
+        ),
+        (
+            "stored_local",
+            "theirs",
+            "o/x:main",
+            Some(MARK),
+            Some(path),
+            false,
+            "another target's write",
+        ),
+        (
+            "stored_local",
+            "theirs",
+            "O/R:main",
+            Some(MARK),
+            None,
+            false,
+            "a marked row without a path holds nothing",
+        ),
+        (
+            "failed",
+            "theirs",
+            "O/R:main",
+            Some(MARK),
+            None,
+            false,
+            "failed-unknown without a path holds nothing",
+        ),
+        (
+            "failed",
+            "theirs",
+            "O/R:main",
+            Some("remote_write_absent"),
+            Some(path),
+            false,
+            "a settled row holds nothing",
+        ),
+        (
+            "stored_local",
+            "theirs",
+            "O/R:main",
+            Some(MARK),
+            Some("报告/ai/É.md"),
+            true,
+            "unsettled write, other case",
+        ),
+        (
+            "failed",
+            "theirs",
+            "o/r:MAIN",
+            Some(MARK),
+            Some("报告/ai/É.md"),
+            true,
+            "failed-unknown write, other case",
+        ),
+        (
+            "published_remote",
+            "theirs",
+            "github://O/R/main/报告/ai/É.md",
+            None,
+            None,
+            true,
+            "published there, other case",
+        ),
+        (
+            "published_remote",
+            "theirs",
+            "github://o/r/main/报告/AI/é.md",
+            None,
+            None,
+            false,
+            "non-ASCII letters are not folded",
+        ),
+        (
+            "stored_local",
+            "theirs",
+            "o/r:main",
+            Some("github_api_error"),
+            Some(path),
+            false,
+            "an unmarked row holds nothing",
+        ),
+    ];
+    for (state, category, remote_target, kind, other_path, held, why) in cases {
+        set_destination(
+            &pool,
+            other,
+            state,
+            category,
+            remote_target,
+            kind,
+            other_path,
+        )
+        .await;
         round += 1;
         let owner = format!("w{round}");
-        let repo = repo.clone();
-        let blob = blob.clone();
-        async move {
-            set_destination_mine(&repo, me, &owner).await;
-            assert_eq!(
-                repo.record_remote_write(
-                    me,
-                    &owner,
-                    PublishState::StoredLocal,
-                    "in flight",
-                    "remote_write_unverified",
-                    Some(&blob),
-                    Some(check),
-                    at,
-                )
+        claim_stored(&repo, me, &owner).await;
+        let before = kind_path_candidates(&pool, me).await;
+        let request = member(me, "mine", &receipt, path, "abc");
+        let expected = if held {
+            AuthorizeOutcome::HeldBy {
+                record_id: me,
+                holder_id: other,
+            }
+        } else {
+            AuthorizeOutcome::Authorized
+        };
+        assert_eq!(
+            repo.find_remote_destination_holder(&request).await.unwrap(),
+            held.then_some(other),
+            "finder: {why}"
+        );
+        assert_eq!(
+            repo.authorize_remote_write(&owner, &[request], now())
                 .await
                 .unwrap(),
-                expected,
+            expected,
+            "{why}"
+        );
+        if held {
+            assert_eq!(kind_path_candidates(&pool, me).await, before, "held: {why}");
+        } else {
+            assert_eq!(
+                kind_path_candidates(&pool, me).await,
+                (some(MARK), some(path), some("abc")),
                 "{why}"
             );
         }
-    };
-    async fn set_destination_mine(repo: &PublishRecordRepo, me: i64, owner: &str) {
-        // One claim per round; the budget is not what this test is about.
-        let claim = ClaimRequest {
-            max_attempts: 50,
-            ..claim_at(now(), owner)
-        };
-        let claimed = repo
-            .claim_publish_by_ids(&claim, PublishState::StoredLocal, &[me])
-            .await
-            .unwrap();
-        assert_eq!(claimed.len(), 1, "{owner}");
-    }
-    set_destination(&pool, me, "stored_local", "mine", "o/r:main", None).await;
-
-    set_destination(
-        &pool,
-        other,
-        "published_remote",
-        "mine",
-        check.receipt_target,
-        None,
-    )
-    .await;
-    attempt(RecordedWrite::Recorded, "same category").await;
-    release(&repo, me).await;
-
-    set_destination(
-        &pool,
-        other,
-        "stored_local",
-        "theirs",
-        "o/x:main",
-        Some(path),
-    )
-    .await;
-    attempt(RecordedWrite::Recorded, "another target's write").await;
-    release(&repo, me).await;
-
-    // Marked for recovery before migration 0010: no recorded path, so it
-    // holds every path of its target (conservative).
-    sqlx::query(
-        "UPDATE publish_records SET state = 'stored_local', category_key = 'theirs', \
-         remote_target = 'O/R:main', last_error_kind = 'remote_write_unverified', \
-         unverified_write_path = NULL WHERE id = ?",
-    )
-    .bind(other)
-    .execute(&pool)
-    .await
-    .unwrap();
-    attempt(RecordedWrite::HeldBy(other), "pre-0010 recovering row").await;
-    release(&repo, me).await;
-
-    set_destination(
-        &pool,
-        other,
-        "stored_local",
-        "theirs",
-        "O/R:main",
-        Some("报告/ai/É.md"),
-    )
-    .await;
-    attempt(RecordedWrite::HeldBy(other), "unsettled write, other case").await;
-    release(&repo, me).await;
-
-    set_destination(
-        &pool,
-        other,
-        "published_remote",
-        "theirs",
-        "github://O/R/main/报告/ai/É.md",
-        None,
-    )
-    .await;
-    attempt(
-        RecordedWrite::HeldBy(other),
-        "published there, other ASCII case",
-    )
-    .await;
-    release(&repo, me).await;
-
-    set_destination(
-        &pool,
-        other,
-        "published_remote",
-        "theirs",
-        "github://o/r/main/报告/AI/é.md",
-        None,
-    )
-    .await;
-    attempt(RecordedWrite::Recorded, "non-ASCII letters are not folded").await;
-
-    async fn release(repo: &PublishRecordRepo, me: i64) {
-        // Owned by the last attempt; a lease reclaim frees it for the next.
         repo.reclaim_expired_leases(now() + Duration::hours(1))
             .await
             .unwrap();
-        let _ = me;
+    }
+
+    // Two categories aimed at one free path in one authorisation: the second
+    // is held by the first, and the whole authorisation rolls back.
+    let first = destination_record(&pool, "batch-a", "acat").await;
+    let second = destination_record(&pool, "batch-b", "bcat").await;
+    for id in [first, second] {
+        claim_stored(&repo, id, "wb").await;
+    }
+    let free = receipt_free();
+    assert_eq!(
+        repo.authorize_remote_write(
+            "wb",
+            &[
+                member(first, "acat", &free.0, &free.1, "abc"),
+                member(second, "bcat", &free.0, &free.1, "abc"),
+            ],
+            now()
+        )
+        .await
+        .unwrap(),
+        AuthorizeOutcome::HeldBy {
+            record_id: second,
+            holder_id: first
+        }
+    );
+    for id in [first, second] {
+        assert_eq!(
+            kind_path_candidates(&pool, id).await,
+            (None, None, None),
+            "rolled back"
+        );
     }
 }
 
-/// R5-7: two records of different categories race for one free path. Both
-/// are parked behind a write lock a third connection holds; once it is
-/// released, exactly one records its write and the other is held by it.
+/// The other record's `(state, category, remote_target, last_error_kind,
+/// path)`, whether it holds the destination, and why.
+type HolderCase = (
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+    Option<&'static str>,
+    bool,
+    &'static str,
+);
+
+/// `(receipt, path)` of a destination no test record uses.
+fn receipt_free() -> (String, String) {
+    let path = "free/p.md".to_string();
+    (receipt(&path), path)
+}
+
+/// R5-7 / R6: two records of different categories race for one free path.
+/// Both are parked behind a write lock a third connection holds; once it is
+/// released, exactly one is authorised and the other is held by it, its
+/// kind and candidate set unchanged.
 #[tokio::test]
-async fn sqlite_concurrent_record_remote_write_clears_one_writer_per_destination() {
-    use rss_ai_news_domain::dto::publish::RemoteBlob;
-    use rss_ai_news_storage::{DestinationCheck, PublishState, RecordedWrite};
+async fn sqlite_concurrent_authorizations_clear_one_writer_per_destination() {
+    use rss_ai_news_storage::AuthorizeOutcome;
     let (_dir, pool) = common::make_test_pool_with_connections(4).await;
     let repo = PublishRecordRepo::new(pool.clone());
-    let first = seed_record(&pool, "race-a", "stored_local", 0, None).await;
-    let second = seed_record(&pool, "race-b", "stored_local", 0, None).await;
-    for (id, category) in [(first, "acat"), (second, "bcat")] {
-        set_destination(&pool, id, "stored_local", category, "o/r:main", None).await;
-    }
-    let at = now();
+    let first = destination_record(&pool, "race-a", "acat").await;
+    let second = destination_record(&pool, "race-b", "bcat").await;
+    sqlx::query("UPDATE publish_records SET last_error_kind = 'github_api_error'")
+        .execute(&pool)
+        .await
+        .unwrap();
     for (id, owner) in [(first, "wa"), (second, "wb")] {
-        repo.claim_publish_by_ids(&claim_at(at, owner), PublishState::StoredLocal, &[id])
-            .await
-            .unwrap();
+        claim_stored(&repo, id, owner).await;
     }
     let mut locker = pool.acquire().await.unwrap();
     sqlx::query("BEGIN IMMEDIATE")
@@ -855,23 +973,11 @@ async fn sqlite_concurrent_record_remote_write_clears_one_writer_per_destination
     let contend = |id: i64, owner: &'static str, category: &'static str| {
         let repo = repo.clone();
         tokio::spawn(async move {
-            let blob = RemoteBlob {
-                path: "p.md".to_string(),
-                blob_sha: "abc".to_string(),
-            };
-            repo.record_remote_write(
-                id,
+            let receipt = receipt("p.md");
+            repo.authorize_remote_write(
                 owner,
-                PublishState::StoredLocal,
-                "in flight",
-                "remote_write_unverified",
-                Some(&blob),
-                Some(DestinationCheck {
-                    category_key: category,
-                    target_identity: "o/r:main",
-                    receipt_target: "github://o/r/main/p.md",
-                }),
-                at,
+                &[member(id, category, &receipt, "p.md", "abc")],
+                now(),
             )
             .await
             .unwrap()
@@ -884,43 +990,294 @@ async fn sqlite_concurrent_record_remote_write_clears_one_writer_per_destination
     sqlx::query("COMMIT").execute(&mut *locker).await.unwrap();
     drop(locker);
     let outcomes = [(first, a.await.unwrap()), (second, b.await.unwrap())];
-    // Exactly one winner; the loser is held by the winner and its own row
-    // was rolled back (nothing recorded on it).
     let winners = outcomes
         .iter()
-        .filter(|(_, outcome)| *outcome == RecordedWrite::Recorded)
+        .filter(|(_, outcome)| *outcome == AuthorizeOutcome::Authorized)
         .map(|(id, _)| *id)
         .collect::<Vec<_>>();
     assert_eq!(winners.len(), 1, "{outcomes:?}");
     let winner = winners[0];
     let loser = if winner == first { second } else { first };
     assert!(
-        outcomes.contains(&(loser, RecordedWrite::HeldBy(winner))),
+        outcomes.contains(&(
+            loser,
+            AuthorizeOutcome::HeldBy {
+                record_id: loser,
+                holder_id: winner
+            }
+        )),
         "{outcomes:?}"
     );
-    let recorded = |id: i64| {
-        let pool = pool.clone();
-        async move {
-            sqlx::query_as::<_, (Option<String>, Option<String>)>(
-                "SELECT last_error_kind, unverified_write_path FROM publish_records WHERE id = ?",
-            )
-            .bind(id)
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-        }
-    };
     assert_eq!(
-        recorded(winner).await,
-        (
-            Some("remote_write_unverified".to_string()),
-            Some("p.md".to_string())
-        )
+        kind_path_candidates(&pool, winner).await,
+        (some(MARK), some("p.md"), some("abc"))
     );
     assert_eq!(
-        recorded(loser).await,
-        (None, None),
-        "the loser recorded nothing"
+        kind_path_candidates(&pool, loser).await,
+        (some("github_api_error"), None, None),
+        "the loser's kind and candidates are unchanged"
+    );
+}
+
+/// R6: every release applies its candidate-set update — `Keep`,
+/// `Remove(blob)`, `Clear` — and the final-kind rule: while the set is not
+/// empty afterwards the mark is persisted instead of the caller's kind
+/// (deferred, charged, permanent, ownership conflict and the exhaustion
+/// sweep alike; a permanent failure becomes failed-unknown), and once it is
+/// empty the path is cleared and the caller's kind persisted. The plain
+/// charged release clears the set; both claims project path and candidates;
+/// a stage advance clears them.
+#[tokio::test]
+async fn sqlite_releases_apply_the_candidate_update_and_the_final_kind_rule() {
+    use rss_ai_news_storage::{
+        PublishAdvanceExtras, PublishState, PublishTimestampField, TerminalAdvanceStatus,
+        UnverifiedWriteUpdate,
+    };
+    let (_dir, pool) = make_test_pool().await;
+    let repo = PublishRecordRepo::new(pool.clone());
+    let id = destination_record(&pool, "releases", "ai").await;
+    let path = "reports/ai.md";
+    let receipt = receipt(path);
+    let mut round = 0;
+    let mut next_owner = || {
+        round += 1;
+        format!("r{round}")
+    };
+    // Claims the record and authorises `blobs` (a fresh candidate set
+    // grows from whatever is left).
+    async fn arm(repo: &PublishRecordRepo, id: i64, owner: &str, receipt: &str, blobs: &[&str]) {
+        claim_stored(repo, id, owner).await;
+        for blob in blobs {
+            repo.authorize_remote_write(
+                owner,
+                &[member(id, "ai", receipt, "reports/ai.md", blob)],
+                now(),
+            )
+            .await
+            .unwrap();
+        }
+    }
+    let defer = |owner: String, update: UnverifiedWriteUpdate<'static>| {
+        let repo = repo.clone();
+        async move {
+            assert!(
+                repo.release_deferred_retry(
+                    id,
+                    &owner,
+                    PublishState::StoredLocal,
+                    "deferred",
+                    "github_rate_limit",
+                    None,
+                    update,
+                    now(),
+                )
+                .await
+                .unwrap()
+            );
+        }
+    };
+
+    // Deferred.
+    let owner = next_owner();
+    arm(&repo, id, &owner, &receipt, &["b1", "b2"]).await;
+    let scanned = repo
+        .claim_local_for_remote_publish(&ClaimRequest {
+            max_attempts: 50,
+            ..claim_at(now(), "scan")
+        })
+        .await
+        .unwrap();
+    assert!(scanned.is_empty(), "leased");
+    defer(owner, UnverifiedWriteUpdate::Keep).await;
+    assert_eq!(
+        kind_path_candidates(&pool, id).await,
+        (some(MARK), some(path), some("b1,b2")),
+        "Keep: the mark stays although the caller's kind differs"
+    );
+    let scanned = repo
+        .claim_local_for_remote_publish(&ClaimRequest {
+            max_attempts: 50,
+            ..claim_at(now(), "scan")
+        })
+        .await
+        .unwrap();
+    assert_eq!(scanned.len(), 1);
+    assert_eq!(scanned[0].unverified_candidates(), vec!["b1", "b2"]);
+    assert_eq!(scanned[0].unverified_write_path.as_deref(), Some(path));
+    defer("scan".to_string(), UnverifiedWriteUpdate::Remove("b1")).await;
+    assert_eq!(
+        kind_path_candidates(&pool, id).await,
+        (some(MARK), some(path), some("b2")),
+        "Remove: one id"
+    );
+    let owner = next_owner();
+    claim_stored(&repo, id, &owner).await;
+    defer(owner, UnverifiedWriteUpdate::Remove("b2")).await;
+    assert_eq!(
+        kind_path_candidates(&pool, id).await,
+        (some("github_rate_limit"), None, None),
+        "Remove of the last id: the caller's kind, no path"
+    );
+    let owner = next_owner();
+    arm(&repo, id, &owner, &receipt, &["c1", "c2"]).await;
+    defer(owner, UnverifiedWriteUpdate::Clear).await;
+    assert_eq!(
+        kind_path_candidates(&pool, id).await,
+        (some("github_rate_limit"), None, None),
+        "Clear"
+    );
+
+    // Charged, keeping the mark.
+    let charged = |owner: String, update: UnverifiedWriteUpdate<'static>| {
+        let repo = repo.clone();
+        async move {
+            let outcome = repo
+                .release_retryable_failure_keeping_mark(
+                    id,
+                    &owner,
+                    "charged",
+                    "github_api_error",
+                    50,
+                    None,
+                    update,
+                    now(),
+                )
+                .await
+                .unwrap();
+            assert!(outcome.released && !outcome.exhausted);
+        }
+    };
+    let owner = next_owner();
+    arm(&repo, id, &owner, &receipt, &["d1", "d2"]).await;
+    charged(owner, UnverifiedWriteUpdate::Keep).await;
+    assert_eq!(
+        kind_path_candidates(&pool, id).await,
+        (some(MARK), some(path), some("d1,d2"))
+    );
+    let owner = next_owner();
+    claim_stored(&repo, id, &owner).await;
+    charged(owner, UnverifiedWriteUpdate::Remove("d2")).await;
+    assert_eq!(
+        kind_path_candidates(&pool, id).await,
+        (some(MARK), some(path), some("d1"))
+    );
+    let owner = next_owner();
+    claim_stored(&repo, id, &owner).await;
+    charged(owner, UnverifiedWriteUpdate::Clear).await;
+    assert_eq!(
+        kind_path_candidates(&pool, id).await,
+        (some("github_api_error"), None, None)
+    );
+
+    // The plain charged release clears.
+    let owner = next_owner();
+    arm(&repo, id, &owner, &receipt, &["e1"]).await;
+    repo.release_retryable_failure(id, &owner, "plain", "github_api_error", 50, now())
+        .await
+        .unwrap();
+    assert_eq!(
+        kind_path_candidates(&pool, id).await,
+        (some("github_api_error"), None, None)
+    );
+
+    // Ownership conflict keeps the set and with it the mark.
+    let owner = next_owner();
+    arm(&repo, id, &owner, &receipt, &["f1"]).await;
+    assert!(
+        repo.release_ownership_conflict(
+            id,
+            &owner,
+            PublishState::StoredLocal,
+            "conflict",
+            "snapshot_ownership_conflict",
+            now()
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(
+        kind_path_candidates(&pool, id).await,
+        (some(MARK), some(path), some("f1"))
+    );
+
+    // A stage advance clears.
+    let owner = next_owner();
+    claim_stored(&repo, id, &owner).await;
+    let advanced = repo
+        .release_terminal_advance_with_articles(
+            id,
+            &owner,
+            PublishState::StoredLocal,
+            PublishState::PublishedRemote,
+            PublishTimestampField::RemotePublishedAt,
+            Vec::new(),
+            PublishAdvanceExtras::default(),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(advanced.status, TerminalAdvanceStatus::Advanced);
+    assert_eq!(kind_path_candidates(&pool, id).await, (None, None, None));
+
+    // Permanent: Keep with candidates → failed-unknown; Remove of the last
+    // or Clear → failed with the caller's kind.
+    for (key, blobs, update, expected) in [
+        (
+            "permanent-keep",
+            &["g1"][..],
+            UnverifiedWriteUpdate::Keep,
+            (some(MARK), some(path), some("g1")),
+        ),
+        (
+            "permanent-remove",
+            &["g1"][..],
+            UnverifiedWriteUpdate::Remove("g1"),
+            (some("github_auth_failed"), None, None),
+        ),
+        (
+            "permanent-clear",
+            &["g1", "g2"][..],
+            UnverifiedWriteUpdate::Clear,
+            (some("github_auth_failed"), None, None),
+        ),
+    ] {
+        let record = destination_record(&pool, key, "ai").await;
+        arm(&repo, record, "p1", &receipt, blobs).await;
+        assert!(
+            repo.release_permanent_failure(
+                record,
+                "p1",
+                "refused",
+                "github_auth_failed",
+                update,
+                now()
+            )
+            .await
+            .unwrap(),
+            "{key}"
+        );
+        let (state, kind, _, row_path, candidates) = candidate_row(&pool, record).await;
+        assert_eq!(state, "failed", "{key}");
+        assert_eq!((kind, row_path, candidates), expected, "{key}");
+    }
+
+    // The exhaustion sweep keeps the set and with it the mark.
+    let swept = destination_record(&pool, "swept", "ai").await;
+    arm(&repo, swept, "s1", &receipt, &["h1"]).await;
+    sqlx::query(
+        "UPDATE publish_records SET last_error_kind = NULL, stage_attempt_count = 9, \
+         lease_expires_at = ? WHERE id = ?",
+    )
+    .bind(now() - Duration::seconds(1))
+    .bind(swept)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(repo.terminalize_exhausted(5, now()).await.unwrap(), 1);
+    let (state, kind, _, row_path, candidates) = candidate_row(&pool, swept).await;
+    assert_eq!(
+        (state.as_str(), kind, row_path, candidates),
+        ("failed", some(MARK), some(path), some("h1"))
     );
 }
 

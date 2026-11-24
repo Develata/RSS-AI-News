@@ -8,34 +8,147 @@ use async_trait::async_trait;
 use sqlx::{PgPool, Postgres, QueryBuilder, Sqlite, SqlitePool};
 use time::OffsetDateTime;
 
-use rss_ai_news_domain::dto::publish::RemoteBlob;
-
 use crate::{ClaimRequest, ReleaseFailureOutcome, StorageError, StoragePool, classify_db_error};
 
 use super::{
     publish_record::{
-        ClaimedPublishRecord, DestinationCheck, NewPublishRecord, PublishAdvanceExtras,
+        AuthorizeOutcome, ClaimedPublishRecord, MAX_RECORDS_PER_WRITE_CHECK,
+        MAX_UNVERIFIED_CANDIDATES, NewPublishRecord, PENDING_WRITE_NOTE, PublishAdvanceExtras,
         PublishRecord, PublishRecordRepo, PublishRecordRepository, PublishState,
-        PublishTimestampField, RecordedWrite, TerminalAdvanceOutcome, TerminalAdvanceStatus,
-        UnverifiedWriteUpdate,
+        PublishTimestampField, SettleCandidate, TerminalAdvanceOutcome, TerminalAdvanceStatus,
+        UnverifiedWriteUpdate, WriteAuthorization, parse_candidates,
     },
     publish_record_sql::{
         ADVANCE_LOCAL_SQL, ADVANCE_REMOTE_SQL, ADVANCE_RENDERED_SQL, ADVANCE_SNAPSHOT_SQL,
-        CREATE_IF_NEW_SQL, FIND_REMOTE_DESTINATION_HOLDER_PG_SQL,
-        FIND_REMOTE_DESTINATION_HOLDER_SQLITE_SQL, LOCK_REMOTE_DESTINATION_PG_SQL,
-        MARK_REMOTE_WRITE_PENDING_SQL, PROMOTE_ARTICLE_PUBLISHED_SQL,
+        AUTHORIZE_OWNED_RECORDS_PREFIX_SQL, CREATE_IF_NEW_SQL,
+        FIND_REMOTE_DESTINATION_HOLDER_PG_SQL, FIND_REMOTE_DESTINATION_HOLDER_SQLITE_SQL,
+        LIST_SETTLE_CANDIDATES_PG_SQL, LIST_SETTLE_CANDIDATES_SQLITE_SQL,
+        LOCK_REMOTE_DESTINATION_PG_SQL, PROMOTE_ARTICLE_PUBLISHED_SQL,
         PROMOTE_ARTICLES_PUBLISHED_BATCH_PG_SQL, RECLAIM_PUBLISH_LEASES_SQL,
-        RECLAIM_PUBLISH_LEASES_SQLITE_SQL, RELEASE_DEFERRED_RETRY_RECORDING_SQL,
-        RELEASE_DEFERRED_RETRY_SQL, RELEASE_EMPTY_SNAPSHOT_SQL, RELEASE_FREEZE_CONFLICT_SQL,
-        RELEASE_OWNERSHIP_CONFLICT_SQL, RELEASE_PERMANENT_FAILURE_SQL,
-        RELEASE_PUBLISH_RETRYABLE_FAILURE_KEEPING_MARK_RECORDING_SQL,
-        RELEASE_PUBLISH_RETRYABLE_FAILURE_KEEPING_MARK_SQL, RELEASE_PUBLISH_RETRYABLE_FAILURE_SQL,
-        SELECT_PUBLISH_RECORD_BY_ID, SELECT_PUBLISH_RECORD_BY_IDEMPOTENCY_KEY,
+        RECLAIM_PUBLISH_LEASES_SQLITE_SQL, RECORD_AUTHORIZED_WRITE_SQL, RELEASE_DEFERRED_RETRY_SQL,
+        RELEASE_EMPTY_SNAPSHOT_SQL, RELEASE_FREEZE_CONFLICT_SQL, RELEASE_OWNERSHIP_CONFLICT_SQL,
+        RELEASE_PERMANENT_FAILURE_SQL, RELEASE_PUBLISH_RETRYABLE_FAILURE_SQL,
+        SELECT_CANDIDATES_SQL, SELECT_PUBLISH_RECORD_BY_ID,
+        SELECT_PUBLISH_RECORD_BY_IDEMPOTENCY_KEY, SET_READ_COMMITTED_PG_SQL, SETTLE_ABSENT_SQL,
+        SETTLE_FOUND_SQL, SETTLE_LOCK_ARTICLES_PG_SQL, SETTLE_PROMOTE_ARTICLES_SQL,
         TERMINALIZE_EXHAUSTED_PUBLISH_SQL, TERMINALIZE_EXHAUSTED_PUBLISH_SQLITE_SQL,
-        claim_pending_in_category_pg, claim_pending_in_category_sqlite, claim_publish_pg,
-        claim_publish_sqlite, sqlite_lease_cutoff, sqlite_stored_deadline,
+        TOUCH_SETTLE_ATTEMPT_SQL, claim_pending_in_category_pg, claim_pending_in_category_sqlite,
+        claim_publish_pg, claim_publish_sqlite, sqlite_lease_cutoff, sqlite_stored_deadline,
     },
 };
+
+/// The `(clear, remove)` binds of an [`UnverifiedWriteUpdate`] (see the R6
+/// section of `publish_record_sql.rs`).
+fn update_binds(update: UnverifiedWriteUpdate<'_>) -> (bool, Option<&str>) {
+    match update {
+        UnverifiedWriteUpdate::Keep => (false, None),
+        UnverifiedWriteUpdate::Remove(blob_sha) => (false, Some(blob_sha)),
+        UnverifiedWriteUpdate::Clear => (true, None),
+    }
+}
+
+/// A caller asked for something this repository refuses to write (a write
+/// check over too many records, a malformed candidate): nothing is written.
+fn refused_write_check(reason: String) -> StorageError {
+    StorageError::Integrity {
+        table: "publish_records".to_string(),
+        reference: reason,
+    }
+}
+
+fn check_record_count(count: usize) -> Result<(), StorageError> {
+    if count > MAX_RECORDS_PER_WRITE_CHECK {
+        return Err(refused_write_check(format!(
+            "{count} records in one write check; at most {MAX_RECORDS_PER_WRITE_CHECK}"
+        )));
+    }
+    Ok(())
+}
+
+/// A member of an authorisation with its destination folded to ASCII lower
+/// case (R5-8); `receipt_target` is also the PostgreSQL lock key (R5-7).
+struct FoldedMember<'a> {
+    member: WriteAuthorization<'a>,
+    path: String,
+    target_identity: String,
+    receipt_target: String,
+}
+
+impl<'a> FoldedMember<'a> {
+    fn new(member: WriteAuthorization<'a>) -> Self {
+        Self {
+            member,
+            path: member.path.to_ascii_lowercase(),
+            target_identity: member.target_identity.to_ascii_lowercase(),
+            receipt_target: member.receipt_target.to_ascii_lowercase(),
+        }
+    }
+}
+
+/// Validates an authorisation's members (count cap, distinct ids, a path,
+/// blob ids that fit the comma-separated set) and folds them.
+fn fold_members<'a>(
+    members: &[WriteAuthorization<'a>],
+) -> Result<Vec<FoldedMember<'a>>, StorageError> {
+    check_record_count(members.len())?;
+    let mut ids = std::collections::BTreeSet::new();
+    for member in members {
+        if !ids.insert(member.id) {
+            return Err(refused_write_check(format!(
+                "record {} named twice in one write authorization",
+                member.id
+            )));
+        }
+        if member.path.is_empty() || member.blob_sha.is_empty() || member.blob_sha.contains(',') {
+            return Err(refused_write_check(format!(
+                "record {}: a write authorization needs a path and a blob id without commas",
+                member.id
+            )));
+        }
+    }
+    Ok(members.iter().copied().map(FoldedMember::new).collect())
+}
+
+/// The candidate set after adding `member`'s blob to the stored one
+/// (`Ok(Err(_))` = refused, nothing to write). A record keeps one path while
+/// it holds candidates (R5-4); a member aimed elsewhere is an error.
+fn next_candidates(
+    member: &WriteAuthorization<'_>,
+    stored_path: Option<&str>,
+    stored: Option<&str>,
+) -> Result<Result<String, AuthorizeOutcome>, StorageError> {
+    let mut candidates = parse_candidates(stored);
+    if !candidates.is_empty() && stored_path != Some(member.path) {
+        return Err(refused_write_check(format!(
+            "record {} holds unsettled writes at {}, not {}",
+            member.id,
+            stored_path.unwrap_or("no path"),
+            member.path
+        )));
+    }
+    if !candidates.iter().any(|blob| blob == member.blob_sha) {
+        if candidates.len() >= MAX_UNVERIFIED_CANDIDATES {
+            return Ok(Err(AuthorizeOutcome::CandidatesFull {
+                record_id: member.id,
+            }));
+        }
+        candidates.push(member.blob_sha.to_string());
+    }
+    Ok(Ok(candidates.join(",")))
+}
+
+/// The holder query `$sql` bound for folded member `$member` (both dialects
+/// bind the same parameters).
+macro_rules! holder_query {
+    ($sql:expr, $member:expr) => {
+        sqlx::query_scalar::<_, i64>($sql)
+            .bind($member.member.id)
+            .bind($member.member.category_key)
+            .bind($member.path.as_str())
+            .bind($member.target_identity.as_str())
+            .bind($member.receipt_target.as_str())
+    };
+}
 
 fn advance_sql(field: PublishTimestampField) -> &'static str {
     match field {
@@ -208,9 +321,11 @@ impl PublishRecordRepository for PublishRecordRepo {
             retry_not_before,
             now,
         };
+        // Nothing in flight: the candidate set is cleared.
+        let update = UnverifiedWriteUpdate::Clear;
         match self.storage_pool() {
-            StoragePool::Sqlite(p) => sqlite_release_retryable_failure(p, release).await,
-            StoragePool::Postgres(p) => pg_release_retryable_failure(p, release).await,
+            StoragePool::Sqlite(p) => sqlite_release_retryable_failure(p, release, update).await,
+            StoragePool::Postgres(p) => pg_release_retryable_failure(p, release, update).await,
         }
     }
 
@@ -320,90 +435,75 @@ impl PublishRecordRepository for PublishRecordRepo {
         unverified_write: UnverifiedWriteUpdate<'_>,
         now: OffsetDateTime,
     ) -> Result<bool, StorageError> {
-        // `Keep` leaves the recorded write untouched; `Record` binds $8 / $9.
-        let (sql, recorded) = match unverified_write {
-            UnverifiedWriteUpdate::Keep => (RELEASE_DEFERRED_RETRY_SQL, None),
-            UnverifiedWriteUpdate::Record(blob) => (
-                RELEASE_DEFERRED_RETRY_RECORDING_SQL,
-                Some((
-                    blob.map(|blob| blob.path.as_str()),
-                    blob.map(|blob| blob.blob_sha.as_str()),
-                )),
-            ),
-        };
+        let (clear, remove) = update_binds(unverified_write);
         let affected = match self.storage_pool() {
-            StoragePool::Sqlite(p) => {
-                let mut query = sqlx::query(sql)
-                    .bind(error)
-                    .bind(kind)
-                    .bind(now)
-                    .bind(id)
-                    .bind(owner)
-                    .bind(state.as_str())
-                    // Rounded up like every SQLite deadline: never claimable early.
-                    .bind(retry_not_before.map(sqlite_stored_deadline));
-                if let Some((path, blob_sha)) = recorded {
-                    query = query.bind(path).bind(blob_sha);
-                }
-                query
-                    .execute(p)
-                    .await
-                    .map_err(StorageError::from)?
-                    .rows_affected()
-            }
-            StoragePool::Postgres(p) => {
-                let mut query = sqlx::query(sql)
-                    .bind(error)
-                    .bind(kind)
-                    .bind(now)
-                    .bind(id)
-                    .bind(owner)
-                    .bind(state.as_str())
-                    .bind(retry_not_before);
-                if let Some((path, blob_sha)) = recorded {
-                    query = query.bind(path).bind(blob_sha);
-                }
-                query
-                    .execute(p)
-                    .await
-                    .map_err(StorageError::from)?
-                    .rows_affected()
-            }
+            StoragePool::Sqlite(p) => sqlx::query(RELEASE_DEFERRED_RETRY_SQL)
+                .bind(error)
+                .bind(kind)
+                .bind(now)
+                .bind(id)
+                .bind(owner)
+                .bind(state.as_str())
+                // Rounded up like every SQLite deadline: never claimable early.
+                .bind(retry_not_before.map(sqlite_stored_deadline))
+                .bind(clear)
+                .bind(remove)
+                .execute(p)
+                .await
+                .map_err(StorageError::from)?
+                .rows_affected(),
+            StoragePool::Postgres(p) => sqlx::query(RELEASE_DEFERRED_RETRY_SQL)
+                .bind(error)
+                .bind(kind)
+                .bind(now)
+                .bind(id)
+                .bind(owner)
+                .bind(state.as_str())
+                .bind(retry_not_before)
+                .bind(clear)
+                .bind(remove)
+                .execute(p)
+                .await
+                .map_err(StorageError::from)?
+                .rows_affected(),
         };
         Ok(affected == 1)
     }
 
-    async fn record_remote_write(
+    async fn authorize_remote_write(
         &self,
-        id: i64,
         owner: &str,
-        state: PublishState,
-        error: &str,
-        kind: &str,
-        blob: Option<&RemoteBlob>,
-        check: Option<DestinationCheck<'_>>,
+        members: &[WriteAuthorization<'_>],
         now: OffsetDateTime,
-    ) -> Result<RecordedWrite, StorageError> {
-        let write = PendingWrite {
-            id,
-            owner,
-            state,
-            error,
-            kind,
-            blob,
-            now,
-        };
-        // The holder check needs the destination path, i.e. a recorded blob.
-        let check = check.zip(blob).map(|(check, blob)| FoldedCheck {
-            category_key: check.category_key,
-            path: blob.path.to_ascii_lowercase(),
-            target_identity: check.target_identity.to_ascii_lowercase(),
-            receipt_target: check.receipt_target.to_ascii_lowercase(),
-        });
-        match self.storage_pool() {
-            StoragePool::Sqlite(p) => sqlite_record_remote_write(p, &write, check.as_ref()).await,
-            StoragePool::Postgres(p) => pg_record_remote_write(p, &write, check.as_ref()).await,
+    ) -> Result<AuthorizeOutcome, StorageError> {
+        let members = fold_members(members)?;
+        if members.is_empty() {
+            return Ok(AuthorizeOutcome::Authorized);
         }
+        match self.storage_pool() {
+            StoragePool::Sqlite(p) => sqlite_authorize_remote_write(p, owner, &members, now).await,
+            StoragePool::Postgres(p) => pg_authorize_remote_write(p, owner, &members, now).await,
+        }
+    }
+
+    async fn find_remote_destination_holder(
+        &self,
+        member: &WriteAuthorization<'_>,
+    ) -> Result<Option<i64>, StorageError> {
+        let member = FoldedMember::new(*member);
+        match self.storage_pool() {
+            StoragePool::Sqlite(p) => {
+                holder_query!(FIND_REMOTE_DESTINATION_HOLDER_SQLITE_SQL, member)
+                    .fetch_optional(p)
+                    .await
+            }
+            StoragePool::Postgres(p) => {
+                holder_query!(FIND_REMOTE_DESTINATION_HOLDER_PG_SQL, member)
+                    .fetch_optional(p)
+                    .await
+            }
+        }
+        .map_err(StorageError::from)
     }
 
     async fn release_retryable_failure_keeping_mark(
@@ -426,24 +526,12 @@ impl PublishRecordRepository for PublishRecordRepo {
             retry_not_before,
             now,
         };
-        let (sql, recorded) = match unverified_write {
-            UnverifiedWriteUpdate::Keep => {
-                (RELEASE_PUBLISH_RETRYABLE_FAILURE_KEEPING_MARK_SQL, None)
-            }
-            UnverifiedWriteUpdate::Record(blob) => (
-                RELEASE_PUBLISH_RETRYABLE_FAILURE_KEEPING_MARK_RECORDING_SQL,
-                Some((
-                    blob.map(|blob| blob.path.as_str()),
-                    blob.map(|blob| blob.blob_sha.as_str()),
-                )),
-            ),
-        };
         match self.storage_pool() {
             StoragePool::Sqlite(p) => {
-                sqlite_release_retryable_failure_with(p, sql, release, recorded).await
+                sqlite_release_retryable_failure(p, release, unverified_write).await
             }
             StoragePool::Postgres(p) => {
-                pg_release_retryable_failure_with(p, sql, release, recorded).await
+                pg_release_retryable_failure(p, release, unverified_write).await
             }
         }
     }
@@ -461,6 +549,7 @@ impl PublishRecordRepository for PublishRecordRepo {
         if ids.is_empty() {
             return Ok(true);
         }
+        check_record_count(ids.len())?;
         // One statement: one snapshot for the whole set, so no takeover can
         // slip in between the rows of one check.
         let held = match self.storage_pool() {
@@ -514,16 +603,92 @@ impl PublishRecordRepository for PublishRecordRepo {
         owner: &str,
         error: &str,
         kind: &str,
+        unverified_write: UnverifiedWriteUpdate<'_>,
+        now: OffsetDateTime,
+    ) -> Result<bool, StorageError> {
+        let (clear, remove) = update_binds(unverified_write);
+        let affected = match self.storage_pool() {
+            StoragePool::Sqlite(p) => sqlx::query(RELEASE_PERMANENT_FAILURE_SQL)
+                .bind(error)
+                .bind(kind)
+                .bind(now)
+                .bind(id)
+                .bind(owner)
+                .bind(clear)
+                .bind(remove)
+                .execute(p)
+                .await
+                .map_err(StorageError::from)?
+                .rows_affected(),
+            StoragePool::Postgres(p) => sqlx::query(RELEASE_PERMANENT_FAILURE_SQL)
+                .bind(error)
+                .bind(kind)
+                .bind(now)
+                .bind(id)
+                .bind(owner)
+                .bind(clear)
+                .bind(remove)
+                .execute(p)
+                .await
+                .map_err(StorageError::from)?
+                .rows_affected(),
+        };
+        Ok(affected == 1)
+    }
+
+    async fn list_settle_candidates(
+        &self,
+        category_key: &str,
+        target_identity: &str,
+        report_date_from: &str,
+        limit: u32,
+    ) -> Result<Vec<SettleCandidate>, StorageError> {
+        match self.storage_pool() {
+            StoragePool::Sqlite(p) => {
+                sqlx::query_as::<_, SettleCandidate>(LIST_SETTLE_CANDIDATES_SQLITE_SQL)
+                    .bind(category_key)
+                    .bind(target_identity)
+                    .bind(report_date_from)
+                    .bind(i64::from(limit))
+                    .fetch_all(p)
+                    .await
+            }
+            StoragePool::Postgres(p) => {
+                sqlx::query_as::<_, SettleCandidate>(LIST_SETTLE_CANDIDATES_PG_SQL)
+                    .bind(category_key)
+                    .bind(target_identity)
+                    .bind(report_date_from)
+                    .bind(i64::from(limit))
+                    .fetch_all(p)
+                    .await
+            }
+        }
+        .map_err(StorageError::from)
+    }
+
+    async fn settle_found(
+        &self,
+        id: i64,
+        receipt: &PublishAdvanceExtras,
         now: OffsetDateTime,
     ) -> Result<bool, StorageError> {
         match self.storage_pool() {
-            StoragePool::Sqlite(p) => {
-                sqlite_release_permanent_failure(p, id, owner, error, kind, now).await
-            }
-            StoragePool::Postgres(p) => {
-                pg_release_permanent_failure(p, id, owner, error, kind, now).await
-            }
+            StoragePool::Sqlite(p) => sqlite_settle_found(p, id, receipt, now).await,
+            StoragePool::Postgres(p) => pg_settle_found(p, id, receipt, now).await,
         }
+    }
+
+    async fn settle_absent(&self, id: i64, now: OffsetDateTime) -> Result<bool, StorageError> {
+        self.guarded_settle_update(SETTLE_ABSENT_SQL, id, now).await
+    }
+
+    async fn touch_settle_attempt(
+        &self,
+        id: i64,
+        now: OffsetDateTime,
+    ) -> Result<bool, StorageError> {
+        self.guarded_settle_update(TOUCH_SETTLE_ATTEMPT_SQL, id, now)
+            .await
     }
 
     async fn reclaim_expired_leases(&self, now: OffsetDateTime) -> Result<u64, StorageError> {
@@ -585,6 +750,34 @@ impl PublishRecordRepository for PublishRecordRepo {
                 .await
             }
         }
+    }
+}
+
+impl PublishRecordRepo {
+    /// A settle UPDATE (`$1` = now, `$2` = id) guarded by failed + mark;
+    /// `true` iff it changed the record.
+    async fn guarded_settle_update(
+        &self,
+        sql: &'static str,
+        id: i64,
+        now: OffsetDateTime,
+    ) -> Result<bool, StorageError> {
+        let affected = match self.storage_pool() {
+            StoragePool::Sqlite(p) => sqlx::query(sql)
+                .bind(now)
+                .bind(id)
+                .execute(p)
+                .await
+                .map(|result| result.rows_affected()),
+            StoragePool::Postgres(p) => sqlx::query(sql)
+                .bind(now)
+                .bind(id)
+                .execute(p)
+                .await
+                .map(|result| result.rows_affected()),
+        }
+        .map_err(StorageError::from)?;
+        Ok(affected == 1)
     }
 }
 
@@ -667,151 +860,126 @@ struct RetryableRelease<'a> {
     now: OffsetDateTime,
 }
 
-/// Arguments of [`PublishRecordRepository::record_remote_write`].
-struct PendingWrite<'a> {
-    id: i64,
-    owner: &'a str,
-    state: PublishState,
-    error: &'a str,
-    kind: &'a str,
-    blob: Option<&'a RemoteBlob>,
-    now: OffsetDateTime,
-}
-
-/// The R5-5 destination check with its comparands folded to ASCII lower
-/// case (R5-8); `receipt_target` is also the PostgreSQL lock key (R5-7).
-struct FoldedCheck<'a> {
-    category_key: &'a str,
-    path: String,
-    target_identity: String,
-    receipt_target: String,
-}
-
-/// SQLite: the guarded UPDATE comes first and takes the database write lock
-/// (the freeze convention, ADR 0012 §2), so a concurrent record-and-check of
-/// the same destination waits for this transaction and then sees its record.
-async fn sqlite_record_remote_write(
+/// SQLite: the owner-guarded UPDATE over every member is the transaction's
+/// first statement and takes the database write lock (the freeze convention,
+/// ADR 0012 §2), so a concurrent authorisation of the same destination waits
+/// for this transaction and then sees its record.
+async fn sqlite_authorize_remote_write(
     pool: &SqlitePool,
-    write: &PendingWrite<'_>,
-    check: Option<&FoldedCheck<'_>>,
-) -> Result<RecordedWrite, StorageError> {
+    owner: &str,
+    members: &[FoldedMember<'_>],
+    now: OffsetDateTime,
+) -> Result<AuthorizeOutcome, StorageError> {
     let mut tx = pool.begin().await.map_err(StorageError::from)?;
-    let recorded = sqlx::query(MARK_REMOTE_WRITE_PENDING_SQL)
-        .bind(write.error)
-        .bind(write.kind)
-        .bind(write.blob.map(|blob| blob.path.as_str()))
-        .bind(write.blob.map(|blob| blob.blob_sha.as_str()))
-        .bind(write.now)
-        .bind(write.id)
-        .bind(write.owner)
-        .bind(write.state.as_str())
+    let mut owned = QueryBuilder::<Sqlite>::new(AUTHORIZE_OWNED_RECORDS_PREFIX_SQL);
+    owned
+        .push_bind(now)
+        .push(" WHERE lease_owner = ")
+        .push_bind(owner)
+        .push(" AND state = 'stored_local' AND id IN (");
+    {
+        let mut separated = owned.separated(", ");
+        for member in members {
+            separated.push_bind(member.member.id);
+        }
+    }
+    owned.push(")");
+    let held = owned
+        .build()
         .execute(&mut *tx)
         .await
         .map_err(StorageError::from)?
         .rows_affected();
-    if recorded != 1 {
+    if usize::try_from(held).ok() != Some(members.len()) {
         tx.rollback().await.map_err(StorageError::from)?;
-        return Ok(RecordedWrite::LeaseLost);
+        return Ok(AuthorizeOutcome::LeaseLost);
     }
-    if let Some(check) = check {
-        let holder = sqlx::query_scalar::<_, i64>(FIND_REMOTE_DESTINATION_HOLDER_SQLITE_SQL)
-            .bind(write.id)
-            .bind(check.category_key)
-            .bind(&check.path)
-            .bind(write.kind)
-            .bind(&check.target_identity)
-            .bind(&check.receipt_target)
+    for member in members {
+        let holder = holder_query!(FIND_REMOTE_DESTINATION_HOLDER_SQLITE_SQL, member)
             .fetch_optional(&mut *tx)
             .await
             .map_err(StorageError::from)?;
-        if let Some(holder) = holder {
+        if let Some(holder_id) = holder {
             tx.rollback().await.map_err(StorageError::from)?;
-            return Ok(RecordedWrite::HeldBy(holder));
+            return Ok(AuthorizeOutcome::HeldBy {
+                record_id: member.member.id,
+                holder_id,
+            });
+        }
+        let (stored_path, stored) =
+            sqlx::query_as::<_, (Option<String>, Option<String>)>(SELECT_CANDIDATES_SQL)
+                .bind(member.member.id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(StorageError::from)?;
+        let candidates =
+            match next_candidates(&member.member, stored_path.as_deref(), stored.as_deref())? {
+                Ok(candidates) => candidates,
+                Err(refused) => {
+                    tx.rollback().await.map_err(StorageError::from)?;
+                    return Ok(refused);
+                }
+            };
+        let recorded = sqlx::query(RECORD_AUTHORIZED_WRITE_SQL)
+            .bind(PENDING_WRITE_NOTE)
+            .bind(member.member.path)
+            .bind(candidates)
+            .bind(now)
+            .bind(member.member.id)
+            .bind(owner)
+            .execute(&mut *tx)
+            .await
+            .map_err(StorageError::from)?
+            .rows_affected();
+        if recorded != 1 {
+            tx.rollback().await.map_err(StorageError::from)?;
+            return Ok(AuthorizeOutcome::LeaseLost);
         }
     }
     tx.commit().await.map_err(StorageError::from)?;
-    Ok(RecordedWrite::Recorded)
+    Ok(AuthorizeOutcome::Authorized)
 }
 
-/// PostgreSQL: a row lock on this record serialises nothing, so the
-/// destination itself is locked (transaction-scoped advisory lock on its
-/// folded receipt). READ COMMITTED, set explicitly as in freeze, makes the
-/// holder query after the lock see whatever the previous holder committed.
-async fn pg_record_remote_write(
-    pool: &PgPool,
-    write: &PendingWrite<'_>,
-    check: Option<&FoldedCheck<'_>>,
-) -> Result<RecordedWrite, StorageError> {
+/// SQLite: the guarded record UPDATE first (it takes the write lock), then
+/// the snapshot's articles that are still `ready_for_publish`.
+async fn sqlite_settle_found(
+    pool: &SqlitePool,
+    id: i64,
+    receipt: &PublishAdvanceExtras,
+    now: OffsetDateTime,
+) -> Result<bool, StorageError> {
     let mut tx = pool.begin().await.map_err(StorageError::from)?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+    let settled = sqlx::query(SETTLE_FOUND_SQL)
+        .bind(now)
+        .bind(&receipt.local_path)
+        .bind(&receipt.remote_target)
+        .bind(&receipt.commit_sha)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(StorageError::from)?
+        .rows_affected();
+    if settled != 1 {
+        tx.rollback().await.map_err(StorageError::from)?;
+        return Ok(false);
+    }
+    sqlx::query(SETTLE_PROMOTE_ARTICLES_SQL)
+        .bind(now)
+        .bind(id)
         .execute(&mut *tx)
         .await
         .map_err(StorageError::from)?;
-    if let Some(check) = check {
-        sqlx::query(LOCK_REMOTE_DESTINATION_PG_SQL)
-            .bind(&check.receipt_target)
-            .execute(&mut *tx)
-            .await
-            .map_err(StorageError::from)?;
-    }
-    let recorded = sqlx::query(MARK_REMOTE_WRITE_PENDING_SQL)
-        .bind(write.error)
-        .bind(write.kind)
-        .bind(write.blob.map(|blob| blob.path.as_str()))
-        .bind(write.blob.map(|blob| blob.blob_sha.as_str()))
-        .bind(write.now)
-        .bind(write.id)
-        .bind(write.owner)
-        .bind(write.state.as_str())
-        .execute(&mut *tx)
-        .await
-        .map_err(StorageError::from)?
-        .rows_affected();
-    if recorded != 1 {
-        tx.rollback().await.map_err(StorageError::from)?;
-        return Ok(RecordedWrite::LeaseLost);
-    }
-    if let Some(check) = check {
-        let holder = sqlx::query_scalar::<_, i64>(FIND_REMOTE_DESTINATION_HOLDER_PG_SQL)
-            .bind(write.id)
-            .bind(check.category_key)
-            .bind(&check.path)
-            .bind(write.kind)
-            .bind(&check.target_identity)
-            .bind(&check.receipt_target)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(StorageError::from)?;
-        if let Some(holder) = holder {
-            tx.rollback().await.map_err(StorageError::from)?;
-            return Ok(RecordedWrite::HeldBy(holder));
-        }
-    }
     tx.commit().await.map_err(StorageError::from)?;
-    Ok(RecordedWrite::Recorded)
+    Ok(true)
 }
 
 async fn sqlite_release_retryable_failure(
     pool: &SqlitePool,
     release: RetryableRelease<'_>,
+    update: UnverifiedWriteUpdate<'_>,
 ) -> Result<ReleaseFailureOutcome, StorageError> {
-    sqlite_release_retryable_failure_with(
-        pool,
-        RELEASE_PUBLISH_RETRYABLE_FAILURE_SQL,
-        release,
-        None,
-    )
-    .await
-}
-
-/// The retryable release with `sql` (clearing or keeping the recorded write).
-async fn sqlite_release_retryable_failure_with(
-    pool: &SqlitePool,
-    sql: &'static str,
-    release: RetryableRelease<'_>,
-    recorded: Option<(Option<&str>, Option<&str>)>,
-) -> Result<ReleaseFailureOutcome, StorageError> {
-    let mut query = sqlx::query_scalar::<_, String>(sql)
+    let (clear, remove) = update_binds(update);
+    let state = sqlx::query_scalar::<_, String>(RELEASE_PUBLISH_RETRYABLE_FAILURE_SQL)
         .bind(i64::from(release.max_attempts))
         .bind(release.error)
         .bind(release.kind)
@@ -820,11 +988,9 @@ async fn sqlite_release_retryable_failure_with(
         .bind(release.owner)
         // Written rounded up to a whole millisecond and compared by
         // julianday against a rounded-down now: never claimable early.
-        .bind(release.retry_not_before.map(sqlite_stored_deadline));
-    if let Some((path, blob_sha)) = recorded {
-        query = query.bind(path).bind(blob_sha);
-    }
-    let state = query
+        .bind(release.retry_not_before.map(sqlite_stored_deadline))
+        .bind(clear)
+        .bind(remove)
         .fetch_optional(pool)
         .await
         .map_err(StorageError::from)?;
@@ -832,26 +998,6 @@ async fn sqlite_release_retryable_failure_with(
         released: state.is_some(),
         exhausted: state.as_deref() == Some("failed"),
     })
-}
-
-async fn sqlite_release_permanent_failure(
-    pool: &SqlitePool,
-    id: i64,
-    owner: &str,
-    error: &str,
-    kind: &str,
-    now: OffsetDateTime,
-) -> Result<bool, StorageError> {
-    let result = sqlx::query(RELEASE_PERMANENT_FAILURE_SQL)
-        .bind(error)
-        .bind(kind)
-        .bind(now)
-        .bind(id)
-        .bind(owner)
-        .execute(pool)
-        .await
-        .map_err(StorageError::from)?;
-    Ok(result.rows_affected() == 1)
 }
 
 async fn sqlite_reclaim_expired_leases(
@@ -930,7 +1076,7 @@ async fn sqlite_claim_by_ids(
     }
     builder
         .push(" RETURNING id, idempotency_key, category_key, report_date, target_timezone, ")
-        .push("render_version, selection_policy_version, state, remote_target, attempt_count, rendered_at, last_error_kind, unverified_write_path, unverified_write_blob_sha");
+        .push("render_version, selection_policy_version, state, remote_target, attempt_count, rendered_at, last_error_kind, unverified_write_path, unverified_write_blob_shas");
 
     builder
         .build_query_as::<ClaimedPublishRecord>()
@@ -1061,30 +1207,19 @@ async fn pg_release_advance(
 async fn pg_release_retryable_failure(
     pool: &PgPool,
     release: RetryableRelease<'_>,
+    update: UnverifiedWriteUpdate<'_>,
 ) -> Result<ReleaseFailureOutcome, StorageError> {
-    pg_release_retryable_failure_with(pool, RELEASE_PUBLISH_RETRYABLE_FAILURE_SQL, release, None)
-        .await
-}
-
-/// The retryable release with `sql` (clearing or keeping the recorded write).
-async fn pg_release_retryable_failure_with(
-    pool: &PgPool,
-    sql: &'static str,
-    release: RetryableRelease<'_>,
-    recorded: Option<(Option<&str>, Option<&str>)>,
-) -> Result<ReleaseFailureOutcome, StorageError> {
-    let mut query = sqlx::query_scalar::<_, String>(sql)
+    let (clear, remove) = update_binds(update);
+    let state = sqlx::query_scalar::<_, String>(RELEASE_PUBLISH_RETRYABLE_FAILURE_SQL)
         .bind(i64::from(release.max_attempts))
         .bind(release.error)
         .bind(release.kind)
         .bind(release.now)
         .bind(release.id)
         .bind(release.owner)
-        .bind(release.retry_not_before);
-    if let Some((path, blob_sha)) = recorded {
-        query = query.bind(path).bind(blob_sha);
-    }
-    let state = query
+        .bind(release.retry_not_before)
+        .bind(clear)
+        .bind(remove)
         .fetch_optional(pool)
         .await
         .map_err(StorageError::from)?;
@@ -1094,24 +1229,144 @@ async fn pg_release_retryable_failure_with(
     })
 }
 
-async fn pg_release_permanent_failure(
+/// PostgreSQL: a row lock on the members serialises nothing between two
+/// records, so each destination itself is locked (transaction-scoped
+/// advisory locks on the folded receipts, taken in sorted order so two
+/// batches never deadlock). READ COMMITTED, set explicitly as in freeze,
+/// makes the holder query after the locks see whatever the previous holder
+/// committed. The owner-guarded UPDATE then locks the member rows.
+async fn pg_authorize_remote_write(
     pool: &PgPool,
-    id: i64,
     owner: &str,
-    error: &str,
-    kind: &str,
+    members: &[FoldedMember<'_>],
     now: OffsetDateTime,
-) -> Result<bool, StorageError> {
-    let result = sqlx::query(RELEASE_PERMANENT_FAILURE_SQL)
-        .bind(error)
-        .bind(kind)
-        .bind(now)
-        .bind(id)
-        .bind(owner)
-        .execute(pool)
+) -> Result<AuthorizeOutcome, StorageError> {
+    let mut tx = pool.begin().await.map_err(StorageError::from)?;
+    sqlx::query(SET_READ_COMMITTED_PG_SQL)
+        .execute(&mut *tx)
         .await
         .map_err(StorageError::from)?;
-    Ok(result.rows_affected() == 1)
+    let destinations = members
+        .iter()
+        .map(|member| member.receipt_target.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    for destination in destinations {
+        sqlx::query(LOCK_REMOTE_DESTINATION_PG_SQL)
+            .bind(destination)
+            .execute(&mut *tx)
+            .await
+            .map_err(StorageError::from)?;
+    }
+    let mut owned = QueryBuilder::<Postgres>::new(AUTHORIZE_OWNED_RECORDS_PREFIX_SQL);
+    owned
+        .push_bind(now)
+        .push(" WHERE lease_owner = ")
+        .push_bind(owner)
+        .push(" AND state = 'stored_local' AND id IN (");
+    {
+        let mut separated = owned.separated(", ");
+        for member in members {
+            separated.push_bind(member.member.id);
+        }
+    }
+    owned.push(")");
+    let held = owned
+        .build()
+        .execute(&mut *tx)
+        .await
+        .map_err(StorageError::from)?
+        .rows_affected();
+    if usize::try_from(held).ok() != Some(members.len()) {
+        tx.rollback().await.map_err(StorageError::from)?;
+        return Ok(AuthorizeOutcome::LeaseLost);
+    }
+    for member in members {
+        let holder = holder_query!(FIND_REMOTE_DESTINATION_HOLDER_PG_SQL, member)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(StorageError::from)?;
+        if let Some(holder_id) = holder {
+            tx.rollback().await.map_err(StorageError::from)?;
+            return Ok(AuthorizeOutcome::HeldBy {
+                record_id: member.member.id,
+                holder_id,
+            });
+        }
+        let (stored_path, stored) =
+            sqlx::query_as::<_, (Option<String>, Option<String>)>(SELECT_CANDIDATES_SQL)
+                .bind(member.member.id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(StorageError::from)?;
+        let candidates =
+            match next_candidates(&member.member, stored_path.as_deref(), stored.as_deref())? {
+                Ok(candidates) => candidates,
+                Err(refused) => {
+                    tx.rollback().await.map_err(StorageError::from)?;
+                    return Ok(refused);
+                }
+            };
+        let recorded = sqlx::query(RECORD_AUTHORIZED_WRITE_SQL)
+            .bind(PENDING_WRITE_NOTE)
+            .bind(member.member.path)
+            .bind(candidates)
+            .bind(now)
+            .bind(member.member.id)
+            .bind(owner)
+            .execute(&mut *tx)
+            .await
+            .map_err(StorageError::from)?
+            .rows_affected();
+        if recorded != 1 {
+            tx.rollback().await.map_err(StorageError::from)?;
+            return Ok(AuthorizeOutcome::LeaseLost);
+        }
+    }
+    tx.commit().await.map_err(StorageError::from)?;
+    Ok(AuthorizeOutcome::Authorized)
+}
+
+/// PostgreSQL: READ COMMITTED as in freeze; the guarded record UPDATE, then
+/// the snapshot's articles locked in id order (the freeze order) and the
+/// ones still `ready_for_publish` promoted.
+async fn pg_settle_found(
+    pool: &PgPool,
+    id: i64,
+    receipt: &PublishAdvanceExtras,
+    now: OffsetDateTime,
+) -> Result<bool, StorageError> {
+    let mut tx = pool.begin().await.map_err(StorageError::from)?;
+    sqlx::query(SET_READ_COMMITTED_PG_SQL)
+        .execute(&mut *tx)
+        .await
+        .map_err(StorageError::from)?;
+    let settled = sqlx::query(SETTLE_FOUND_SQL)
+        .bind(now)
+        .bind(&receipt.local_path)
+        .bind(&receipt.remote_target)
+        .bind(&receipt.commit_sha)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(StorageError::from)?
+        .rows_affected();
+    if settled != 1 {
+        tx.rollback().await.map_err(StorageError::from)?;
+        return Ok(false);
+    }
+    sqlx::query(SETTLE_LOCK_ARTICLES_PG_SQL)
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(StorageError::from)?;
+    sqlx::query(SETTLE_PROMOTE_ARTICLES_SQL)
+        .bind(now)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(StorageError::from)?;
+    tx.commit().await.map_err(StorageError::from)?;
+    Ok(true)
 }
 
 async fn pg_reclaim_expired_leases(
@@ -1181,7 +1436,7 @@ async fn pg_claim_by_ids(
     builder
         .push(" ORDER BY id FOR UPDATE SKIP LOCKED)")
         .push(" RETURNING id, idempotency_key, category_key, report_date, target_timezone, ")
-        .push("render_version, selection_policy_version, state, remote_target, attempt_count, rendered_at, last_error_kind, unverified_write_path, unverified_write_blob_sha");
+        .push("render_version, selection_policy_version, state, remote_target, attempt_count, rendered_at, last_error_kind, unverified_write_path, unverified_write_blob_shas");
 
     builder
         .build_query_as::<ClaimedPublishRecord>()

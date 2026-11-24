@@ -112,9 +112,11 @@ pub use publish_item::{
     PublishItemRepo, PublishItemRepository, SnapshotOwnershipConflict,
 };
 pub use publish_record::{
-    ClaimedPublishRecord, DestinationCheck, NewPublishRecord, PublishAdvanceExtras, PublishRecord,
-    PublishRecordRepo, PublishRecordRepository, PublishState, PublishTimestampField, RecordedWrite,
-    TerminalAdvanceOutcome, TerminalAdvanceStatus, UnverifiedWriteUpdate,
+    AuthorizeOutcome, ClaimedPublishRecord, MAX_RECORDS_PER_WRITE_CHECK, MAX_UNVERIFIED_CANDIDATES,
+    NewPublishRecord, PENDING_WRITE_NOTE, PublishAdvanceExtras, PublishRecord, PublishRecordRepo,
+    PublishRecordRepository, PublishState, PublishTimestampField, REMOTE_WRITE_ABSENT_KIND,
+    SettleCandidate, TerminalAdvanceOutcome, TerminalAdvanceStatus, UNVERIFIED_WRITE_MARK_KIND,
+    UnverifiedWriteUpdate, WriteAuthorization,
 };
 pub use raw_artifact::{NewRawArtifact, RawArtifactRepo, RawArtifactRepository};
 pub use reindex_job::{
