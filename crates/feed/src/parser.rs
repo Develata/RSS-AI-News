@@ -6,14 +6,31 @@ use rss_ai_news_domain::dto::feed::FeedEntryMeta;
 use rss_ai_news_domain::state::FeedKind;
 use time::OffsetDateTime;
 
+use crate::charset::{TransportCharset, xml_input};
 use crate::error::FeedError;
 
+/// [`parse_feed_with_charset`] without a transport charset (BOM, then the XML
+/// declaration, else UTF-8).
 pub fn parse_feed(bytes: &[u8], feed_kind: FeedKind) -> Result<Vec<FeedEntryMeta>, FeedError> {
+    parse_feed_with_charset(bytes, feed_kind, None)
+}
+
+/// Parse a feed body. `charset` is the response's `Content-Type` charset
+/// ([`TransportCharset::from_content_type`]); the document's encoding follows
+/// RFC 7303 §3.2: BOM, then `charset`, then the XML declaration, else UTF-8
+/// (DR-S5, see [`crate::charset`]).
+pub fn parse_feed_with_charset(
+    bytes: &[u8],
+    feed_kind: FeedKind,
+    charset: Option<TransportCharset>,
+) -> Result<Vec<FeedEntryMeta>, FeedError> {
     let _ = feed_kind;
-    let feed =
-        feed_rs::parser::parse(Cursor::new(bytes)).map_err(|error| FeedError::ParseFailed {
+    let input = xml_input(bytes, charset);
+    let feed = feed_rs::parser::parse(Cursor::new(input.as_ref())).map_err(|error| {
+        FeedError::ParseFailed {
             reason: error.to_string(),
-        })?;
+        }
+    })?;
 
     let mut entries = Vec::with_capacity(feed.entries.len());
     for entry in feed.entries {

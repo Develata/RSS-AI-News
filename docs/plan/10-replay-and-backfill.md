@@ -99,7 +99,7 @@ rss-ai-news replay --kind feed   --id 678
 
 | kind | 解析路径 | 输出 |
 |---|---|---|
-| `feed` | `rss_ai_news_feed::parse_feed(bytes, FeedKind::Rss)` | `parsed = { "entry_count": N, "entries": [{ "uid", "title", "link" }, …] }`（前 5 条，`REPLAY_FEED_SAMPLE_LIMIT`） |
+| `feed` | `rss_ai_news_feed::parse_feed_with_charset(bytes, FeedKind::Rss, charset)`，`charset` 读自 artifact 的 `content_encoding`（见下） | `parsed = { "entry_count": N, "entries": [{ "uid", "title", "link" }, …] }`（前 5 条，`REPLAY_FEED_SAMPLE_LIMIT`） |
 | `html` | 线上同一条策略链：`extractor.strategy_order` 启用的 HTML 策略（当前只有 Readability），由 `context_factory::configured_html_strategies` 为 extract 与 replay 共同构造；base URI 见下 | 抽取出的 title / word_count / content_quality / body_preview，以及所用 `base_uri` |
 | `ai` | `rss_ai_news_ai::parse_response(raw)` | 解析后的 `ParsedResponse`（含 schema 校验） |
 
@@ -123,6 +123,12 @@ replay 因此不换用别的策略解析，而是在读取任何 artifact 之前
 不保存响应的 Content-Type，所以 replay 只能按 BOM → `<meta charset>` / http-equiv 预扫描 → UTF-8 判定；只在 HTTP 头里声明
 charset 的非 UTF-8 页面在 replay 中可能解码失败或与线上不同（已知限制）。锁定测试：
 `flows::replay::tests::html_replay_decodes_a_meta_declared_gbk_page`（meta 声明 GBK 的页面标题解码为中文）。
+
+`feed` 的字符集（DR-S5，2026-11-24）：ingest 把响应 `Content-Type` 里识别出的 charset 记在 `raw_artifacts.content_encoding`
+（`charset=<规范名>`，例如 `charset=GBK`），replay 用它按与线上相同的 RFC 7303 先后（BOM → 该 charset → XML 声明 → UTF-8）
+解码留档字节。没有可用 header charset 的 payload 与 DR-S5 之前写入的 artifact 是旧值 `utf-8`，不当作 charset，replay 按
+BOM → 声明 → UTF-8，与当时线上一致（只在 header 里声明 charset 的旧 artifact 仍可能与线上不同）。锁定测试：
+`flows::replay::tests::feed_replay_decodes_by_the_recorded_transport_charset`。
 
 `html` 的标题回退（R3-18）：策略在页面没有标题时用 `task.title_raw`。有对应 feed entry 时 replay 传该 entry 的
 `title_raw`（线上抽取传的就是它），否则传占位 `(replay)`（`REPLAY_PLACEHOLDER_TITLE`）；只读 projection 一并返回该列。

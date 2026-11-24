@@ -114,6 +114,29 @@ retryable 错误：超时、5xx、429（限流，`error_kind = http_429`）、�
 `text/html` / `application/xhtml+xml`；无 alternate 时取第一个 HTML 链接，再退回第一个链接。
 测试 `atom_prefers_alternate_link_over_self_and_enclosure`、`atom_alternate_rel_iri_counts_as_alternate`。
 
+### 4.1a 字符集（DR-S5，2026-11-24）
+
+fetcher 把响应 `Content-Type` 原样放进 `RawFeedFetch.content_type`；ingest 与 `FeedFetcher::fetch` 调
+`parse_feed_with_charset(bytes, kind, raw.transport_charset())`。文档编码按 RFC 7303 §3.2 的先后：
+**BOM → `Content-Type` 的 `charset` → XML 声明 `<?xml … encoding="…"?>` → UTF-8**。feed-rs / quick-xml 只认 BOM 与声明
+（且让声明覆盖 BOM），所以 `crates/feed/src/charset.rs` 先自己处理前两项：按 BOM、否则按 header charset 把整篇严格解码成
+UTF-8，并把声明里写的其它编码改写成 `UTF-8`（否则 quick-xml 会把已转好的文本按声明再解一次）；后两项照旧交给 quick-xml。
+
+- header charset 由 `TransportCharset::from_content_type` 解析（与 HTML 共用 `rss_ai_news_domain::media_type::charset_param`），
+  只认 encoding_rs 知道的标签，WHATWG "replacement" 编码不用；未知标签忽略。
+- 严格解码：BOM 或 header 指定的编码解不干净（有非法序列）时原字节交给 parser，由声明 / UTF-8 决定。所以服务器默认的
+  `charset=utf-8` 盖在一篇声明了 `encoding="GBK"` 的 GBK 正文上时仍按声明解析，与此前相同。
+- 已知取舍：header charset 能完整解码正文时以它为准，即使声明写的是别的编码。windows-1252 / ISO-8859-1 这类单字节编码
+  任何字节都能解码，若服务器对 UTF-8 正文错误地声明 `charset=ISO-8859-1`，按 RFC 会得到乱码，而此前按声明能读对。
+- replay：ingest 写 `feed_payload` artifact 时把识别出的 charset 记在 `raw_artifacts.content_encoding`
+  （`charset=<规范名>`，例如 `charset=GBK`；没有可用 header charset 时仍写旧值 `utf-8`），`replay --kind feed` 读回后同样解码，
+  见 [./10-replay-and-backfill.md](./10-replay-and-backfill.md) §4。旧 artifact 的 `utf-8` 不当作 charset。
+
+测试：`crates/feed/tests/charset_tests.rs`（GBK fixture `fixtures/rss_2.0_gbk_no_declaration.xml` 由 `iconv` 生成，无 BOM、无声明；
+header 胜过冲突声明、BOM 胜过 header、header 解不开时退回声明、wiremock 端到端）、
+`crates/runtime/tests/ingest_tests.rs::gbk_feed_decodes_by_the_response_charset_and_records_it`、
+`flows::replay::tests::feed_replay_decodes_by_the_recorded_transport_charset`。
+
 ### 4.2 FeedEntryMeta 规范化
 
 所有 parser 输出统一的 `FeedEntryMeta` DTO（见 `crates/domain/src/dto/`）：

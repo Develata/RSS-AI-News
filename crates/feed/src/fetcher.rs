@@ -2,13 +2,15 @@
 
 use async_trait::async_trait;
 use reqwest::header::{
-    ACCEPT, ETAG, HeaderMap, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, USER_AGENT,
+    ACCEPT, CONTENT_TYPE, ETAG, HeaderMap, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED,
+    USER_AGENT,
 };
 use reqwest::{Client, StatusCode, Url};
 use rss_ai_news_domain::dto::feed::{FeedFetchRequest, FeedFetchResponse};
 
+use crate::charset::TransportCharset;
 use crate::error::FeedError;
-use crate::parser::parse_feed;
+use crate::parser::parse_feed_with_charset;
 
 const USER_AGENT_VALUE: &str = "rss-ai-news/0.1 (+https://github.com/Develata/RSS-AI-News)";
 const ACCEPT_VALUE: &str = "application/rss+xml, application/atom+xml, application/feed+json, application/xml;q=0.9, */*;q=0.5";
@@ -27,6 +29,18 @@ pub struct RawFeedFetch {
     pub last_modified: Option<String>,
     pub not_modified: bool,
     pub raw_payload_bytes: Option<Vec<u8>>,
+    /// The response's `Content-Type` header (DR-S5): its `charset` decides
+    /// the document encoding after a BOM and before the XML declaration.
+    pub content_type: Option<String>,
+}
+
+impl RawFeedFetch {
+    /// The transport charset of this response, if it declared a known one.
+    pub fn transport_charset(&self) -> Option<TransportCharset> {
+        self.content_type
+            .as_deref()
+            .and_then(TransportCharset::from_content_type)
+    }
 }
 
 #[async_trait]
@@ -42,7 +56,9 @@ pub trait FeedFetcher: Send + Sync {
         let raw = self.fetch_raw(request).await?;
         let entries = match (raw.not_modified, raw.raw_payload_bytes.as_deref()) {
             (true, _) | (_, None) => Vec::new(),
-            (false, Some(body)) => parse_feed(body, request.feed_kind)?,
+            (false, Some(body)) => {
+                parse_feed_with_charset(body, request.feed_kind, raw.transport_charset())?
+            }
         };
         Ok(FeedFetchResponse {
             source_id: raw.source_id,
@@ -117,6 +133,7 @@ impl FeedFetcher for ReqwestFeedFetcher {
         let status = response.status();
         let etag = header_to_string(response.headers(), ETAG);
         let last_modified = header_to_string(response.headers(), LAST_MODIFIED);
+        let content_type = header_to_string(response.headers(), CONTENT_TYPE);
 
         if status == StatusCode::NOT_MODIFIED {
             return Ok(RawFeedFetch {
@@ -126,6 +143,7 @@ impl FeedFetcher for ReqwestFeedFetcher {
                 last_modified,
                 not_modified: true,
                 raw_payload_bytes: None,
+                content_type,
             });
         }
 
@@ -144,6 +162,7 @@ impl FeedFetcher for ReqwestFeedFetcher {
             last_modified,
             not_modified: false,
             raw_payload_bytes: Some(body),
+            content_type,
         })
     }
 }

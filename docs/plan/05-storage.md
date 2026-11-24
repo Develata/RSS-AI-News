@@ -356,6 +356,9 @@ sha 前 12 位）。仅该 kind 开放 superseded → active 复活（回滚 A�
 
 写入由 `runtime/src/artifact.rs::ArtifactWriter` 完成。retention policy 控制写入时机与生命周期，详见 [./10-replay-and-backfill.md](./10-replay-and-backfill.md)。
 
+`content_encoding`：一律写 `utf-8`，例外是响应声明了可识别 charset 的 `feed_payload`，写 `charset=<规范名>`
+（如 `charset=GBK`，DR-S5），供 `replay --kind feed` 按线上同样的字符集解码；读取方只把 `charset=` 前缀的值当作 charset。
+
 ## 10. run_events
 
 跨表 append-only 事件流。stage / target 维度聚合关键事件：
