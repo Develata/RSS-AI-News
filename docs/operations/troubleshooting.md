@@ -164,15 +164,32 @@ WHERE target_kind = 'article' AND target_id = ?;
    的 `volumes` 找到挂到 `/app/crontab` 的宿主文件（scheduler 还在运行时也可
    `docker exec rss-ai-news-scheduler sh -c 'cat "${RSS_CRONTAB_FILE:-/app/crontab}"'`），逐行核对推送行：配置了多个分类时
    必须是 `publish-all`；只发一个分类时写 `--category <KEY> publish`。裸 `publish` 在多分类配置下 exit 1，当天不会发出报告。
-   `grep -nE '[[:space:]]publish([[:space:]]|$)' <宿主 crontab>` 列出要核对的行（`publish-all` 不会命中），命中的每一行都必须带
-   `--category <KEY>`。每个任务只能写在一行（cron 不支持反斜杠续行）。
+   `grep -nE '(^|[^[:alnum:]_-])publish([^[:alnum:]_-]|$)' <宿主 crontab>` 列出要核对的行：`publish-all` 不命中，`sh -c '… publish'`、
+   `publish>>log`、`publish;` 都会命中；日志文件名之类同名片段也可能命中，逐行看即可。命中的推送行都必须带 `--category <KEY>`。每个任务只能写在一行（cron 不支持反斜杠续行）。
 3. 有活动 reindex job 时先决定：用旧版二进制把它跑完，或准备升级后用新二进制 `reindex --abort <id>` 中止
    （有待应用迁移时新二进制不能续跑它）
 4. 停 scheduler 并排空：确认没有 job 还在跑；同时停宿主 cron / systemd timer 和所有手工 writer（手工 `run`、`backfill` 等）
 5. **备份数据库**（回滚只能靠它）：SQLite 在写者全部停止后复制库文件，连同同目录的 `-wal` / `-shm`（存在时）；PostgreSQL 用
    `pg_dump`（例如 `pg_dump --format=custom --file=rss-ai-news-pre-<version>.dump "$DATABASE_URL"`）。确认备份文件非空再继续
-6. 预检：用新镜像跑 `migrate check`。预期 exit 1 且是 `migrate_check_pending`（列出本次要应用的版本，核对与发布说明一致）；
-   若是 `migrate_check_drift`（checksum 不同 / 有本镜像不认识的版本）立即停下排查，不要 `migrate run`
+6. 预检：用新镜像跑 `migrate check`，按结果分三种：
+   - exit 0：没有待应用迁移（例如本版不含新迁移），跳过第 7 步的 `migrate run`；
+   - exit 1 且错误种类为 `migrate_check_pending`：消息列出本次要应用的版本，与发布说明核对一致后继续；
+   - 其它（`migrate_check_drift`：checksum 不同或有本镜像不认识的版本；或连不上库等）：停下排查，不要 `migrate run`。
+
+   这一步可能正常地非零退出，所以脚本里要用 `if` 包住，并加全局 flag `--output-format json`（写在 `migrate` 之前）读
+   `errors[0].kind`，例如：
+
+   ```sh
+   if out=$(docker compose -f docker-compose.scheduler.yml run --rm --no-deps --entrypoint /usr/local/bin/rss-ai-news \
+       rss-ai-news-scheduler --config-dir /app/configs --output-format json migrate check); then
+       echo "no pending migration"
+   else
+       case "$out" in
+           *'"kind":"migrate_check_pending"'*) echo "pending: continue with migrate run" ;;
+           *) echo "$out" >&2; exit 1 ;;
+       esac
+   fi
+   ```
 7. 只跑**一次**显式 `migrate run`（单进程）。SQLite 上 sqlx 0.9.1 的迁移锁是空操作，两个新版进程同时从旧 schema 启动会重做
    同一迁移（从 0007 升级时报 `duplicate column name: stage_attempt_count`）；旧版进程遇到新迁移则因未知版本失败。
    之后 `migrate check` 应 exit 0；若仍报活动 reindex job，只能用新二进制 `reindex --abort <id>` 中止后再迁移

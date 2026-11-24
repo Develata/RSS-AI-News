@@ -160,8 +160,8 @@ docker run --rm --env-file .env \
    的 `volumes` 找到挂到 `/app/crontab` 的宿主文件（scheduler 还在运行时也可
    `docker exec rss-ai-news-scheduler sh -c 'cat "${RSS_CRONTAB_FILE:-/app/crontab}"'`），逐行核对推送行：配置了多个分类时
    必须是 `publish-all`；只发一个分类时写 `--category <KEY> publish`。裸 `publish` 在多分类配置下 exit 1，当天不会发出报告。
-   `grep -nE '[[:space:]]publish([[:space:]]|$)' <宿主 crontab>` 列出要核对的行（`publish-all` 不会命中），命中的每一行都必须带
-   `--category <KEY>`。每个任务只能写在一行（cron 不支持反斜杠续行）。
+   `grep -nE '(^|[^[:alnum:]_-])publish([^[:alnum:]_-]|$)' <宿主 crontab>` 列出要核对的行：`publish-all` 不命中，`sh -c '… publish'`、
+   `publish>>log`、`publish;` 都会命中；日志文件名之类同名片段也可能命中，逐行看即可。命中的推送行都必须带 `--category <KEY>`。每个任务只能写在一行（cron 不支持反斜杠续行）。
 3. **先处理活动 reindex job**。有 `pending` / `running` 的 reindex job（查
    `SELECT id, target, state FROM reindex_jobs WHERE state IN ('pending', 'running')`）时，要么现在用**旧版**二进制把它跑完，
    要么接受中止：升级后有待应用迁移，新二进制不能续跑它，只能 `reindex --abort <id>`。
