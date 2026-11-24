@@ -1108,6 +1108,17 @@ impl PublishRecordRepository for UnrecordedReceipts {
             .list_settle_candidates(category_key, target_identity, report_date_from, limit)
             .await
     }
+    async fn list_settle_skipped(
+        &self,
+        category_key: &str,
+        target_identity: &str,
+        report_date_from: &str,
+        limit: u32,
+    ) -> Result<Vec<SettleCandidate>, StorageError> {
+        self.inner
+            .list_settle_skipped(category_key, target_identity, report_date_from, limit)
+            .await
+    }
     async fn settle_found(
         &self,
         id: i64,
@@ -3371,7 +3382,7 @@ async fn pending_record(pool: &SqlitePool, like: i64) -> i64 {
          selection_policy_version, 'pending', 'owner/repo:main' \
          FROM publish_records WHERE id = ? RETURNING id",
     )
-    .bind(format!("{}-next", today()))
+    .bind(today())
     .bind(like)
     .fetch_one(pool)
     .await
@@ -3646,8 +3657,9 @@ async fn settle_error_touches_the_record_and_others_get_their_turn() {
 }
 
 /// B1: a failed-unknown record initialised for another destination is not
-/// settled by this target (it keeps its articles until an operator decides),
-/// and nothing is looked up for it.
+/// settled by this target (it keeps its articles until an operator decides):
+/// nothing is looked up or written for it, and the event says it was skipped
+/// and why.
 #[tokio::test]
 async fn settle_skips_a_record_of_another_target_identity() {
     let (_dir, pool) = make_test_pool().await;
@@ -3677,7 +3689,119 @@ async fn settle_skips_a_record_of_another_target_identity() {
         .unwrap();
     assert_eq!(after, before, "not touched");
     assert!(target.lookups().is_empty());
+    let events = settle_events(&pool).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["outcome"], "skipped");
+    assert!(
+        events[0]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("other/repo:main")),
+        "{}",
+        events[0]
+    );
+}
+
+/// B1 / A4: a failed-unknown record older than the selection window plus a
+/// day is outside the settle: not looked up, not touched, not reported (it
+/// holds no article a freeze could still select).
+#[tokio::test]
+async fn settle_leaves_records_before_the_window_alone() {
+    let (_dir, pool) = make_test_pool().await;
+    let id = seed_stored_local(&pool).await;
+    make_failed_unknown(&pool, id, Some("dest/ai.md"), Some("a1")).await;
+    sqlx::query("UPDATE publish_records SET report_date = '2026-04-28' WHERE id = ?")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let target = SettleTarget::new(vec!["dest/ai.md"], vec![]);
+
+    flow_for(&pool, target.clone(), None, 3, 30)
+        .freeze(settle_freeze_opts())
+        .await;
+
+    assert!(target.lookups().is_empty());
+    assert_eq!(settled_row(&pool, id).await.1.as_deref(), Some(UNVERIFIED));
     assert!(settle_events(&pool).await.is_empty());
+}
+
+/// `owner/repo:main`; its candidate lookups never return.
+struct HangingLookups;
+
+#[async_trait]
+impl PublishTarget for HangingLookups {
+    async fn publish(&self, _report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
+        std::future::pending().await
+    }
+
+    fn target_identity(&self) -> Option<String> {
+        Some("owner/repo:main".to_string())
+    }
+
+    async fn find_remote_blobs(
+        &self,
+        _path: &str,
+        _candidates: &[String],
+    ) -> Result<Option<(PublishedArtifact, String)>, PublishError> {
+        std::future::pending().await
+    }
+}
+
+/// B1: the settle's lookups run within the remote budget of the publish
+/// lease. A lookup that never returns is cut off (the record left unsettled,
+/// touched), the records after it are skipped untouched, and the freeze goes
+/// on.
+#[tokio::test]
+async fn settle_is_bounded_by_the_lease_budget() {
+    let (_dir, pool) = make_test_pool().await;
+    let first = seed_stored_local(&pool).await;
+    let second = seed_stored_local(&pool).await;
+    for (id, at) in [(first, 1_000_000), (second, 2_000_000)] {
+        make_failed_unknown(&pool, id, Some("dest/ai.md"), Some("a1")).await;
+        sqlx::query("UPDATE publish_records SET updated_at = ? WHERE id = ?")
+            .bind(OffsetDateTime::from_unix_timestamp(at).unwrap())
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let flow = flow_for(&pool, Arc::new(HangingLookups), None, 3, 1);
+
+    let frozen = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        flow.freeze(settle_freeze_opts()),
+    )
+    .await
+    .expect("the settle is bounded by the lease");
+
+    assert_eq!(
+        frozen.status,
+        rss_ai_news_runtime::PublishFreezeStatus::NothingToClaim
+    );
+    let updated = |id: i64| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, OffsetDateTime>(
+                "SELECT updated_at FROM publish_records WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .unix_timestamp()
+        }
+    };
+    assert!(
+        updated(first).await > 2_000_000,
+        "the cut-off one is touched"
+    );
+    assert_eq!(updated(second).await, 2_000_000, "the skipped one is not");
+    let events = settle_events(&pool).await;
+    let outcomes = events
+        .iter()
+        .map(|event| event["outcome"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(outcomes, vec!["unsettled", "skipped"]);
 }
 
 /// B1 / A2: a failed-unknown record without a recorded write (marked by

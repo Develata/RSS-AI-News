@@ -23,12 +23,12 @@ use super::{
         AUTHORIZE_OWNED_RECORDS_PREFIX_SQL, CREATE_IF_NEW_SQL,
         FIND_REMOTE_DESTINATION_HOLDER_PG_SQL, FIND_REMOTE_DESTINATION_HOLDER_SQLITE_SQL,
         LIST_SETTLE_CANDIDATES_PG_SQL, LIST_SETTLE_CANDIDATES_SQLITE_SQL,
-        LOCK_REMOTE_DESTINATION_PG_SQL, PROMOTE_ARTICLE_PUBLISHED_SQL,
-        PROMOTE_ARTICLES_PUBLISHED_BATCH_PG_SQL, RECLAIM_PUBLISH_LEASES_SQL,
-        RECLAIM_PUBLISH_LEASES_SQLITE_SQL, RECORD_AUTHORIZED_WRITE_SQL, RELEASE_DEFERRED_RETRY_SQL,
-        RELEASE_EMPTY_SNAPSHOT_SQL, RELEASE_FREEZE_CONFLICT_SQL, RELEASE_OWNERSHIP_CONFLICT_SQL,
-        RELEASE_PERMANENT_FAILURE_SQL, RELEASE_PUBLISH_RETRYABLE_FAILURE_SQL,
-        SELECT_CANDIDATES_SQL, SELECT_PUBLISH_RECORD_BY_ID,
+        LIST_SETTLE_SKIPPED_PG_SQL, LIST_SETTLE_SKIPPED_SQLITE_SQL, LOCK_REMOTE_DESTINATION_PG_SQL,
+        PROMOTE_ARTICLE_PUBLISHED_SQL, PROMOTE_ARTICLES_PUBLISHED_BATCH_PG_SQL,
+        RECLAIM_PUBLISH_LEASES_SQL, RECLAIM_PUBLISH_LEASES_SQLITE_SQL, RECORD_AUTHORIZED_WRITE_SQL,
+        RELEASE_DEFERRED_RETRY_SQL, RELEASE_EMPTY_SNAPSHOT_SQL, RELEASE_FREEZE_CONFLICT_SQL,
+        RELEASE_OWNERSHIP_CONFLICT_SQL, RELEASE_PERMANENT_FAILURE_SQL,
+        RELEASE_PUBLISH_RETRYABLE_FAILURE_SQL, SELECT_CANDIDATES_SQL, SELECT_PUBLISH_RECORD_BY_ID,
         SELECT_PUBLISH_RECORD_BY_IDEMPOTENCY_KEY, SET_READ_COMMITTED_PG_SQL, SETTLE_ABSENT_SQL,
         SETTLE_FOUND_SQL, SETTLE_LOCK_ARTICLES_PG_SQL, SETTLE_PROMOTE_ARTICLES_SQL,
         TERMINALIZE_EXHAUSTED_PUBLISH_SQL, TERMINALIZE_EXHAUSTED_PUBLISH_SQLITE_SQL,
@@ -655,6 +655,36 @@ impl PublishRecordRepository for PublishRecordRepo {
             }
             StoragePool::Postgres(p) => {
                 sqlx::query_as::<_, SettleCandidate>(LIST_SETTLE_CANDIDATES_PG_SQL)
+                    .bind(category_key)
+                    .bind(target_identity)
+                    .bind(report_date_from)
+                    .bind(i64::from(limit))
+                    .fetch_all(p)
+                    .await
+            }
+        }
+        .map_err(StorageError::from)
+    }
+
+    async fn list_settle_skipped(
+        &self,
+        category_key: &str,
+        target_identity: &str,
+        report_date_from: &str,
+        limit: u32,
+    ) -> Result<Vec<SettleCandidate>, StorageError> {
+        match self.storage_pool() {
+            StoragePool::Sqlite(p) => {
+                sqlx::query_as::<_, SettleCandidate>(LIST_SETTLE_SKIPPED_SQLITE_SQL)
+                    .bind(category_key)
+                    .bind(target_identity)
+                    .bind(report_date_from)
+                    .bind(i64::from(limit))
+                    .fetch_all(p)
+                    .await
+            }
+            StoragePool::Postgres(p) => {
+                sqlx::query_as::<_, SettleCandidate>(LIST_SETTLE_SKIPPED_PG_SQL)
                     .bind(category_key)
                     .bind(target_identity)
                     .bind(report_date_from)

@@ -417,6 +417,25 @@ pub(super) const LIST_SETTLE_CANDIDATES_PG_SQL: &str = concat!(
     "AND category_key = $1 AND remote_target = $2 AND report_date >= $3 ",
     "ORDER BY updated_at ASC, id ASC LIMIT $4"
 );
+/// Failed-unknown records of `$1` (report date `$3` or later) that were
+/// initialised for a destination other than `$2` (or none): the settle
+/// reports them skipped. Lowest ids first, at most `$4`. SQLite's `IS NOT`
+/// is the null-safe comparison.
+pub(super) const LIST_SETTLE_SKIPPED_SQLITE_SQL: &str = concat!(
+    "SELECT ",
+    settle_candidate_columns!(),
+    " FROM publish_records WHERE state = 'failed' AND last_error_kind = 'remote_write_unverified' ",
+    "AND category_key = $1 AND remote_target IS NOT $2 AND report_date >= $3 ",
+    "ORDER BY id ASC LIMIT $4"
+);
+/// PostgreSQL variant of [`LIST_SETTLE_SKIPPED_SQLITE_SQL`].
+pub(super) const LIST_SETTLE_SKIPPED_PG_SQL: &str = concat!(
+    "SELECT ",
+    settle_candidate_columns!(),
+    " FROM publish_records WHERE state = 'failed' AND last_error_kind = 'remote_write_unverified' ",
+    "AND category_key = $1 AND remote_target IS DISTINCT FROM $2 AND report_date >= $3 ",
+    "ORDER BY id ASC LIMIT $4"
+);
 /// Settle found the report: the remote advance of a failed-unknown record
 /// (`$1` = now, `$2`..`$4` = receipt as in [`ADVANCE_REMOTE_SQL`], `$5` = id),
 /// guarded by `failed` + mark.

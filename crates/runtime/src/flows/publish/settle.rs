@@ -55,10 +55,10 @@ fn report_date_floor(now: OffsetDateTime, window_hours: u32) -> String {
 
 impl PublishFlow {
     /// B1: settles up to [`SETTLE_LIMIT`] failed-unknown records of
-    /// `category_key` initialised for the configured remote target (rows of
-    /// another target identity are not listed; they keep their articles and
-    /// wait for an operator), least recently tried first, within the remote
-    /// budget of the publish lease. No remote target (a local-only run) → no
+    /// `category_key` initialised for the configured remote target, least
+    /// recently tried first, within the remote budget of the publish lease;
+    /// records of another target identity are reported skipped (they keep
+    /// their articles and wait for an operator). No remote target (a local-only run) → no
     /// settle. `path_template` = the category's report path template (for a
     /// record without a recorded path: A2).
     pub(super) async fn settle_failed_unknown(
@@ -107,6 +107,34 @@ impl PublishFlow {
                 return;
             }
         };
+        // Records of another destination: this target cannot settle them;
+        // they keep their articles until an operator decides (A4). Reported,
+        // not touched.
+        match self
+            .ctx
+            .publish_record_repo
+            .list_settle_skipped(category_key, &identity, &floor, SETTLE_LIMIT)
+            .await
+        {
+            Ok(skipped) => {
+                for record in &skipped {
+                    let reason = format!(
+                        "initialised for {}, not the configured {identity}",
+                        record
+                            .remote_target
+                            .as_deref()
+                            .unwrap_or("no remote destination")
+                    );
+                    self.emit_settle(emitter, record, "skipped", reason, None)
+                        .await;
+                }
+            }
+            Err(error) => tracing::warn!(
+                category_key,
+                ?error,
+                "listing failed-unknown records of other destinations failed"
+            ),
+        }
         if candidates.is_empty() {
             return;
         }

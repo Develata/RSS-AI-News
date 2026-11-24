@@ -865,3 +865,61 @@ async fn settle_found_and_absent_are_guarded_by_failed_unknown() {
         "failed"
     );
 }
+
+/// B1 storage: the records a target cannot settle — failed-unknown, of the
+/// category, from the report date on, initialised for another destination
+/// or for none — lowest ids first; the target's own and plain failures are
+/// not among them.
+#[tokio::test]
+async fn settle_skipped_lists_failed_unknown_records_of_other_destinations() {
+    use rss_ai_news_storage::{PublishRecordRepo, PublishRecordRepository};
+    let (_dir, pool) = make_test_pool().await;
+    let records = PublishRecordRepo::new(pool.clone());
+    let (own, _) = claimed_publish_record(&pool).await;
+    let (other, _) = claimed_publish_record(&pool).await;
+    let (none, _) = claimed_publish_record(&pool).await;
+    let (plain, _) = claimed_publish_record(&pool).await;
+    for id in [own, other, none] {
+        set_failed(&pool, id, "remote_write_unverified").await;
+    }
+    set_failed(&pool, plain, "github_api_error").await;
+    for (id, target) in [(other, Some("other/repo:main")), (none, None)] {
+        sqlx::query(
+            "UPDATE publish_records SET remote_target = ?, category_key = 'ai' WHERE id = ?",
+        )
+        .bind(target)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query("UPDATE publish_records SET remote_target = 'other/repo:main' WHERE id = ?")
+        .bind(plain)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let skipped = |from: &'static str| {
+        let records = records.clone();
+        async move {
+            records
+                .list_settle_skipped("ai", "o/r:main", from, 10)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|record| record.id)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(skipped("2026-04-01").await, vec![other, none]);
+    assert_eq!(skipped("2026-04-29").await, Vec::<i64>::new());
+    assert_eq!(
+        records
+            .list_settle_candidates("ai", "o/r:main", "2026-04-01", 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|record| record.id)
+            .collect::<Vec<_>>(),
+        vec![own]
+    );
+}

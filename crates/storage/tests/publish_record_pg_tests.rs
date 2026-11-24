@@ -1736,6 +1736,21 @@ async fn pg_settle_found_and_absent_are_guarded_by_failed_unknown() {
     assert_eq!(list("o/r:main", "2026-05-01", 1).await, vec![absent]);
     assert_eq!(list("O/R:main", "2026-05-01", 10).await, Vec::<i64>::new());
     assert_eq!(list("o/r:main", "2026-05-18", 10).await, Vec::<i64>::new());
+    // Another configured identity cannot settle them: both are listed as
+    // skipped for it (lowest id first), none for their own identity.
+    let skipped = |target: &'static str| {
+        let repo = repo.clone();
+        async move {
+            repo.list_settle_skipped("ai", target, "2026-05-01", 10)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|candidate| candidate.id)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(skipped("o/r:main").await, Vec::<i64>::new());
+    assert_eq!(skipped("other/repo:main").await, vec![found, absent]);
     let at = OffsetDateTime::now_utc();
     assert!(repo.touch_settle_attempt(absent, at).await.unwrap());
     assert_eq!(

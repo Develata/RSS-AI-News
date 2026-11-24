@@ -446,6 +446,18 @@ pub trait PublishRecordRepository: Send + Sync {
         report_date_from: &str,
         limit: u32,
     ) -> Result<Vec<SettleCandidate>, StorageError>;
+    /// B1: failed-unknown records of `category_key` (report date
+    /// `report_date_from` or later) initialised for a destination other than
+    /// `target_identity`, or for none: this target cannot settle them, so the
+    /// settle reports them skipped (read-only). Lowest ids first, at most
+    /// `limit`.
+    async fn list_settle_skipped(
+        &self,
+        category_key: &str,
+        target_identity: &str,
+        report_date_from: &str,
+        limit: u32,
+    ) -> Result<Vec<SettleCandidate>, StorageError>;
     /// B1: the settle found failed-unknown record `id`'s report. One
     /// transaction: `published_remote` with the receipt (`receipt` as in a
     /// stage advance), mark, path and candidates cleared, and the snapshot's
