@@ -6,7 +6,7 @@
 //! without BOM or declaration was decoded as UTF-8. RFC 7303 §3.2 orders the
 //! sources: **BOM > Content-Type `charset` > XML declaration > UTF-8**.
 //!
-//! [`xml_input`] applies the first two itself: it decodes the document to
+//! `xml_input` applies the first two itself: it decodes the document to
 //! UTF-8 by the BOM, else by the transport charset, and rewrites a
 //! declaration naming another encoding to `UTF-8`, so quick-xml (which would
 //! otherwise re-decode the already converted text with the declared

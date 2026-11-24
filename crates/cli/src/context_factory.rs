@@ -24,10 +24,9 @@ use time::OffsetDateTime;
 
 /// Only write commands migrate and rotate the active configuration.
 ///
-/// Pending migrations are applied through
-/// [`crate::commands::migrate::migrate_for_write`]: refused, schema
-/// untouched, while a reindex job is `pending` / `running` (DR-S3), exactly
-/// as an explicit `migrate run` refuses.
+/// Pending migrations are applied through `commands::migrate::migrate_for_write`:
+/// refused, schema untouched, while a reindex job is `pending` / `running`
+/// (DR-S3), exactly as an explicit `migrate run` refuses.
 pub async fn open_write_storage(loaded: &LoadedConfig) -> Result<StoragePool, CliError> {
     let pool = build_write_pool(loaded).await?;
     crate::commands::migrate::migrate_for_write(&pool).await?;
