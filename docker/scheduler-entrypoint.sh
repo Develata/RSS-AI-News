@@ -26,7 +26,7 @@
 #                         "run"                     完整 ingest+ai-run+publish
 #                         "ingest --batch-size 50"  只抓取
 #                         "run --max-batches 3"     限制批数
-#                         "rebuild-report --output 'daily report.md'"
+#                         "rebuild-report --publish-id 42 --output 'daily report.md'"
 #                                                   含空格的参数照常加引号
 #    生成的一行是 `<RSS_CRON_SCHEDULE> /usr/local/bin/rss-ai-news --config-dir
 #    /app/configs <RSS_CRON_COMMAND>`。supercronic 用 `/bin/sh -c` 执行每行命令，

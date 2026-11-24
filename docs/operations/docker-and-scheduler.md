@@ -92,7 +92,9 @@ RSS_CRON_COMMAND="run --max-batches 3"
 
 entrypoint 拼一行 `<RSS_CRON_SCHEDULE> /usr/local/bin/rss-ai-news --config-dir /app/configs <RSS_CRON_COMMAND>`
 给 supercronic（它用 `/bin/sh -c` 执行命令部分）。`RSS_CRON_COMMAND` 按 shell 命令行书写，含空格的参数照常加引号，
-例如 `RSS_CRON_COMMAND="rebuild-report --output 'daily report.md'"`；两个变量都不能含换行或回车。适合简单场景。
+例如 `RSS_CRON_COMMAND="rebuild-report --publish-id 42 --output 'daily report.md'"`（`rebuild-report` 必须带记录选择器：
+`--publish-id <ID>`，或 `--date YYYY-MM-DD`，多分类时再加全局 `--category`；`42` 换成实际的 `publish_records.id`）；
+两个变量都不能含换行或回车。适合简单场景。
 
 ## 首次 migrate 与升级
 
