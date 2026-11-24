@@ -110,14 +110,18 @@ Publish 后续变化（ADR 0012）：预算列为 `stage_attempt_count`（0008�
 `next_attempt_at = $7`（远端限流时为 GitHub 的重试时刻，否则 NULL），`release_retryable_failure` 即其 `None` 版本；
 publish 的 claim 还要求 `next_attempt_at` 为空或已到（R1-P-S12）。sweep 谓词不看 `next_attempt_at`。
 另有不计预算的 `release_deferred_retry(id, owner, state, error, kind, retry_not_before, unverified_write, now)`（2026-11-22，R3F-B2 / R3F-S12；
-`unverified_write` 为 `Keep` / `Record(blob)`，保留或记录歧义写入的最终路径与 blob，R5-2）：
+2026-11-24 R6：`unverified_write` 为 `Keep` / `Remove(blob)` / `Clear`，按 ADR 0012 §3 的释放决定更新候选集合，释放从不加入候选）：
 保持 `state`、清 lease、两个计数都退还、写 `next_attempt_at`——用于写入歧义且只读核对未完成的远端尝试（以及其下一次 claim
 写前恢复比对仍未出结论的尝试，R4-1；远端已有报告、回执落库失败的尝试，R5-1），以及所有限流（期限在未来时写入等待，已到 / 已过时写 NULL；R3F-S12，R4-4）。
 因此这两类记录不会被 sweep 收口，
 持续如此的记录会一直持有文章归属（ADR 0012 §3 / §3a 的已知代价）。
-另有 `release_retryable_failure_keeping_mark(…)`（2026-11-23，R5-6）：与 `release_retryable_failure_until` 同样计预算、同样按
-`stage_attempt_count` 折叠为 `failed`，但不清空记录的写入——用于写入可能仍在途的尝试（恢复中的记录，或新记录写后遇 5xx / 超时），
-调用方此时持久化的 kind 是 `remote_write_unverified`。
+另有 `release_retryable_failure_keeping_mark(…, unverified_write, …)`（2026-11-23 R5-6，2026-11-24 R6）：与
+`release_retryable_failure_until` 同样计预算、同样按 `stage_attempt_count` 折叠为 `failed`，并按 `unverified_write` 更新候选集合
+（`release_retryable_failure_until` 本身清空它）——用于写入可能仍在途的尝试。`release_permanent_failure` 同样带 `unverified_write`。
+**最终 kind 规则（R6）**：这些释放与 §4 的耗尽 sweep 在更新之后候选集合仍非空时，持久化的 kind 一律是 `remote_write_unverified`
+而不是调用方给的 kind；因此折叠或永久失败得到的是 **failed-unknown**（`failed` + 恢复标记）：它在选稿中继续持有快照的文章，
+由下一次该分类 freeze 之前的 settle 只读判定（找到 → `published_remote`；缺失 → `remote_write_absent`、释放文章；
+ADR 0012 §3）。
 
 ### 3.3 一致性论证
 
@@ -145,6 +149,8 @@ WHERE state IN (<可领取态>)
 - `COALESCE` 保留行上既有的真实错误（retryable release 已写过）；仅对从未留过错误的行
   （如首次尝试即崩溃）落兜底文案。
 - 返回影响行数；>0 时 emit 事件（§7）。
+- publish 的 sweep 另按 R6 的最终 kind 规则写 kind：`unverified_write_blob_shas` 非空的行写 `remote_write_unverified`（成为
+  failed-unknown，等待 settle），其余照上面的 `COALESCE`。
 - **配置依赖性（文档化的已知性质）**：sweep 按**当前** max 判断。调低 max_attempts 会让
   存量行按新预算终态化；调高 max 只对尚未终态化的行生效——终态行不自动复活（恢复走 §6）。
 
@@ -174,7 +180,7 @@ count=0 静默，同一 run 内多次执行无害（codex W15-P4 复审补全）
 |---|---|---|
 | AiResult | 卡死 `pending` → `permanent_failed`；article 保持 `AiPending`（08 §5.2 不变） | `backfill --target ai`（新 prompt/model 版本行）。**注意**：此前"调高 `ai_max_attempts` 让卡死行复活"的隐性路径随终态化关闭 |
 | FeedEntry | 卡死 `pending_fetch` → `failed` | `backfill --target extract`（reset failed）。**改进**：今天的卡死行对 reset 不可见，转终态后可见可救 |
-| Publish | 卡死阶段态 → `failed`；后续同 key publish 报 `PublishConflict`（与既有永久失败语义一致，不是新型死路） | bump `render_version`（新 idempotency_key）或人工 |
+| Publish | 卡死阶段态 → `failed`；后续同 key publish 报 `PublishConflict`（与既有永久失败语义一致，不是新型死路）。带候选的行 → failed-unknown（R6），文章继续被持有 | bump `render_version`（新 idempotency_key）或人工；failed-unknown 由该分类下一次 freeze 前的 settle 判定，settle 够不到的按 ADR 0012 §3 的守卫语句人工释放 |
 
 不受影响：AI-off 直通选稿（`NOT EXISTS` 任意 AI 行，与行状态无关）；`articles.state`
 派生规则；软终态不可回退。

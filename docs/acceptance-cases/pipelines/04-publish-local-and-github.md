@@ -63,17 +63,26 @@
     比对前的可重试失败（如准备超时）同样退还
   - **远端已有、回执未落库**（R5-1）：拿到回执后终态推进返回存储错误（可重试与否）→ 同上 deferred（保态、退还、写该 kind、
     归属保留，不留 lease 等 sweep）；下一次运行由恢复比对记回执、零写请求
-  - **恢复按记录的写入核对**（R5-2）：恢复比对查记录的最终路径与 blob（migration 0010），歧义写入之后改了
-    `github_path_prefix` / 路径模板也只查原路径、命中即记回执、零写请求；比对未出结论时保留记录，阶段推进清空，失败的尝试按 R5-6 保留或清空
-  - **写前闸**（R5-3 / R5-4 / R5-5）：确认缺失但目的地已变 → 不写、保留记录，恢复原配置后写入原路径；另一分类已发布于 / 未决于
-    同一确切路径 → 不写、`remote_path_conflict`，下一次运行仍不写；写请求之前先记录恢复标记与路径 / blob，写入后崩溃、改前缀，
-    下一次运行在原路径记回执、零写请求；批量重复 ID → 不领取、不发送
-  - **恢复标记不丢 / 原子登记 / 大小写 / 发送前复核**（R5-6…R5-9）：同路径恢复遇 429 → 标记与 claim 时的路径和 blob 原样保留
-    （本次渲染不同也不替换），改前缀后暂停、原 blob 晚到即记回执；新记录写前读取 503 → 不留登记；0010 之前的恢复行占用其目标的
-    所有路径；
-    两个分类并发争同一空路径 → 恰好一个登记、另一个被占用（两方言）；owner / repo 大小写不同仍视为同一目的地、非 ASCII 不折叠
-    （两方言一致）；闸口之后、PUT 之前被接手 → 不发 PUT；批量成员租约已失 → 整批不发；`WriteGuard` 在读取之后、PUT / PATCH 之前
-    （422 重建再问一次）
+  - **恢复按记录的写入核对**（R5-2 / R6）：恢复比对在固定 HEAD 上查记录的最终路径 P 与候选集合 C（migration 0010 / 0011），
+    P 处的 blob 属于 C 即记回执（包括晚到的较早候选），歧义写入之后改了 `github_path_prefix` / 路径模板也只查原路径、零写请求；
+    比对未出结论时 C 不变，阶段推进清空
+  - **写前检查**（R5-4 / R5-5）：确认缺失但目的地已变 → 不写、保留 P 与 C，恢复原配置后写入原路径；另一分类已发布于 / 未决于
+    同一确切路径（`stored_local` 或 failed-unknown）→ 不写、`remote_path_conflict`，下一次运行仍不写；批量中同一路径只发 id 最小者；
+    批量重复 ID → 不领取、不发送
+  - **发送授权**（R6）：每个 PUT / PATCH 之前（以及幂等命中报告回执之前）一个事务内复核租约、复核占用、把本次 blob 加入 C；
+    两个分类并发争同一空路径 → 恰好一个获授权（两方言）；授权之后 PUT 落地、进程"死亡"、改前缀 → 下一次运行在原路径记回执；
+    授权前被接手 → 不发 PUT；批量成员租约已失、授权时发现占用 → 整批不发；C 满 8 个 → `remote_candidates_full`、计预算、保留 C；
+    授权的存储错误 → 按未发出（可重试不计预算、不可重试计预算）；owner / repo 大小写不同仍视为同一目的地、非 ASCII 不折叠
+  - **释放决定**（R6）：未发出 → C0 为空清空、否则不变；单报告唯一一次获授权的 PUT 被明确拒绝（含 409，含响应体读取中断的 409）
+    且本次 blob 不在 C0 → 删掉它；其余已发出的结果（5xx、超时、批量 422 后重建失败……）一律保留；授权之前的超时不核对（R2）；
+    C 非空的永久失败 → failed-unknown，文章不可再选
+  - **settle**（B1）：failed-unknown 记录在该分类下一次 freeze 选稿之前只读判定：找到 → `published_remote`、文章晋升；缺失 →
+    `remote_write_absent`、文章同一次 freeze 即可再选；出错 → 不变、刷新 `updated_at`；其它目标身份 → `skipped`；早于时间窗 + 1 天
+    → 不处理；只本地运行 → 不处理；无记录路径的旧行按报告路径是否存在判定；v0.10.4 升级后结果未知的失败行同样由它判定
+  - **批量原子性**（R6）：非原子目标的批量逐个成员走单报告路径（第一个成功推进，第二个 409 → 删掉其 blob）
+- 本地路径跨日期冲突（B2）：`{MM}/{DD}`（ai，1 月 2 日）与 `{DD}/{MM}`（math，2 月 1 日）都写 `01/02.md` → 第二个不写文件，
+  `failed`（`local_path_conflict`，终态），消息含两个分类与 `{category_key}` 建议；同一分类在不同日期写同一路径照常覆盖
+- 已收到 409 / 429 状态而响应体读取中断（R6）→ 按真实状态分类：409 是明确拒绝、429 是限流；2xx 响应体中断仍是歧义写入、先核对 HEAD
 - promote target article 已被其它流转推进 → `ArticleConflict`
 - 存量重复归属（0008 前两份未失败快照共享文章）：store_local / remote 写前拦截，已发布者或低 id 者胜出；败方不写外部产物、
   释放 lease、退还 claim、保持阶段态 → `ArticleConflict`（`article_owned_by_active_snapshot`）
@@ -188,20 +197,49 @@
 | `unrecorded_receipt_is_found_at_its_recorded_path_after_a_prefix_change` | 同上 | R5-1 + R5-2：写入成功、回执未落库 → 记录回执的路径与 blob；改前缀后下一次运行按原路径记回执、零写请求 |
 | `batch_recovery_checks_each_recorded_write` | 同上 | 批量逐条按记录的写入（路径与 blob）比对：已落地者按记录路径记回执、不入批；路径对但 blob 不同且目的地已变者暂停（R5-4）；在原路径确认缺失者与普通记录随批写入 |
 | `recovery_confirmed_absent_at_a_changed_destination_holds_until_restored` | 同上 | R5-4：记录的路径上确认缺失、前缀已改 → 零写请求、保留记录、事件带两条路径；恢复原前缀后在记录的路径上 PUT |
-| `crash_after_a_landed_write_recovers_at_the_recorded_path_after_a_prefix_change` | 同上 | R5-3：PUT 落地后进程"死亡"、改前缀 → 下一次运行在原路径记回执、零写请求（写前已记录） |
+| `crash_after_a_landed_write_recovers_at_the_recorded_path_after_a_prefix_change` | 同上 | PUT 落地后进程"死亡"、改前缀 → 下一次运行在原路径记回执、零写请求（授权时已记录，R6） |
 | `write_to_a_path_another_category_holds_is_held` | 同上 | R5-5（批量，复审序列）：另一分类在本批恢复于同一路径 → 不写、`remote_path_conflict`、退还；之后单独再跑仍不写；占用者改为同分类后写同一路径（`dest/newcat.md`） |
 | `single_write_to_a_path_published_by_another_category_is_held` | 同上 | R5-5（单条，真实目标）：另一分类已发布于同一路径 → 零请求、`remote_path_conflict`、退还 |
 | `batch_with_a_repeated_record_id_claims_and_sends_nothing` | 同上 | 批量重复 ID：不领取、不发送 |
-| `sqlite_record_remote_write_records_the_write_and_keeps_the_lease` | `crates/storage/tests/publish_stage_recovery_tests.rs` | 写前登记保留 lease 与计数、带守卫，租约已失不登记；`owns_publish_records` 按 owner 判定 |
-| `sqlite_record_remote_write_is_held_by_another_categorys_destination` | 同上 | 占用者只认另一分类的已发布或同目标未决写入，或同目标、无记录路径的 0010 之前恢复行；owner / repo / 路径 ASCII 大小写折叠、中文与 `É` 不折叠；被占用时不登记（PG：`pg_record_remote_write_and_destination_holder`，同一组答案） |
-| `sqlite_concurrent_record_remote_write_clears_one_writer_per_destination` | 同上 | R5-7：两个分类被第三个连接的写锁挡住后同时争一条空路径 → 恰好一个 `Recorded`、败方被胜方占用且自己的行已回滚（PG：`pg_concurrent_record_remote_write_clears_one_writer_per_destination`，挡在 advisory lock 上） |
-| `rate_limited_same_path_recovery_keeps_the_mark_and_later_holds` | `crates/runtime/tests/publish_remote_recovery_tests.rs` | R5-6 复审序列：同路径恢复（本次渲染不同）在 PUT 前的读取遇 429 → kind 与 claim 时的路径、blob 原样保留、零写请求；改前缀后暂停、零写请求；原 blob 在原路径出现后记回执、零写请求 |
-| `failure_before_the_put_leaves_no_recovery_mark` | 同上 | R5-6：新记录写前读取 503（未发出）→ 不留恢复标记与登记、零写请求 |
-| `takeover_after_the_gate_sends_no_put` | 同上 | R5-9：闸口之后、PUT 之前租约易主 → `write_not_confirmed`、零 PUT，记录留给接手者 |
-| `batch_member_taken_over_at_its_gate_sends_nothing` | 同上 | R5-9 第一道线：批量一员闸口租约已失 → 整批不发，仍持有的成员不计预算、清空登记 |
-| `recovery_mark_is_kept_while_a_write_may_be_in_flight` | `crates/runtime/src/flows/publish/remote.rs` | R5-6 决策表：恢复中一律保留；新记录写后只有 4xx / 未发出才清空 |
+| `sqlite_authorize_checks_ownership_then_appends_deduplicated_capped_candidates` | `crates/storage/tests/publish_stage_recovery_tests.rs` | R6 发送授权：一条语句复核 owner 与 `stored_local`（全有或全无），再写恢复标记、说明与路径，把 blob 去重追加进候选集合（至多 8 个，满 → `CandidatesFull`），保留 lease 与计数；格式不合法的请求什么也不写（PG 同名 `pg_…`） |
+| `sqlite_authorize_is_held_by_another_categorys_destination` | 同上 | 占用者只认另一分类的已发布或同目标未决写入（`stored_local` 或 failed-unknown）；无记录路径的行不再占用；owner / repo / 路径 ASCII 大小写折叠、中文与 `É` 不折叠；被占用时整个授权回滚；只读的 `find_remote_destination_holder` 给出同一答案（PG：`pg_authorize_and_destination_holder`） |
+| `sqlite_concurrent_authorizations_clear_one_writer_per_destination` | 同上 | 两个分类被第三个连接的写锁挡住后同时争一条空路径 → 恰好一个 `Authorized`、败方被胜方占用，其 kind 与候选集合不变（PG：`pg_concurrent_authorizations_clear_one_writer_per_destination`，挡在 advisory lock 上） |
+| `rate_limited_same_path_recovery_keeps_the_mark_and_later_holds` | `crates/runtime/tests/publish_remote_recovery_tests.rs` | 复审序列（R6：未发出、C0 非空 → 不变）：同路径恢复（本次渲染不同）在 PUT 前的读取遇 429 → kind 与 claim 时的路径、blob 原样保留、零写请求；改前缀后暂停、零写请求；原 blob 在原路径出现后记回执、零写请求 |
+| `failure_before_the_put_leaves_no_recovery_mark` | 同上 | R6：新记录写前读取 503（未发出）→ 不留恢复标记与候选、零写请求 |
+| `takeover_after_the_gate_sends_no_put` | 同上 | 只读检查之后、PUT 之前租约易主 → 授权 `LeaseLost`、`write_not_confirmed`、零 PUT，记录留给接手者 |
+| `batch_member_taken_over_before_the_write_sends_nothing` | 同上 | 批量一员在写入前租约已失 → 整批不发，仍持有的成员不计预算、不留候选 |
+| `release_decision_follows_the_r6_table` | `crates/runtime/src/flows/publish/remote.rs` | R6 释放决定表：未发出 → C0 空则 `Clear`、否则 `Keep`；单报告明确拒绝且 B ∉ C0 → `Remove(B)`；批量与其它已发出情形 → `Keep`；持久化的 kind |
+| `storage_mark_kind_is_the_publish_recovery_kind` | 同上 | 存储层的恢复标记与 publish 的 `remote_write_unverified` 同一拼写 |
+| `timeout_before_the_authorisation_is_unsent`、`batch_timeout_before_the_authorisation_is_unsent` | `crates/runtime/tests/publish_remote_recovery_tests.rs` | R2：授权之前超时 → 不核对；新记录无标记、无候选，恢复中的记录 C 不变（单条与批量） |
+| `refused_single_put_removes_its_own_blob` | 同上 | 单报告唯一一次获授权的 PUT 被 409 拒绝 → 新记录：真实 kind、无候选；恢复中（本次 blob 不在 C0）→ 删掉本次 blob、C0 与标记保留 |
+| `refused_put_with_an_unreadable_body_removes_its_own_blob` | 同上 | R6：409 状态已收到、响应体中断（原始套接字服务器）→ 仍是明确拒绝，删掉本次 blob、真实 kind、计预算 |
+| `refused_batch_patch_then_failed_rebuild_keeps_every_candidate` | 同上 | 批量第一次 PATCH 422、重建的 HEAD 读取 503 → 恰 1 个 PATCH，每个成员保留候选（批量从不删除） |
+| `crash_around_the_authorisation_leaves_exactly_the_authorised_candidates` | 同上 | 崩溃模拟：授权前崩溃 → 接手者看到 C0；授权后崩溃 → 接手者看到 C0 ∪ {B} |
+| `storage_error_at_the_authorisation_is_unsent`、`non_retryable_storage_error_at_the_authorisation_is_charged` | 同上 | 授权提交后报存储错误 → 按未发出：新记录清空、恢复中保留，记录仍可恢复；可重试不计预算，不可重试计预算 |
+| `an_earlier_candidate_that_lands_late_settles_the_record` | 同上 | C = {A, B} 时 HEAD 出现 A → 以 A 的回执发布 |
+| `permanent_failure_with_candidates_is_failed_unknown_and_keeps_its_articles` | 同上 | C 非空的永久失败 → failed-unknown，文章不可再选；settle 判定缺失后同一查询可选中（正对照） |
+| `full_candidate_set_is_refused_and_charged` | 同上 | C 满 8 个 → 授权 `CandidatesFull`、零写请求、`remote_candidates_full` 计预算、C 不变 |
+| `hold_found_at_the_authorisation_aborts_the_batch` | 同上 | 授权时才发现的占用 → 整批不发送，被点名成员 `remote_path_conflict`，其余未发出 |
+| `batch_members_aimed_at_one_path_send_the_lowest_id` | 同上 | 批量两员同一路径 → 只发 id 最小者，另一个按占用释放 |
+| `receipt_for_content_already_there_is_authorised_before_it_is_reported` | 同上 | 幂等命中（内容已在）也先经授权再报告回执；回执未落库时这次 blob 已在 C 中 |
+| `non_atomic_target_publishes_a_batch_member_by_member` | 同上 | 非原子目标：批量逐个成员走单报告路径，第一个推进、第二个 409 删掉其 blob、不在 `stored_local` 的成员报告自己的 id，无批次 commit |
+| `settle_finds_a_recorded_write_and_publishes_the_record`、`settle_absent_releases_the_articles_to_the_same_freeze` | 同上 | settle：找到 → `published_remote`、文章晋升；缺失 → `remote_write_absent`、同一次 freeze 选中其文章 |
+| `settle_finds_a_legacy_record_by_its_report_path` | 同上 | 无记录路径的旧行：当前报告路径上有文件即找到（不比内容） |
+| `settle_error_touches_the_record_and_others_get_their_turn`、`settle_failure_does_not_block_the_freeze`、`settle_is_bounded_by_the_lease_budget` | 同上 | 出错 → 不变、刷新 `updated_at`、下次先试其它；列表失败不挡 freeze；deadline 之后其余 `skipped` |
+| `settle_skips_a_record_of_another_target_identity`、`settle_leaves_records_before_the_window_alone`、`local_only_run_settles_nothing` | 同上 | 其它目标身份 → `skipped` 事件、不改动；早于下限 → 不处理；只本地运行 → 不处理 |
+| `report_date_floor_is_the_window_plus_a_day_at_the_earliest_zone` | `crates/runtime/src/flows/publish/settle.rs` | settle 下限 = 时间窗 + 1 天、按 UTC−12 取日期；窗口 0 → 不设下限 |
+| `upgraded_timed_out_record_whose_report_exists_is_settled_found`、`upgraded_timed_out_record_whose_report_is_absent_releases_its_articles` | `crates/runtime/tests/publish_settle_upgrade_tests.rs` | v0.10.4 升级故事：用 v0.10.4 自己的迁移与 SQL 造出超时失败的行，0011 转为 failed-unknown，settle 找到 → 发布 / 缺失 → 释放文章 |
+| `sqlite_0011_converts_released_rows_and_rolls_back_to_one_blob` | `crates/storage/tests/publish_candidates_migration_tests.rs` | 0011 (a) / (b) 转换、能证明未写入的 kind 不动、down 改回列名只留最后一个 blob（PG 同名 `pg_…`） |
+| `sqlite_releases_apply_the_candidate_update_and_the_final_kind_rule` | `crates/storage/tests/publish_stage_recovery_tests.rs` | `Keep` / `Remove` / `Clear` 与最终 kind 规则：deferred、计预算、永久、耗尽 sweep（PG 同名 `pg_…`） |
+| `selection_excludes_articles_of_a_failed_unknown_owner_only` | `crates/storage/tests/publish_freeze_tests.rs` | 选稿排除 failed-unknown 持有的文章，`remote_write_absent` 持有的可选；freeze 复查不受影响 |
+| `settle_candidates_are_filtered_and_least_recently_touched_first`、`settle_skipped_lists_failed_unknown_records_of_other_destinations`、`settle_found_and_absent_are_guarded_by_failed_unknown` | 同上 | settle 列表：目标身份、日期下限、`updated_at` 顺序与上限；其它目标身份另列；found / absent 只作用于 failed-unknown（PG：`pg_settle_found_and_absent_are_guarded_by_failed_unknown`） |
+| `find_remote_blobs_reads_one_head_then_the_recorded_path`、`find_report_path_checks_the_joined_path_at_one_head` | `crates/publish/tests/github_target_tests.rs` | 候选核对：一次 HEAD 读取，再读该 commit 上记录的路径；旧行按拼接后的报告路径 |
+| `content_already_there_is_reported_only_after_the_guard` | `crates/publish/tests/github_write_guard_tests.rs` | 单报告幂等命中：先问 guard 再报告回执 |
+| `unreadable_refusal_body_keeps_the_status`、`unreadable_success_body_stays_ambiguous` | `crates/publish/tests/github_write_once_tests.rs` | R6：409 / 429 响应体中断 → 明确拒绝 / 限流（`retry-after` 期限保留）、不核对；2xx 响应体中断 → 歧义，先核对 HEAD |
+| `store_local_refuses_a_path_another_category_stored_on_another_date` | `crates/runtime/tests/publish_store_local_tests.rs` | B2：`{MM}/{DD}`（ai，01-02）与 `{DD}/{MM}`（math，02-01）→ 第二个不写文件、`failed`、`local_path_conflict`，消息与事件点名两个分类 |
+| `store_local_lets_a_category_replace_its_own_file` | 同上 | B2 只拦其它分类：同一分类在两个日期写同一路径照常覆盖 |
+| `sqlite_local_path_holder_is_another_categorys_record_at_that_spelling` | `crates/storage/tests/publish_stage_recovery_tests.rs` | 本地路径持有者：其它分类、任何状态、id 最小者、按存储的拼写比较（PG 同名 `pg_…`） |
 | `refused_guard_sends_no_contents_put`、`confirmed_guard_lets_the_contents_put_through`、`refused_guard_sends_no_ref_patch`、`rebuild_after_a_non_fast_forward_asks_the_guard_again` | `crates/publish/tests/github_write_guard_tests.rs` | `WriteGuard` 的位置：单报告在内容读取之后、PUT 之前；批量在建好 commit 之后、PATCH 之前；422 重建再问一次，拒绝即不发 |
-| `sqlite_deferred_retry_records_keeps_and_clears_the_unverified_write` | `crates/storage/tests/publish_stage_recovery_tests.rs` | `Record` 写入、`Keep` 保留、两类 claim 投影带回、`Record(None)` / 计预算释放 / 阶段推进清空（PG 同名 `pg_…`，`publish_record_pg_tests.rs`） |
 | `git_blob_sha_matches_git_hash_object` | `crates/publish/src/github.rs` | blob sha 与 `git hash-object` 一致（含中文） |
 | `auth_failure_maps_to_github_auth_failed` | 同上 | 401 映射 |
 | `chinese_path_leaves_the_client_percent_encoded_on_get_and_put` | `crates/publish/tests/github_contents_path_tests.rs` | 中文路径请求行按段编码（原始字节） |
