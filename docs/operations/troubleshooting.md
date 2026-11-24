@@ -154,11 +154,14 @@ WHERE target_kind = 'article' AND target_id = ?;
 
 ## 升级 / 回滚清单
 
-升级：
-1. `migrate check` —— 确认目标版本与当前是否兼容
-2. 关 scheduler（避免升级窗口 cron 触发）
-3. `migrate run`（如有变更）
-4. 启新版镜像
+升级（详见 [./docker-and-scheduler.md](./docker-and-scheduler.md) §升级顺序）：
+1. 核对镜像：`docker compose -f docker-compose.scheduler.yml config --images` 只输出目标 `<version>-scheduler`。
+   compose 把镜像写死时只改 `.env` 无效，这一步会暴露出来；一次性 migrate 经同一服务解析镜像，所以放在 migrate 之前
+2. 停 scheduler 并排空：确认没有 job 还在跑；同时停宿主 cron / systemd timer 和所有手工 writer（手工 `run`、`backfill` 等）
+3. 只跑**一次**显式 `migrate run`（单进程）。SQLite 上 sqlx 0.9.1 的迁移锁是空操作，两个新版进程同时从旧 schema 启动会重做
+   同一迁移（从 0007 升级时报 `duplicate column name: stage_attempt_count`）；旧版进程遇到新迁移则因未知版本失败。
+   之后 `migrate check` 应 exit 0；报活动 reindex job 时先等其完成或 `reindex --abort <id>`
+4. 启动第 1 步核对过的镜像（`docker compose ... up -d`），再恢复宿主 cron
 
 回滚（仅 minor patch 间）：
 1. 关 scheduler

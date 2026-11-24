@@ -131,6 +131,33 @@ docker run --rm --env-file .env \
   --config-dir /app/configs migrate run
 ```
 
+### 升级顺序：先停写者，单进程迁移（DR-S2）
+
+迁移只能由**一个**进程执行，且执行时不能有旧版进程在写库：
+
+- SQLite 上 sqlx 0.9.1 的迁移锁是空操作（`sqlx-sqlite-0.9.1/src/migrate.rs` 的 `lock` / `unlock` 直接返回 `Ok(())`）；
+  迁移器先一次读出已应用清单，再逐个迁移、各开一个事务（`sqlx-core-0.9.1/src/migrate/migrator.rs` 的 `run_direct`）。
+  两个新版 SQLite 进程同时从旧 schema 打开库（例如刚启动的 scheduler 的 cron job 与一条手工 `run`）会读到同一份旧清单，
+  后到者重做对方已提交的迁移：从 0007 升级时 0008 的 `ADD COLUMN` 报 `duplicate column name: stage_attempt_count`，
+  该命令在 ingest 之前就失败退出。PostgreSQL 上 sqlx 迁移持 `pg_advisory_lock`，不会重做，但同样按下面的顺序做。
+- 旧版进程在新迁移提交后打开库，会因不认识的版本失败。
+
+步骤：
+
+1. **核对镜像**。改好 `.env` 的 `RSS_AI_NEWS_VERSION`（或换上新版 compose 文件）后执行
+   `docker compose -f docker-compose.scheduler.yml config --images`，输出应只有一行
+   `ghcr.io/develata/rss-ai-news:<version>-scheduler`，`<version>` 为目标版本。较早版本随附的 compose 把 `image:` 写死
+   （v0.10.4 随附的文件写的是 `0.7.0-scheduler`），不读 `RSS_AI_NEWS_VERSION`，只改 `.env` 无效；输出不对就先换成新版 compose。
+   下一步的一次性 migrate 也经同一个 compose 服务解析镜像，所以核对放在 migrate 之前。
+2. **停止并排空所有写者**。`docker compose -f docker-compose.scheduler.yml stop`（或 `down`），确认 scheduler 容器已退出、
+   `docker ps` 里没有其它 `rss-ai-news` 容器仍在跑 job；同时停掉宿主 cron / systemd timer，以及任何手工 writer
+   （手工 `run`、`backfill`、`reindex`、`decision-run` 等）。
+3. **只跑一次显式迁移**：上面的 compose 一次性 `migrate run`，之后 `migrate check` 应 exit 0。报活动 reindex job 时先处理
+   （等其完成或 `reindex --abort <id>`）。
+4. **启动第 1 步核对过的镜像**：`docker compose -f docker-compose.scheduler.yml up -d`，再按需恢复宿主 cron。
+
+宿主 cron + 一次性容器的部署同理：先停宿主 cron 并等正在跑的容器退出，跑一次 `migrate run`，再恢复 cron。
+
 ## 挂载约定
 
 | 容器路径 | 用途 | 推荐挂载 |
