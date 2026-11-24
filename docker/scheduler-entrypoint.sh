@@ -14,7 +14,7 @@
 #    文件每一行格式：<五段 cron>  <要在容器内执行的命令>
 #    例：
 #      0 */3 * * * sh -c '/usr/local/bin/rss-ai-news --config-dir /app/configs ingest && /usr/local/bin/rss-ai-news --config-dir /app/configs ai-run'
-#      30 21 * * * /usr/local/bin/rss-ai-news --config-dir /app/configs publish
+#      30 21 * * * /usr/local/bin/rss-ai-news --config-dir /app/configs publish-all
 #
 #    路径存在但不是普通文件（例如 bind-mount 的宿主文件不存在时 Docker
 #    自动建出的目录）→ 报错退出，不静默降级到 env 模式。

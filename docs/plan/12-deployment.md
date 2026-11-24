@@ -99,7 +99,7 @@ literal，每个 `toolchain:` 输入只能是同一 literal 或恰好 `${{ env.R
 
 ```cron
 0 */3 * * *  sh -c '/usr/local/bin/rss-ai-news --config-dir /app/configs ingest && /usr/local/bin/rss-ai-news --config-dir /app/configs ai-run'
-30 21 * * *  /usr/local/bin/rss-ai-news --config-dir /app/configs publish
+30 21 * * *  /usr/local/bin/rss-ai-news --config-dir /app/configs publish-all
 ```
 
 文件是非空普通文件 → 直接交给 supercronic，跳过 env 模式；不存在或为空 → env 模式。

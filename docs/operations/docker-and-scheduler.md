@@ -38,7 +38,7 @@ docker compose run --rm rss-ai-news --config-dir /app/configs doctor
 # 例如 crontab -e：
 # 0 */3 * * *  docker compose -f /path/to/docker-compose.yml run --rm rss-ai-news --config-dir /app/configs ingest && \
 #              docker compose -f /path/to/docker-compose.yml run --rm rss-ai-news --config-dir /app/configs ai-run
-# 30 21 * * *  docker compose -f /path/to/docker-compose.yml run --rm rss-ai-news --config-dir /app/configs publish
+# 30 21 * * *  docker compose -f /path/to/docker-compose.yml run --rm rss-ai-news --config-dir /app/configs publish-all
 ```
 
 ## 常驻 scheduler compose（容器内置 cron）
@@ -59,7 +59,7 @@ scheduler 容器入口由环境变量 `RSS_CRONTAB_FILE` 控制（默认 `/app/c
 # 1. 准备 crontab 文件（supercronic 兼容格式）
 cat > /opt/rss-ai-news/crontab <<'CRON'
 0 */3 * * *  sh -c '/usr/local/bin/rss-ai-news --config-dir /app/configs ingest && /usr/local/bin/rss-ai-news --config-dir /app/configs ai-run'
-30 21 * * *  /usr/local/bin/rss-ai-news --config-dir /app/configs publish
+30 21 * * *  /usr/local/bin/rss-ai-news --config-dir /app/configs publish-all
 CRON
 
 # 2. compose 文件挂载 /app/crontab
@@ -69,6 +69,10 @@ volumes:
 # 3. 启动
 docker compose -f docker-compose.scheduler.yml up -d
 ```
+
+推送行用 `publish-all`（`run` 内部也走它），逐分类发布。裸 `publish` 是单分类命令：配置了多个分类而未给全局
+`--category` 时以 exit 1 拒绝（尚未打开数据库、不写文件、不发 GitHub 请求），当天的报告就漏发了；
+只想发一个分类时写 `--category <KEY> publish`。
 
 可通过 `RSS_CRONTAB_FILE=/custom/path` env 覆盖默认路径。
 

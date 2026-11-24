@@ -56,7 +56,7 @@ services:
       # ./crontab 到 /app/crontab，entrypoint 检测到非空文件即自动使用，
       # 此时下面这两个 env 被忽略。crontab 文件示例：
       #   0 */3 * * * sh -c '/usr/local/bin/rss-ai-news --config-dir /app/configs ingest && /usr/local/bin/rss-ai-news --config-dir /app/configs ai-run'
-      #   30 21 * * * /usr/local/bin/rss-ai-news --config-dir /app/configs publish
+      #   30 21 * * * /usr/local/bin/rss-ai-news --config-dir /app/configs publish-all
       - RSS_CRON_SCHEDULE=${RSS_CRON_SCHEDULE:-15 8 * * *}
       - RSS_CRON_COMMAND=${RSS_CRON_COMMAND:-run}
       # 可选：自定义 crontab 路径（默认 /app/crontab）
