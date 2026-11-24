@@ -20,6 +20,7 @@ use crate::context::PublishDeps;
 use crate::events::RunEventEmitter;
 use crate::flows::maintenance::emit_maintenance_outcome;
 
+mod audit;
 mod dto;
 mod freeze;
 pub(crate) use freeze::published_since;
@@ -31,6 +32,7 @@ mod rule_versions;
 mod settle;
 mod store_local;
 
+pub use audit::{AuditConfirm, AuditConfirmation, AuditEvidence, AuditRecord, AuditRefusal};
 pub use dto::*;
 pub use paths::{ReportPathSpec, check_report_path_collisions};
 pub use report_date::default_report_date;

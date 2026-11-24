@@ -10,4 +10,7 @@ pub use deadline::with_request_deadline;
 pub use error::{GitHubRequestContext, PublishError, REMOTE_WRITE_UNVERIFIED_KIND};
 pub use github::{GitHubTarget, GitHubTargetConfig};
 pub use local::LocalFsTarget;
-pub use target::{PublishTarget, PublishedArtifact, PublishedBatchArtifact, WriteGuard};
+pub use target::{
+    PublishTarget, PublishedArtifact, PublishedBatchArtifact, RemoteCommit, RemotePathState,
+    WriteGuard,
+};

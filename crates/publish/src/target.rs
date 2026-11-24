@@ -10,6 +10,25 @@ pub struct PublishedArtifact {
     pub remote_target: Option<String>,
 }
 
+/// R7 L3: what the destination holds at one path at one fixed head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemotePathState {
+    pub head_commit: String,
+    /// The git blob id at the path; `None` = no file there.
+    pub blob_sha: Option<String>,
+    /// The receipt a record published at the path carries.
+    pub receipt_target: String,
+}
+
+/// R7 L3: one commit of the destination's branch that touched a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteCommit {
+    pub sha: String,
+    pub date: Option<String>,
+    /// The first line of the commit message.
+    pub message: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct PublishedBatchArtifact {
     pub artifacts: Vec<PublishedArtifact>,
@@ -127,19 +146,37 @@ pub trait PublishTarget: Send + Sync {
         ))
     }
 
-    /// R6 / B1 (A2): read-only existence check of a report's file: at one
-    /// read of the destination's head, `Some(receipt)` iff a file exists at
-    /// the final path this target gives `relative_path` (as for a report,
-    /// prefix included); `None` = no file there. Content is not compared.
-    /// Never writes. The default answers with a retryable error, which
-    /// leaves a settle unsettled rather than reading as "absent".
-    async fn find_report_path(
-        &self,
-        _relative_path: &str,
-    ) -> Result<Option<PublishedArtifact>, PublishError> {
+    /// R7 L3: the final destination path this target gives a report's
+    /// relative path (GitHub: the configured prefix joined); `None` = the
+    /// target names no remote paths, or the path is invalid.
+    fn remote_path(&self, _relative_path: &str) -> Option<String> {
+        None
+    }
+
+    /// R7 L3 (`publish-audit`): read-only, what the destination holds at
+    /// final path `path` at one fixed head: the head and the blob there
+    /// (`None` = no file). Never writes. The default answers with a
+    /// retryable error.
+    async fn inspect_remote_path(&self, _path: &str) -> Result<RemotePathState, PublishError> {
         Err(PublishError::api(
             501,
-            "this publish target cannot look up a report path",
+            "this publish target cannot inspect a remote path",
+        ))
+    }
+
+    /// R7 L3 (`publish-audit`): read-only, up to `limit` commits of the
+    /// destination's branch that touched final path `path`, newest first,
+    /// from `since` on (`None` = no bound). The default answers with a
+    /// retryable error.
+    async fn path_history(
+        &self,
+        _path: &str,
+        _since: Option<time::OffsetDateTime>,
+        _limit: u32,
+    ) -> Result<Vec<RemoteCommit>, PublishError> {
+        Err(PublishError::api(
+            501,
+            "this publish target cannot list the history of a path",
         ))
     }
 

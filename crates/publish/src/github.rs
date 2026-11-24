@@ -15,7 +15,10 @@ use rss_ai_news_domain::{
 use serde_json::{Value, json};
 
 use crate::error::{GitHubRequestContext, PublishError};
-use crate::target::{PublishTarget, PublishedArtifact, PublishedBatchArtifact, WriteGuard};
+use crate::target::{
+    PublishTarget, PublishedArtifact, PublishedBatchArtifact, RemoteCommit, RemotePathState,
+    WriteGuard,
+};
 
 /// GitHub remote-target configuration. The `token` field is a
 /// [`SecretString`] so its raw value is redacted by the type's own
@@ -218,20 +221,63 @@ impl PublishTarget for GitHubTarget {
     }
 
     /// One HEAD read, then the file at the joined path at that commit.
-    async fn find_report_path(
+    fn remote_path(&self, relative_path: &str) -> Option<String> {
+        self.join_path(relative_path).ok()
+    }
+
+    async fn inspect_remote_path(&self, path: &str) -> Result<RemotePathState, PublishError> {
+        let head_commit = self.head_commit_sha().await?;
+        let blob_sha = self.existing_sha_at(path, &head_commit).await?;
+        Ok(RemotePathState {
+            head_commit,
+            blob_sha,
+            receipt_target: self.remote_target_url(path),
+        })
+    }
+
+    async fn path_history(
         &self,
-        relative_path: &str,
-    ) -> Result<Option<PublishedArtifact>, PublishError> {
-        let final_path = self.join_path(relative_path)?;
-        let head_commit_sha = self.head_commit_sha().await?;
-        Ok(self
-            .existing_sha_at(&final_path, &head_commit_sha)
-            .await?
-            .map(|_| PublishedArtifact {
-                local_path: None,
-                commit_sha: Some(head_commit_sha),
-                remote_target: Some(self.remote_target_url(&final_path)),
-            }))
+        path: &str,
+        since: Option<time::OffsetDateTime>,
+        limit: u32,
+    ) -> Result<Vec<RemoteCommit>, PublishError> {
+        let mut route = format!(
+            "/repos/{}/{}/commits?sha={}&path={}&per_page={}",
+            self.cfg.owner,
+            self.cfg.repo,
+            encode_component(&self.cfg.branch),
+            encode_component(path),
+            limit.clamp(1, 100)
+        );
+        if let Some(since) = since
+            && let Ok(since) = since.format(&time::format_description::well_known::Rfc3339)
+        {
+            route.push_str(&format!("&since={}", encode_component(&since)));
+        }
+        let (value, _) = self.get_json("GET commits", &route).await?;
+        Ok(value
+            .as_array()
+            .map(|commits| {
+                commits
+                    .iter()
+                    .map(|commit| RemoteCommit {
+                        sha: commit["sha"].as_str().unwrap_or_default().to_string(),
+                        date: commit
+                            .pointer("/commit/committer/date")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        message: commit
+                            .pointer("/commit/message")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     async fn publish_many(

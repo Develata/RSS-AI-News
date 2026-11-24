@@ -30,12 +30,12 @@ pub use ingest::{
     IngestFlow, IngestOptions, IngestSourceOutcome, IngestSourceStatus, IngestSummary,
 };
 pub use publish::{
-    PublishFlow, PublishFreezeOptions, PublishFreezeOutcome, PublishFreezeStatus,
-    PublishInitOptions, PublishInitOutcome, PublishRemoteBatchItemOptions,
-    PublishRemoteBatchOptions, PublishRemoteBatchOutcome, PublishRemoteOptions,
-    PublishRemoteOutcome, PublishRemoteStatus, PublishRenderOptions, PublishRenderOutcome,
-    PublishRenderStatus, PublishStoreLocalOptions, PublishStoreLocalOutcome,
-    PublishStoreLocalStatus,
+    AuditConfirm, AuditConfirmation, AuditEvidence, AuditRecord, AuditRefusal, PublishFlow,
+    PublishFreezeOptions, PublishFreezeOutcome, PublishFreezeStatus, PublishInitOptions,
+    PublishInitOutcome, PublishRemoteBatchItemOptions, PublishRemoteBatchOptions,
+    PublishRemoteBatchOutcome, PublishRemoteOptions, PublishRemoteOutcome, PublishRemoteStatus,
+    PublishRenderOptions, PublishRenderOutcome, PublishRenderStatus, PublishStoreLocalOptions,
+    PublishStoreLocalOutcome, PublishStoreLocalStatus,
 };
 pub use rebuild_report::{RebuildReportFlow, RebuildReportOptions};
 pub use recent_entries::{

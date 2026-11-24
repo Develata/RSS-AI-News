@@ -5,11 +5,13 @@
 use std::{fs, path::Path};
 
 use rss_ai_news_cli::{
-    args::{AiRunArgs, Cli, Command, LogFormat, OutputFormat, PublishArgs, RunArgs},
+    args::{
+        AiRunArgs, Cli, Command, LogFormat, OutputFormat, PublishArgs, PublishAuditArgs, RunArgs,
+    },
     commands::{
         ai_run,
         publish::{self, StageVerdict},
-        publish_all, run,
+        publish_all, publish_audit, run,
     },
     exit_code::ExitCode,
     output::CommandSummary,
@@ -701,6 +703,91 @@ async fn seed_persisted_article(pool: &sqlx::SqlitePool, category: &str) {
         .execute(pool)
         .await
         .expect("link");
+}
+
+/// R7 L3: `publish-audit` lists the failed-unknown records — here with no
+/// GitHub configured, so the missing evidence is named per record and the
+/// listing still succeeds — `--found` without a destination is refused
+/// (exit 1, nothing written), `--absent <ID>` rules the record out (exit 0,
+/// `remote_write_absent`), and a record that is no longer failed-unknown, or
+/// an unknown id, is refused.
+#[tokio::test]
+async fn publish_audit_lists_and_confirms_failed_unknown_records() {
+    let temp = TempDir::new().expect("temp dir");
+    let db_path = temp.path().join("rss.sqlite");
+    write_config(temp.path(), &db_path, &temp.path().join("output"));
+    let pool = migrated_pool(&db_path).await;
+    let id = insert_pending_record(&pool, "ai").await;
+    sqlx::query(
+        "UPDATE publish_records SET state = 'failed', last_error_kind = 'remote_write_unverified', \
+         last_error = 'quarantined at upgrade (was stored_local/none): ', \
+         remote_target = 'o/r:main' WHERE id = ?",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let audit = |args: PublishAuditArgs| {
+        let mut cli = cli_for(temp.path(), "ai");
+        cli.command = Command::PublishAudit(args.clone());
+        async move { publish_audit::run(&cli, &args).await.expect("audit runs") }
+    };
+    let kind = || {
+        let db_path = db_path.clone();
+        async move {
+            let pool = build_sqlite_pool(&db_path, 1, 5_000).await.expect("pool");
+            let kind: Option<String> =
+                sqlx::query_scalar("SELECT last_error_kind FROM publish_records WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            pool.close().await;
+            kind
+        }
+    };
+
+    let listed = audit(PublishAuditArgs::default()).await;
+    assert_eq!(listed.exit_code(), ExitCode::Success);
+    assert_eq!(listed.records.len(), 1);
+    let record = &listed.records[0];
+    assert_eq!((record.publish_record_id, record.kind), (id, "legacy"));
+    assert!(
+        record.evidence_errors[0].contains("no remote target"),
+        "{:?}",
+        record.evidence_errors
+    );
+    let json = serde_json::to_value(&listed).unwrap();
+    assert_eq!(json["records"][0]["kind"], "legacy");
+
+    let refused = audit(PublishAuditArgs {
+        found: Some(id),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(refused.exit_code(), ExitCode::RuntimeError);
+    assert_eq!(refused.errors()[0].kind, "publish_audit_refused");
+    assert_eq!(kind().await.as_deref(), Some("remote_write_unverified"));
+
+    let absent = audit(PublishAuditArgs {
+        absent: Some(id),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(absent.exit_code(), ExitCode::Success);
+    assert_eq!(absent.action.as_ref().unwrap().result, "confirmed");
+    assert_eq!(kind().await.as_deref(), Some("remote_write_absent"));
+
+    for id in [id, 999_999] {
+        let again = audit(PublishAuditArgs {
+            absent: Some(id),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(again.exit_code(), ExitCode::RuntimeError, "{id}");
+    }
+    assert!(audit(PublishAuditArgs::default()).await.records.is_empty());
 }
 
 async fn migrated_pool(db_path: &Path) -> sqlx::SqlitePool {

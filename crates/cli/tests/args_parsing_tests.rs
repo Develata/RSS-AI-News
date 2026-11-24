@@ -608,3 +608,60 @@ fn processing_batch_sizes_have_explicit_bounds() {
         }
     }
 }
+
+/// R7 L3: `publish-audit` lists without a flag; `--found` and `--absent`
+/// exclude each other; `--path` goes with `--found` only.
+#[tokio::test]
+async fn args_parsing_parses_publish_audit() {
+    let cli = Cli::try_parse_from(["rss-ai-news", "publish-audit"]).expect("parse");
+    match cli.command {
+        Command::PublishAudit(args) => {
+            assert_eq!((args.found, args.absent, args.path), (None, None, None));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+    let cli = Cli::try_parse_from([
+        "rss-ai-news",
+        "publish-audit",
+        "--found",
+        "7",
+        "--path",
+        "reports/a.md",
+    ])
+    .expect("parse");
+    match cli.command {
+        Command::PublishAudit(args) => {
+            assert_eq!(args.found, Some(7));
+            assert_eq!(args.path.as_deref(), Some("reports/a.md"));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+    for argv in [
+        vec![
+            "rss-ai-news",
+            "publish-audit",
+            "--found",
+            "1",
+            "--absent",
+            "2",
+        ],
+        vec![
+            "rss-ai-news",
+            "publish-audit",
+            "--absent",
+            "1",
+            "--path",
+            "p.md",
+        ],
+    ] {
+        let error = Cli::try_parse_from(&argv).expect_err("rejected");
+        assert!(
+            matches!(
+                error.kind(),
+                ErrorKind::ArgumentConflict | ErrorKind::MissingRequiredArgument
+            ),
+            "{argv:?}: {error}"
+        );
+    }
+    assert!(!Command::PublishAudit(Default::default()).accepts_dry_run());
+}

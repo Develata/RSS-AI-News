@@ -3531,7 +3531,7 @@ fn settle_freeze_opts() -> rss_ai_news_runtime::PublishFreezeOptions {
 }
 
 /// `owner/repo:main`. A recorded write is found iff its path contains one of
-/// `found`; a report path exists iff it contains one of `found`; lookups at
+/// `found`; lookups at
 /// paths containing one of `failing` fail, at paths containing one of
 /// `rate_limited` are rate limited for an hour. Every lookup is remembered.
 struct SettleTarget {
@@ -3610,18 +3610,6 @@ impl PublishTarget for SettleTarget {
                 },
                 candidates[0].clone(),
             )
-        }))
-    }
-
-    async fn find_report_path(
-        &self,
-        relative_path: &str,
-    ) -> Result<Option<PublishedArtifact>, PublishError> {
-        let path = format!("reports/{relative_path}");
-        Ok(self.answer(&path)?.then(|| PublishedArtifact {
-            local_path: None,
-            commit_sha: Some("settle-commit".to_string()),
-            remote_target: Some(format!("github://owner/repo/main/{path}")),
         }))
     }
 }

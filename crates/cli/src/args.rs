@@ -145,6 +145,8 @@ pub enum Command {
     Publish(PublishArgs),
     /// 生成并发布所有分类的日报；远端发布合并为一次 commit
     PublishAll(PublishArgs),
+    /// 列出结果未知（failed-unknown）的发布记录及远端只读证据；--found / --absent 由运维确认其结果
+    PublishAudit(PublishAuditArgs),
     /// 健康检查：配置、数据库、外部依赖；--deep 额外校验数据不变量
     Doctor(DoctorArgs),
     /// 离线重放已留档的 feed / HTML / AI 原始输入
@@ -175,6 +177,7 @@ impl Command {
             Self::AiRun(_) => "ai-run",
             Self::Publish(_) => "publish",
             Self::PublishAll(_) => "publish-all",
+            Self::PublishAudit(_) => "publish-audit",
             Self::Doctor(_) => "doctor",
             Self::Replay(_) => "replay",
             Self::Backfill(_) => "backfill",
@@ -208,6 +211,7 @@ impl Command {
             | Self::AiRun(_)
             | Self::Publish(_)
             | Self::PublishAll(_)
+            | Self::PublishAudit(_)
             | Self::Backfill(_)
             | Self::Run(_)
             | Self::DecisionRun(_) => false,
@@ -263,6 +267,21 @@ pub struct PublishArgs {
     /// 为同一天再生成一份新的发布批次（旧记录保留）
     #[arg(long)]
     pub force: bool,
+}
+
+/// `publish-audit` (R7 L3, ADR 0012 §3). Without a flag it lists the
+/// failed-unknown records (of `--category`, or all), read-only.
+#[derive(Args, Debug, Clone, Default)]
+pub struct PublishAuditArgs {
+    /// 确认该记录的报告已在远端：在 --path（默认记录的路径，否则按当前配置渲染的路径）于 HEAD 有文件时记回执并晋升文章
+    #[arg(long, value_name = "ID", conflicts_with = "absent")]
+    pub found: Option<i64>,
+    /// 与 --found 同用：确认的远端最终路径（含 github_path_prefix）
+    #[arg(long, value_name = "PATH", requires = "found", conflicts_with = "absent")]
+    pub path: Option<String>,
+    /// 确认该记录的报告不在远端：置为 remote_write_absent，释放其文章（先输出证据）
+    #[arg(long, value_name = "ID")]
+    pub absent: Option<i64>,
 }
 
 #[derive(Args, Debug, Clone, Default)]

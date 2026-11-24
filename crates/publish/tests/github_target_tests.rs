@@ -682,11 +682,11 @@ async fn find_remote_blobs_reads_one_head_then_the_recorded_path() {
     ));
 }
 
-/// B1 / A2: the report-path check joins the prefix, reads HEAD once, and
-/// answers whether a file exists at that path at that commit (any content);
-/// a failed read is an error, never "absent".
+/// R7 L3: the audit's inspection of a path reads HEAD once and the blob at
+/// the path at that commit (none = no file); the report path is the prefix
+/// joined; a failed read is an error, never "absent".
 #[tokio::test]
-async fn find_report_path_checks_the_joined_path_at_one_head() {
+async fn inspect_remote_path_reads_one_head_then_the_path() {
     use wiremock::matchers::query_param;
     async fn mount_head(server: &MockServer) {
         Mock::given(method("GET"))
@@ -698,14 +698,18 @@ async fn find_report_path_checks_the_joined_path_at_one_head() {
             .mount(server)
             .await;
     }
-    for (response, found) in [
+    let final_path = target(&MockServer::start().await)
+        .remote_path("tech/2026-04-29.md")
+        .unwrap();
+    assert_eq!(final_path, "reports/tech/2026-04-29.md");
+    for (response, blob) in [
         (
             ResponseTemplate::new(200).set_body_json(json!({"sha": "any-bytes"})),
-            true,
+            Some("any-bytes"),
         ),
         (
             ResponseTemplate::new(404).set_body_json(json!({"message": "Not Found"})),
-            false,
+            None,
         ),
     ] {
         let server = MockServer::start().await;
@@ -717,18 +721,16 @@ async fn find_report_path_checks_the_joined_path_at_one_head() {
             .expect(1)
             .mount(&server)
             .await;
-        let artifact = target(&server)
-            .find_report_path("tech/2026-04-29.md")
+        let state = target(&server)
+            .inspect_remote_path(&final_path)
             .await
             .unwrap();
-        assert_eq!(artifact.is_some(), found);
-        if let Some(artifact) = artifact {
-            assert_eq!(artifact.commit_sha.as_deref(), Some("head-1"));
-            assert_eq!(
-                artifact.remote_target.as_deref(),
-                Some("github://owner/repo/main/reports/tech/2026-04-29.md")
-            );
-        }
+        assert_eq!(state.head_commit, "head-1");
+        assert_eq!(state.blob_sha.as_deref(), blob);
+        assert_eq!(
+            state.receipt_target,
+            "github://owner/repo/main/reports/tech/2026-04-29.md"
+        );
         server.verify().await;
     }
     let server = MockServer::start().await;
@@ -739,7 +741,67 @@ async fn find_report_path_checks_the_joined_path_at_one_head() {
         .mount(&server)
         .await;
     assert!(matches!(
-        target(&server).find_report_path("tech/2026-04-29.md").await,
+        target(&server).inspect_remote_path(&final_path).await,
         Err(PublishError::GitHubApiError { status: 503, .. })
     ));
+}
+
+/// R7 L3: the audit's history of a path asks for the branch's commits that
+/// touched it since a time, at most `limit`, and keeps sha, date and the
+/// first line of each message.
+#[tokio::test]
+async fn path_history_lists_the_branch_commits_of_a_path() {
+    use wiremock::matchers::query_param;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/commits"))
+        .and(query_param("sha", "main"))
+        .and(query_param("path", "reports/tech/2026-04-29.md"))
+        .and(query_param("per_page", "10"))
+        .and(query_param("since", "2026-04-28T00:00:00Z"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "sha": "c2",
+                "commit": {
+                    "message": "auto: publish tech 2026-04-29\n\nbody",
+                    "committer": {"date": "2026-04-29T08:00:00Z"}
+                }
+            },
+            {"sha": "c1", "commit": {"message": "earlier", "committer": {"date": null}}}
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let commits = target(&server)
+        .path_history(
+            "reports/tech/2026-04-29.md",
+            Some(
+                time::OffsetDateTime::parse(
+                    "2026-04-28T00:00:00Z",
+                    &time::format_description::well_known::Rfc3339,
+                )
+                .unwrap(),
+            ),
+            10,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        commits,
+        vec![
+            rss_ai_news_publish::RemoteCommit {
+                sha: "c2".to_string(),
+                date: Some("2026-04-29T08:00:00Z".to_string()),
+                message: "auto: publish tech 2026-04-29".to_string(),
+            },
+            rss_ai_news_publish::RemoteCommit {
+                sha: "c1".to_string(),
+                date: None,
+                message: "earlier".to_string(),
+            },
+        ]
+    );
+    server.verify().await;
 }
