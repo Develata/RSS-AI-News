@@ -39,6 +39,19 @@ pub enum CliError {
          abort them with `reindex --abort <id>` first; ids: {job_ids:?}"
     )]
     MigrateBlockedByRunningReindex { job_ids: Vec<i64>, count: usize },
+    /// DR-S3：写命令打开库时有待应用迁移，但存在 `pending`/`running` 的
+    /// reindex_jobs。与显式 `migrate run` 同一互斥：schema 不动，命令不执行。
+    /// 归为 RuntimeError → exit 1。
+    #[error(
+        "{pending_count} pending migration(s) {pending:?} not applied: {count} reindex job(s) still active — \
+         let them finish or abort them with `reindex --abort <id>`, then run `migrate run`; ids: {job_ids:?}",
+        pending_count = pending.len(),
+        count = job_ids.len()
+    )]
+    PendingMigrationsBlockedByRunningReindex {
+        pending: Vec<i64>,
+        job_ids: Vec<i64>,
+    },
     /// codex P4 评审 MEDIUM-2 修复：`migrate check` 检测到代码内嵌 migration
     /// 与数据库 `_sqlx_migrations` 表存在 drift（有未应用的版本号）。归为
     /// RuntimeError → exit 1（操作前提不满足，CI / 部署脚本据此触发 migrate run）。
@@ -98,6 +111,9 @@ impl CliError {
             Self::ReindexTargetRequired => "reindex_target_required",
             Self::ReindexCategoryFilterUnsupported => "reindex_category_filter_unsupported",
             Self::MigrateBlockedByRunningReindex { .. } => "migrate_blocked_by_running_reindex",
+            Self::PendingMigrationsBlockedByRunningReindex { .. } => {
+                "pending_migrations_blocked_by_running_reindex"
+            }
             Self::MigrateCheckPending { .. } => "migrate_check_pending",
             Self::MigrateCheckDrift { .. } => "migrate_check_drift",
             Self::RecentEntriesCategoryRequired => "recent_entries_category_required",
@@ -125,6 +141,7 @@ impl CliError {
             | Self::Io(_)
             | Self::Storage(_)
             | Self::MigrateBlockedByRunningReindex { .. }
+            | Self::PendingMigrationsBlockedByRunningReindex { .. }
             | Self::MigrateCheckPending { .. }
             | Self::MigrateCheckDrift { .. }
             | Self::RecentEntriesMigrationPending { .. }
@@ -167,7 +184,8 @@ impl CliError {
                  pending: {pending:?}, applied: {applied_count}",
                 pending.len()
             ),
-            Self::MigrateCheckDrift { .. } => self.to_string(),
+            Self::MigrateCheckDrift { .. }
+            | Self::PendingMigrationsBlockedByRunningReindex { .. } => self.to_string(),
             Self::RecentEntriesCategoryRequired => "recent-entries requires --category".to_string(),
             Self::RecentEntriesMigrationPending { pending } => format!(
                 "recent-entries blocked by {} pending migration version(s) — \

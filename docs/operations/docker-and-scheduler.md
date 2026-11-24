@@ -102,12 +102,15 @@ entrypoint 拼一行 `<RSS_CRON_SCHEDULE> /usr/local/bin/rss-ai-news --config-di
 - scheduler entrypoint 自身**不** migrate；
 - 任何**写命令**（`ingest`、`ai-run`、`publish`、`publish-all`、`run`、`backfill`、`reindex`（非 dry-run）、`decision-run`）打开数据库时都会先
   应用 pending migrations 并轮换 active config 版本，所以 cron 触发的第一条写命令会自动完成首次迁移；
+- 有待应用迁移、且存在 `pending` / `running` 的 reindex job 时，写命令与显式 `migrate run` 一样拒绝迁移：schema 不动，命令以 exit 1
+  （`pending_migrations_blocked_by_running_reindex`）退出。先等 job 完成或 `reindex --abort <id>`；`reindex --abort` 不受此限，
+  且在有待应用迁移时既不迁移也不轮换 config（DR-S3）。没有待应用迁移时活动 reindex job 不影响写命令；
 - 只读命令（`doctor`、`recent-entries`、`replay`、`rebuild-report`、`reindex --dry-run`）不 migrate；遇到 pending migration 时
   `doctor` 跳过 deep scan，其余报错退出。
 
 推荐做法：首次启动前与**每次升级镜像前**，用一次性 runtime 容器显式跑 `migrate run`（必要时再跑 `migrate check`），
 让 schema 变更只在一处、带可见输出地发生，而不是混在某个 cron job 的日志里；`migrate run` 在仍有活动 reindex job 时
-会拒绝执行。
+会拒绝执行（写命令遇到待应用迁移时同样拒绝，见上）。
 
 ```bash
 # 与 scheduler 同一个 compose 服务：镜像版本（.env 的 RSS_AI_NEWS_VERSION，经 compose 插值）、挂载、网络与

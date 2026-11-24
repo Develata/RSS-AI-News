@@ -23,18 +23,43 @@ use std::{sync::Arc, time::Duration};
 use time::OffsetDateTime;
 
 /// Only write commands migrate and rotate the active configuration.
+///
+/// Pending migrations are applied through
+/// [`crate::commands::migrate::migrate_for_write`]: refused, schema
+/// untouched, while a reindex job is `pending` / `running` (DR-S3), exactly
+/// as an explicit `migrate run` refuses.
 pub async fn open_write_storage(loaded: &LoadedConfig) -> Result<StoragePool, CliError> {
+    let pool = build_write_pool(loaded).await?;
+    crate::commands::migrate::migrate_for_write(&pool).await?;
+    ensure_active_config_version(&pool, &loaded.config_sha256).await?;
+    Ok(pool)
+}
+
+/// `reindex --abort` (DR-S3). Aborting the job is the remedy the write gate
+/// of [`open_write_storage`] names, so this opener is not gated: with
+/// migrations pending it applies none and does not rotate the config — the
+/// abort changes one `reindex_jobs` row (table present since 0002) on the
+/// schema as it is, and the next write command migrates. With nothing
+/// pending it is [`open_write_storage`] (drift is still rejected).
+pub async fn open_reindex_abort_storage(loaded: &LoadedConfig) -> Result<StoragePool, CliError> {
+    let pool = build_write_pool(loaded).await?;
+    if crate::commands::migrate::has_pending_migrations(&pool).await? {
+        return Ok(pool);
+    }
+    run_migrations(&pool).await?;
+    ensure_active_config_version(&pool, &loaded.config_sha256).await?;
+    Ok(pool)
+}
+
+async fn build_write_pool(loaded: &LoadedConfig) -> Result<StoragePool, CliError> {
     let app = &loaded.app;
     let url = resolve_storage_url(loaded)?;
-    let pool = StoragePool::build(
+    Ok(StoragePool::build(
         &url,
         app.database.max_connections,
         u32::try_from(app.database.busy_timeout_ms).unwrap_or(u32::MAX),
     )
-    .await?;
-    run_migrations(&pool).await?;
-    ensure_active_config_version(&pool, &loaded.config_sha256).await?;
-    Ok(pool)
+    .await?)
 }
 
 pub async fn open_read_storage(loaded: &LoadedConfig) -> Result<StoragePool, CliError> {

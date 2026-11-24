@@ -102,6 +102,46 @@ pub(crate) async fn check_pool(pool: &StoragePool) -> Result<MigrateCommandSumma
     Ok(result)
 }
 
+/// The migration step every write command takes when it opens the database
+/// (`open_write_storage`, DR-S3).
+///
+/// When embedded migrations are pending it applies the same reindex
+/// exclusion as an explicit `migrate run` (F15-11): with a `pending` /
+/// `running` reindex job the schema is left as it is and the command fails
+/// with [`CliError::PendingMigrationsBlockedByRunningReindex`]; otherwise a
+/// cron-triggered `run` would change the schema the explicit command just
+/// refused to. With nothing pending there is no schema change and no gate.
+///
+/// `run_migrations` is called in every other case, also when nothing is
+/// pending, so sqlx's rejection of a drifted history (checksum mismatch,
+/// unknown version) still stops every writer.
+pub(crate) async fn migrate_for_write(pool: &StoragePool) -> Result<(), CliError> {
+    let applied = applied_migration_versions(pool).await?;
+    let pending = pending_migration_versions(pool, &applied);
+    if !pending.is_empty() {
+        match assert_no_running_reindex(pool).await {
+            Ok(()) => {}
+            Err(CliError::MigrateBlockedByRunningReindex { job_ids, .. }) => {
+                return Err(CliError::PendingMigrationsBlockedByRunningReindex {
+                    pending,
+                    job_ids,
+                });
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    run_migrations(pool).await?;
+    Ok(())
+}
+
+/// Whether the embedded migrations are all applied (read-only, no gate).
+/// `reindex --abort` uses it to stay usable while the write gate above
+/// blocks: aborting the job is the remedy that gate names.
+pub(crate) async fn has_pending_migrations(pool: &StoragePool) -> Result<bool, CliError> {
+    let applied = applied_migration_versions(pool).await?;
+    Ok(!pending_migration_versions(pool, &applied).is_empty())
+}
+
 /// `migrate run` 阻塞门（F15-11）。若有 `pending`/`running` 状态的
 /// reindex_jobs，返回 [`CliError::MigrateBlockedByRunningReindex`]。
 ///
