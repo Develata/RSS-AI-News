@@ -23,10 +23,10 @@ use rss_ai_news_runtime::{
     PublishRemoteStatus,
 };
 use rss_ai_news_storage::{
-    AuthorizeOutcome, ClaimRequest, ClaimedPublishRecord, NewPublishRecord, PublishAdvanceExtras,
-    PublishRecord, PublishRecordRepository, PublishState, PublishTimestampField,
-    ReleaseFailureOutcome, SettleCandidate, StorageError, TerminalAdvanceOutcome,
-    UnverifiedWriteUpdate, WriteAuthorization,
+    AuthorizeOutcome, ClaimRequest, ClaimedPublishRecord, LocalPathHolder, NewPublishRecord,
+    PublishAdvanceExtras, PublishRecord, PublishRecordRepository, PublishState,
+    PublishTimestampField, ReleaseFailureOutcome, SettleCandidate, StorageError,
+    TerminalAdvanceOutcome, UnverifiedWriteUpdate, WriteAuthorization,
 };
 use sqlx::SqlitePool;
 use time::OffsetDateTime;
@@ -204,6 +204,10 @@ impl Recording {
 
 #[async_trait]
 impl PublishTarget for Recording {
+    fn batch_is_atomic(&self) -> bool {
+        self.inner.batch_is_atomic()
+    }
+
     async fn publish(&self, report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
         self.remember(report);
         self.inner.publish(report).await
@@ -571,6 +575,10 @@ const SCRIPTED_BLOB: &str = "scripted-blob";
 
 #[async_trait]
 impl PublishTarget for ScriptedTarget {
+    fn batch_is_atomic(&self) -> bool {
+        true
+    }
+
     async fn publish(&self, report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
         self.written.fetch_add(1, Ordering::SeqCst);
         Ok(Self::artifact(report, "single-commit"))
@@ -1117,6 +1125,15 @@ impl PublishRecordRepository for UnrecordedReceipts {
     ) -> Result<Vec<SettleCandidate>, StorageError> {
         self.inner
             .list_settle_skipped(category_key, target_identity, report_date_from, limit)
+            .await
+    }
+    async fn find_local_path_holder(
+        &self,
+        category_key: &str,
+        local_path: &str,
+    ) -> Result<Option<LocalPathHolder>, StorageError> {
+        self.inner
+            .find_local_path_holder(category_key, local_path)
             .await
     }
     async fn settle_found(
@@ -1813,6 +1830,10 @@ struct DiesAfterWrite(Arc<Recording>);
 
 #[async_trait]
 impl PublishTarget for DiesAfterWrite {
+    fn batch_is_atomic(&self) -> bool {
+        self.0.batch_is_atomic()
+    }
+
     async fn publish(&self, report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
         self.0.publish(report).await.expect("the write lands");
         std::future::pending().await
@@ -2229,6 +2250,10 @@ struct TakenOverBeforeWrite {
 
 #[async_trait]
 impl PublishTarget for TakenOverBeforeWrite {
+    fn batch_is_atomic(&self) -> bool {
+        self.inner.batch_is_atomic()
+    }
+
     async fn publish(&self, report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
         self.inner.publish(report).await
     }
@@ -2413,6 +2438,10 @@ const STALLED_BLOB: &str = "stalled-blob";
 
 #[async_trait]
 impl PublishTarget for StallsAtWrite {
+    fn batch_is_atomic(&self) -> bool {
+        true
+    }
+
     async fn publish(&self, _report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
         std::future::pending().await
     }
@@ -3103,6 +3132,10 @@ struct HolderAppearsAtWrite {
 
 #[async_trait]
 impl PublishTarget for HolderAppearsAtWrite {
+    fn batch_is_atomic(&self) -> bool {
+        self.inner.batch_is_atomic()
+    }
+
     async fn publish(&self, report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
         self.inner.publish(report).await
     }
@@ -3435,6 +3468,10 @@ impl SettleTarget {
 
 #[async_trait]
 impl PublishTarget for SettleTarget {
+    fn batch_is_atomic(&self) -> bool {
+        true
+    }
+
     async fn publish(&self, report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
         Ok(PublishedArtifact {
             local_path: None,
@@ -3730,6 +3767,10 @@ struct HangingLookups;
 
 #[async_trait]
 impl PublishTarget for HangingLookups {
+    fn batch_is_atomic(&self) -> bool {
+        true
+    }
+
     async fn publish(&self, _report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
         std::future::pending().await
     }
@@ -3893,4 +3934,195 @@ async fn settle_failure_does_not_block_the_freeze() {
     let events = settle_events(&pool).await;
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["outcome"], "unsettled");
+}
+
+// === stage 4: batch atomicity, unreadable refusal body ===
+
+/// R6: a target that lands each report on its own (no atomic batch). The
+/// first `publish` succeeds, every later one is refused with a 409.
+#[derive(Default)]
+struct MemberByMember {
+    written: Mutex<Vec<String>>,
+    batches: AtomicUsize,
+}
+
+#[async_trait]
+impl PublishTarget for MemberByMember {
+    async fn publish(&self, report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
+        let mut written = self.written.lock().unwrap();
+        written.push(report.category_key.clone());
+        if written.len() > 1 {
+            return Err(PublishError::api(409, "Conflict"));
+        }
+        Ok(ScriptedTarget::artifact(report, "member-commit"))
+    }
+
+    fn remote_blob(&self, report: &RenderedReport) -> Option<RemoteBlob> {
+        Some(RemoteBlob {
+            path: format!("dest/{}.md", report.category_key),
+            blob_sha: "member-blob".to_string(),
+        })
+    }
+
+    fn receipt_target(&self, path: &str) -> Option<String> {
+        Some(format!("github://owner/repo/main/{path}"))
+    }
+
+    async fn publish_many(
+        &self,
+        reports: &[RenderedReport],
+    ) -> Result<PublishedBatchArtifact, PublishError> {
+        self.batches.fetch_add(1, Ordering::SeqCst);
+        Ok(PublishedBatchArtifact {
+            commit_sha: Some("batch-commit".to_string()),
+            artifacts: reports
+                .iter()
+                .map(|report| ScriptedTarget::artifact(report, "batch-commit"))
+                .collect(),
+        })
+    }
+}
+
+/// R6: a batch for a target that cannot land it atomically is published
+/// member by member on the single-report path. The first member lands and
+/// advances; the second's PUT is refused (409), so — the single path's rule —
+/// its blob is removed again; a member not in `stored_local` is reported
+/// under its own id. There is no batch commit.
+#[tokio::test]
+async fn non_atomic_target_publishes_a_batch_member_by_member() {
+    let (_dir, pool) = make_test_pool().await;
+    let first = seed_stored_local(&pool).await;
+    let second = seed_stored_local(&pool).await;
+    set_category(&pool, first, "firstcat").await;
+    set_category(&pool, second, "secondcat").await;
+    let unclaimable = seed_rendered_publish_record(&pool, None, fixed_time()).await;
+    let target = Arc::new(MemberByMember::default());
+
+    let outcome = flow_for(&pool, target.clone(), None, 3, 30)
+        .publish_remote_batch(PublishRemoteBatchOptions {
+            items: vec![
+                batch_item(first, "First"),
+                batch_item(second, "Second"),
+                batch_item(unclaimable, "Rendered"),
+            ],
+        })
+        .await;
+
+    assert_eq!(outcome.commit_sha, None, "no batch commit");
+    assert_eq!(target.batches.load(Ordering::SeqCst), 0, "no batch write");
+    assert_eq!(
+        *target.written.lock().unwrap(),
+        vec!["firstcat".to_string(), "secondcat".to_string()]
+    );
+    let ids = outcome
+        .items
+        .iter()
+        .map(|item| item.publish_record_id)
+        .collect::<Vec<_>>();
+    assert_eq!(ids, vec![first, second, unclaimable]);
+    assert_eq!(outcome.items[2].status, PublishRemoteStatus::NothingToClaim);
+    assert_eq!(
+        outcome.items[0].status,
+        PublishRemoteStatus::PublishedRemote
+    );
+    assert_eq!(
+        outcome.items[0].commit_sha.as_deref(),
+        Some("member-commit")
+    );
+    assert!(
+        failed_with(&outcome.items[1].status, "github_api_error"),
+        "{:?}",
+        outcome.items[1].status
+    );
+    let (state, _, _, kind, _) = record_row(&pool, first).await;
+    assert_eq!((state.as_str(), kind), ("published_remote", None));
+    let (state, _, stage, kind, _) = record_row(&pool, second).await;
+    assert_eq!(
+        (state.as_str(), stage, kind.as_deref()),
+        ("stored_local", 1, Some("github_api_error")),
+        "charged, the real kind"
+    );
+    assert_eq!(recorded_write(&pool, second).await, (None, None), "removed");
+}
+
+/// A raw HTTP/1.1 server for an answer wiremock cannot give: every GET is
+/// a 404, every PUT gets `status` with its body cut off (Content-Length
+/// promises more than is sent before the connection closes). One request
+/// per connection. Returns the base URI and the PUT count.
+async fn short_body_server(status: &'static str) -> (String, Arc<AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uri = format!("http://{}", listener.local_addr().unwrap());
+    let puts = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&puts);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut head = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if socket.read(&mut byte).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                head.push(byte[0]);
+            }
+            let text = String::from_utf8_lossy(&head).into_owned();
+            let length = text
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            let mut body = vec![0_u8; length];
+            if socket.read_exact(&mut body).await.is_err() {
+                continue;
+            }
+            let response = if text.starts_with("PUT ") {
+                counter.fetch_add(1, Ordering::SeqCst);
+                format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                     content-length: 200\r\nconnection: close\r\n\r\n{{\"message\":"
+                )
+            } else {
+                let body = r#"{"message":"Not Found"}"#;
+                format!(
+                    "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        }
+    });
+    (uri, puts)
+}
+
+/// R6: the PUT's 409 arrived but its body broke off. The refusal keeps its
+/// status instead of reading as a 503 that may have landed, so the single
+/// path removes its own blob: the real kind, no candidates, no HEAD check.
+#[tokio::test]
+async fn refused_put_with_an_unreadable_body_removes_its_own_blob() {
+    let (_dir, pool) = make_test_pool().await;
+    let id = seed_stored_local(&pool).await;
+    let (uri, puts) = short_body_server("409 Conflict").await;
+
+    let outcome = flow_for(&pool, Recording::new(&uri), None, 3, 30)
+        .publish_remote_record(id, remote_opts())
+        .await;
+
+    assert!(
+        failed_with(&outcome.status, "github_api_error"),
+        "{:?}",
+        outcome.status
+    );
+    assert_eq!(puts.load(Ordering::SeqCst), 1);
+    let (state, _, stage, kind, _) = record_row(&pool, id).await;
+    assert_eq!(
+        (state.as_str(), stage, kind.as_deref()),
+        ("stored_local", 1, Some("github_api_error")),
+        "charged, the real kind"
+    );
+    assert_eq!(recorded_write(&pool, id).await, (None, None), "removed");
 }

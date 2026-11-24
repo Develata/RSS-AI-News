@@ -1415,3 +1415,54 @@ async fn sqlite_deferred_retry_keeps_state_refunds_the_claim_and_persists_the_wa
             .unwrap();
     assert_eq!(wait, None, "None clears the wait");
 }
+
+/// B2: the holder of a local path is the lowest-id record of another
+/// category whose `local_path` is that exact spelling, in any state.
+#[tokio::test]
+async fn sqlite_local_path_holder_is_another_categorys_record_at_that_spelling() {
+    let (_dir, pool) = make_test_pool().await;
+    let repo = PublishRecordRepo::new(pool.clone());
+    let path = "/out/01/02.md";
+    let mut ids = Vec::new();
+    for (key, category, state, local_path) in [
+        ("lp-1", "ai", "published_local", Some(path)),
+        ("lp-2", "math", "failed", Some(path)),
+        ("lp-3", "news", "stored_local", None),
+    ] {
+        let id = seed_record(&pool, key, state, 0, None).await;
+        sqlx::query("UPDATE publish_records SET category_key = ?, local_path = ? WHERE id = ?")
+            .bind(category)
+            .bind(local_path)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    let holder = |id: i64, category: &str| {
+        Some(rss_ai_news_storage::LocalPathHolder {
+            id,
+            category_key: category.to_string(),
+        })
+    };
+    for (category, local_path, expected, why) in [
+        (
+            "news",
+            path,
+            holder(ids[0], "ai"),
+            "lowest id of the others",
+        ),
+        ("ai", path, holder(ids[1], "math"), "own category skipped"),
+        ("math", path, holder(ids[0], "ai"), "any state holds"),
+        ("news", "/out/./01/02.md", None, "compared as stored"),
+        ("news", "/out/01/03.md", None, "other path"),
+    ] {
+        assert_eq!(
+            repo.find_local_path_holder(category, local_path)
+                .await
+                .unwrap(),
+            expected,
+            "{why}"
+        );
+    }
+}

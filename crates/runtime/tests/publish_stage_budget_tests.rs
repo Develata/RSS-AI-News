@@ -34,6 +34,10 @@ struct FlakyRemote {
 
 #[async_trait]
 impl PublishTarget for FlakyRemote {
+    fn batch_is_atomic(&self) -> bool {
+        true
+    }
+
     async fn publish(&self, report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
         if self
             .failures

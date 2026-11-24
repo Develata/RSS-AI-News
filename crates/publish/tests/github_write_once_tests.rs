@@ -17,6 +17,8 @@ type Log = Arc<Mutex<Vec<(String, String)>>>;
 /// What the server does with one request: answer `(status line, extra
 /// headers, JSON body)`, or `None` = read the request, then drop the
 /// connection without any response (the write was applied, the answer lost).
+/// Extra headers that set `content-length` replace the computed one, so a
+/// larger value cuts the body off when the connection closes.
 type Reply = Option<(&'static str, String, String)>;
 
 /// Serves connections until the test ends. `route` sees the current request
@@ -67,9 +69,13 @@ where
                 drop(socket);
                 continue;
             };
+            let length = if headers.to_ascii_lowercase().contains("content-length:") {
+                String::new()
+            } else {
+                format!("content-length: {}\r\n", reply.len())
+            };
             let response = format!(
-                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{reply}",
-                reply.len()
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{headers}{length}connection: close\r\n\r\n{reply}"
             );
             socket.write_all(response.as_bytes()).await.unwrap();
             socket.shutdown().await.unwrap();
@@ -181,4 +187,84 @@ async fn rate_limited_request_is_not_resent_by_the_client() {
         "{error:?}"
     );
     assert_eq!(log.lock().unwrap().len(), 1, "one request in the window");
+}
+
+/// `status` with extra headers and a body cut off after its first bytes.
+fn short_body(status: &'static str, headers: &str) -> Reply {
+    Some((
+        status,
+        format!("{headers}content-length: 200\r\n"),
+        r#"{"message":"#.to_string(),
+    ))
+}
+
+/// One publish whose create PUT is answered by `put`; every other request
+/// is answered as on an empty branch at `head-commit`.
+async fn publish_with_put_answer(put: fn() -> Reply) -> (PublishError, Vec<(String, String)>) {
+    let (uri, log) = router(move |line, _body, _log| {
+        if line.starts_with(&format!("PUT {CONTENTS} ")) {
+            put()
+        } else if line.starts_with("GET /repos/owner/repo/git/ref/heads/main ") {
+            json("200 OK", r#"{"object":{"sha":"head-commit"}}"#)
+        } else {
+            json("404 Not Found", r#"{"message":"Not Found"}"#)
+        }
+    })
+    .await;
+    let error = target(&uri).publish(&report()).await.unwrap_err();
+    let log = log.lock().unwrap().clone();
+    assert_eq!(count(&log, "PUT "), 1, "{log:?}");
+    (error, log)
+}
+
+/// R6: the status of a refused PUT arrived but its body broke off. The
+/// error is classified by that status, as for an oversized body: a 409
+/// stays a definite refusal, a 429 a rate limit — not a synthesized 503
+/// that reads as "may have landed".
+#[tokio::test]
+async fn unreadable_refusal_body_keeps_the_status() {
+    use rss_ai_news_domain::error::ClassifiedError;
+
+    let (error, log) = publish_with_put_answer(|| short_body("409 Conflict", "")).await;
+    assert!(
+        matches!(
+            &error,
+            PublishError::GitHubApiError { status: 409, message, .. }
+                if message.contains("response body unreadable")
+        ),
+        "{error:?}"
+    );
+    assert!(error.is_definite_refusal());
+    assert_eq!(
+        count(&log, "GET /repos/owner/repo/git/ref/"),
+        0,
+        "no HEAD check"
+    );
+
+    let (error, _) =
+        publish_with_put_answer(|| short_body("429 Too Many Requests", "retry-after: 120\r\n"))
+            .await;
+    // `retry-after: 120` sets the wait, read from the headers alone.
+    assert!(
+        matches!(
+            error,
+            PublishError::GitHubRateLimit { reset_at, .. }
+                if reset_at > time::OffsetDateTime::now_utc() + time::Duration::seconds(60)
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.error_kind(), "github_rate_limit");
+    assert!(error.is_definite_refusal());
+}
+
+/// R6 control: a 2xx whose body broke off may still have been applied, so
+/// it stays ambiguous and the HEAD check decides (here: absent at HEAD).
+#[tokio::test]
+async fn unreadable_success_body_stays_ambiguous() {
+    let (error, log) = publish_with_put_answer(|| short_body("201 Created", "")).await;
+    assert!(!error.is_definite_refusal(), "{error:?}");
+    assert!(
+        count(&log, "GET /repos/owner/repo/git/ref/heads/main ") >= 1,
+        "the HEAD check ran: {log:?}"
+    );
 }

@@ -12,7 +12,7 @@ use crate::{ClaimRequest, ReleaseFailureOutcome, StorageError, StoragePool, clas
 
 use super::{
     publish_record::{
-        AuthorizeOutcome, ClaimedPublishRecord, MAX_RECORDS_PER_WRITE_CHECK,
+        AuthorizeOutcome, ClaimedPublishRecord, LocalPathHolder, MAX_RECORDS_PER_WRITE_CHECK,
         MAX_UNVERIFIED_CANDIDATES, NewPublishRecord, PENDING_WRITE_NOTE, PublishAdvanceExtras,
         PublishRecord, PublishRecordRepo, PublishRecordRepository, PublishState,
         PublishTimestampField, SettleCandidate, TerminalAdvanceOutcome, TerminalAdvanceStatus,
@@ -20,7 +20,7 @@ use super::{
     },
     publish_record_sql::{
         ADVANCE_LOCAL_SQL, ADVANCE_REMOTE_SQL, ADVANCE_RENDERED_SQL, ADVANCE_SNAPSHOT_SQL,
-        AUTHORIZE_OWNED_RECORDS_PREFIX_SQL, CREATE_IF_NEW_SQL,
+        AUTHORIZE_OWNED_RECORDS_PREFIX_SQL, CREATE_IF_NEW_SQL, FIND_LOCAL_PATH_HOLDER_SQL,
         FIND_REMOTE_DESTINATION_HOLDER_PG_SQL, FIND_REMOTE_DESTINATION_HOLDER_SQLITE_SQL,
         LIST_SETTLE_CANDIDATES_PG_SQL, LIST_SETTLE_CANDIDATES_SQLITE_SQL,
         LIST_SETTLE_SKIPPED_PG_SQL, LIST_SETTLE_SKIPPED_SQLITE_SQL, LOCK_REMOTE_DESTINATION_PG_SQL,
@@ -660,6 +660,30 @@ impl PublishRecordRepository for PublishRecordRepo {
                     .bind(report_date_from)
                     .bind(i64::from(limit))
                     .fetch_all(p)
+                    .await
+            }
+        }
+        .map_err(StorageError::from)
+    }
+
+    async fn find_local_path_holder(
+        &self,
+        category_key: &str,
+        local_path: &str,
+    ) -> Result<Option<LocalPathHolder>, StorageError> {
+        match self.storage_pool() {
+            StoragePool::Sqlite(p) => {
+                sqlx::query_as::<_, LocalPathHolder>(FIND_LOCAL_PATH_HOLDER_SQL)
+                    .bind(local_path)
+                    .bind(category_key)
+                    .fetch_optional(p)
+                    .await
+            }
+            StoragePool::Postgres(p) => {
+                sqlx::query_as::<_, LocalPathHolder>(FIND_LOCAL_PATH_HOLDER_SQL)
+                    .bind(local_path)
+                    .bind(category_key)
+                    .fetch_optional(p)
                     .await
             }
         }

@@ -85,6 +85,16 @@ impl GitHubTarget {
         })
     }
 
+    /// A target over a caller-built client. The client must not retry
+    /// requests (build it with `add_retry_config(RetryConfig::None)`, as
+    /// [`Self::new`] and [`Self::with_base_uri`] do): Octocrab's default
+    /// `Simple(3)` resends a request after a transport error, a 5xx or a 429,
+    /// and a resent write that already landed is refused by GitHub (the
+    /// file's `sha` or the branch moved), so the landed write would read as
+    /// refused; a resent 429 spends the rate-limit window inside one claim.
+    /// The production constructors also set connect / read / write timeouts.
+    /// This constructor cannot check the client's retry policy (Octocrab does
+    /// not expose it), so it is the caller's responsibility.
     pub fn with_client(cfg: GitHubTargetConfig, client: Arc<Octocrab>) -> Self {
         Self { cfg, client }
     }
@@ -122,6 +132,12 @@ impl GitHubTarget {
 impl PublishTarget for GitHubTarget {
     fn target_identity(&self) -> Option<String> {
         Some(self.identity())
+    }
+
+    /// One commit for the whole batch, applied by one fast-forward ref
+    /// update: all or nothing.
+    fn batch_is_atomic(&self) -> bool {
+        true
     }
 
     async fn publish(&self, report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
@@ -328,10 +344,13 @@ impl GitHubTarget {
             }
             existing_sha = at_head;
         }
-        // R5-9: after the read the PUT is conditional on (its `sha`: the blob
-        // being replaced, or none to create). A takeover after this check is
-        // refused by GitHub itself: a replaced blob no longer matches `sha`,
-        // and a create without `sha` fails once the file exists.
+        // R5-9 / R6: after the read the PUT is conditional on (its `sha`: the
+        // blob being replaced, or none to create). GitHub checks only that
+        // `sha`: a PUT whose `sha` no longer names the file there is refused
+        // (409 / 422), and a create without `sha` fails once the file exists.
+        // A takeover that changes nothing at this path between the
+        // authorisation and the PUT is not seen by GitHub: that window stays
+        // (ADR 0012 §3, residuals).
         if let Some(guard) = guard {
             guard.confirm().await?;
         }
@@ -497,9 +516,11 @@ impl GitHubTarget {
         let commit_sha = self
             .create_commit(&commit_message, &tree_sha, &head_commit_sha)
             .await?;
-        // R5-9: after the HEAD read the commit is built on, before the ref
-        // update. A takeover after this check moves the branch, and the
-        // fast-forward-only update is refused (422).
+        // R5-9 / R6: after the HEAD read the commit is built on, before the
+        // ref update. GitHub checks only that the update is a fast-forward
+        // (`force: false`): a takeover that moved the branch first gets this
+        // update refused (422); one that has not moved it yet does not. That
+        // window after the authorisation stays (ADR 0012 §3, residuals).
         if let Some(guard) = guard {
             guard.confirm().await?;
         }
@@ -883,13 +904,28 @@ async fn read_response_body(response: GitHubResponse) -> Result<Bytes, PublishEr
         .map_err(|error| {
             if error.is::<http_body_util::LengthLimitError>() {
                 too_large()
-            } else {
+            } else if (200..300).contains(&status) {
+                // A write may have been applied: ambiguous, so the HEAD check
+                // decides (see `is_ambiguous_write_failure`).
                 PublishError::api(
                     503,
                     rss_ai_news_domain::error::truncate_diagnostic(
                         format!("failed reading GitHub response: {error}"),
                         512,
                     ),
+                )
+            } else {
+                // R6: the status arrived; only the body is lost. Classified by
+                // the real status (a 409 / 422 stays a refusal, a 429 a rate
+                // limit), as the oversized branch does, instead of a
+                // synthesized 503.
+                classify::classify_github_response(
+                    status,
+                    rss_ai_news_domain::error::truncate_diagnostic(
+                        format!("response body unreadable: {error}"),
+                        512,
+                    ),
+                    &rate_limit,
                 )
             }
         })

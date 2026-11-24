@@ -295,6 +295,10 @@ struct MockSuccessTarget;
 
 #[async_trait]
 impl PublishTarget for MockSuccessTarget {
+    fn batch_is_atomic(&self) -> bool {
+        true
+    }
+
     async fn publish(&self, _report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
         Ok(PublishedArtifact {
             local_path: None,
@@ -308,6 +312,10 @@ struct MockBatchSuccessTarget;
 
 #[async_trait]
 impl PublishTarget for MockBatchSuccessTarget {
+    fn batch_is_atomic(&self) -> bool {
+        true
+    }
+
     async fn publish(&self, report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
         Ok(PublishedArtifact {
             local_path: None,
@@ -341,6 +349,10 @@ struct MockRateLimitTarget;
 
 #[async_trait]
 impl PublishTarget for MockRateLimitTarget {
+    fn batch_is_atomic(&self) -> bool {
+        true
+    }
+
     async fn publish(&self, _report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
         Err(PublishError::rate_limit(
             OffsetDateTime::from_unix_timestamp(1_800).unwrap(),
@@ -352,6 +364,10 @@ struct MockAuthFailTarget;
 
 #[async_trait]
 impl PublishTarget for MockAuthFailTarget {
+    fn batch_is_atomic(&self) -> bool {
+        true
+    }
+
     async fn publish(&self, _report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
         Err(PublishError::auth("bad token"))
     }
@@ -446,6 +462,10 @@ async fn publish_remote_deadline_also_bounds_preparation() {
 
 #[async_trait]
 impl PublishTarget for NeverCompletesTarget {
+    fn batch_is_atomic(&self) -> bool {
+        true
+    }
+
     async fn publish(&self, _report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
         std::future::pending().await
     }
@@ -546,6 +566,10 @@ impl IdentifiedTarget {
 
 #[async_trait]
 impl PublishTarget for IdentifiedTarget {
+    fn batch_is_atomic(&self) -> bool {
+        true
+    }
+
     async fn publish(&self, report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
         self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(PublishedArtifact {
@@ -768,6 +792,10 @@ struct RateLimitedOnce {
 
 #[async_trait]
 impl PublishTarget for RateLimitedOnce {
+    fn batch_is_atomic(&self) -> bool {
+        true
+    }
+
     async fn publish(&self, report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
         if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
             return Err(PublishError::rate_limit(self.reset_at));
@@ -946,6 +974,10 @@ struct LeaseStolenThenRateLimited {
 
 #[async_trait]
 impl PublishTarget for LeaseStolenThenRateLimited {
+    fn batch_is_atomic(&self) -> bool {
+        true
+    }
+
     async fn publish(&self, _report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
         sqlx::query("UPDATE publish_records SET lease_owner = 'another-worker'")
             .execute(&self.pool)
@@ -1092,6 +1124,10 @@ struct LandedButUnansweredTarget {
 
 #[async_trait]
 impl PublishTarget for LandedButUnansweredTarget {
+    fn batch_is_atomic(&self) -> bool {
+        true
+    }
+
     async fn publish(&self, _report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
         std::future::pending().await
     }
@@ -1628,6 +1664,10 @@ struct UnansweredAndUncheckableTarget;
 
 #[async_trait]
 impl PublishTarget for UnansweredAndUncheckableTarget {
+    fn batch_is_atomic(&self) -> bool {
+        true
+    }
+
     async fn publish(&self, _report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
         std::future::pending().await
     }

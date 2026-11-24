@@ -390,6 +390,10 @@ pub(super) const LOCK_REMOTE_DESTINATION_PG_SQL: &str =
 /// destination lock sees what the previous holder committed.
 pub(super) const SET_READ_COMMITTED_PG_SQL: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
 
+/// B2: another category's record that stored its report at local path `$1`
+/// (`$2` = this record's category, `$3` = its id).
+pub(super) const FIND_LOCAL_PATH_HOLDER_SQL: &str = "SELECT id, category_key FROM publish_records WHERE local_path = $1 AND category_key <> $2 ORDER BY id ASC LIMIT 1";
+
 // ── B1 settle ──────────────────────────────────────────────────────────
 
 /// Columns of a settle candidate (the claim projection).

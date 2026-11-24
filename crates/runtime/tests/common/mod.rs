@@ -683,6 +683,10 @@ pub struct MockFailingTarget;
 
 #[async_trait]
 impl PublishTarget for MockFailingTarget {
+    fn batch_is_atomic(&self) -> bool {
+        true
+    }
+
     async fn publish(&self, _report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
         Err(PublishError::LocalIoError(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -710,6 +714,14 @@ impl MockOnceRetryableThenInner {
 
 #[async_trait]
 impl PublishTarget for MockOnceRetryableThenInner {
+    fn batch_is_atomic(&self) -> bool {
+        self.inner.batch_is_atomic()
+    }
+
+    fn local_path(&self, report: &RenderedReport) -> Option<String> {
+        self.inner.local_path(report)
+    }
+
     async fn publish(&self, report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
         let n = self.attempts.fetch_add(1, Ordering::SeqCst);
         if n == 0 {

@@ -2293,3 +2293,55 @@ async fn pg_snapshot_ownership_conflict_prefers_published_then_lowest_id() {
         )
     );
 }
+
+/// B2 (PG): same holder rule as SQLite.
+#[tokio::test]
+#[ignore = "需要 docker daemon"]
+async fn pg_local_path_holder_is_another_categorys_record_at_that_spelling() {
+    let ctx = make_pg_test_pool().await;
+    let (repo, ids) = pg_destination_records(&ctx, "lp").await;
+    let path = "/out/01/02.md";
+    for (id, category, state, local_path) in [
+        (ids[0], "ai", "published_local", Some(path)),
+        (ids[1], "math", "failed", Some(path)),
+        (ids[2], "news", "stored_local", None),
+    ] {
+        sqlx::query(
+            "UPDATE publish_records SET category_key = $1, state = $2, local_path = $3 \
+             WHERE id = $4",
+        )
+        .bind(category)
+        .bind(state)
+        .bind(local_path)
+        .bind(id)
+        .execute(ctx.pg_pool())
+        .await
+        .unwrap();
+    }
+    let holder = |id: i64, category: &str| {
+        Some(rss_ai_news_storage::LocalPathHolder {
+            id,
+            category_key: category.to_string(),
+        })
+    };
+    for (category, local_path, expected, why) in [
+        (
+            "news",
+            path,
+            holder(ids[0], "ai"),
+            "lowest id of the others",
+        ),
+        ("ai", path, holder(ids[1], "math"), "own category skipped"),
+        ("math", path, holder(ids[0], "ai"), "any state holds"),
+        ("news", "/out/./01/02.md", None, "compared as stored"),
+        ("news", "/out/01/03.md", None, "other path"),
+    ] {
+        assert_eq!(
+            repo.find_local_path_holder(category, local_path)
+                .await
+                .unwrap(),
+            expected,
+            "{why}"
+        );
+    }
+}

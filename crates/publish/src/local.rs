@@ -24,6 +24,18 @@ impl LocalFsTarget {
 
 #[async_trait]
 impl PublishTarget for LocalFsTarget {
+    /// The `local_path` [`Self::publish`] reports: the configured root joined
+    /// with the relative path, spelled as configured (not canonical).
+    fn local_path(&self, report: &RenderedReport) -> Option<String> {
+        let relative = Path::new(&report.relative_path);
+        let valid = !relative.is_absolute()
+            && relative.file_name().is_some()
+            && !relative
+                .components()
+                .any(|component| matches!(component, Component::ParentDir));
+        valid.then(|| self.base_dir.join(relative).to_string_lossy().into_owned())
+    }
+
     async fn publish(&self, report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
         let relative = Path::new(&report.relative_path);
         if relative.is_absolute()

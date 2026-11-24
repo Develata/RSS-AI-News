@@ -14,6 +14,8 @@ use super::{OwnershipGuard, PublishFlow, render_templates_from_ctx, rendered_tim
 use crate::events::RunEventEmitter;
 
 const PHASE: &str = "store_local";
+/// B2: the record's report would overwrite another category's local file.
+const LOCAL_PATH_CONFLICT: &str = "local_path_conflict";
 
 impl PublishFlow {
     pub async fn store_local(&self, opts: PublishStoreLocalOptions) -> PublishStoreLocalOutcome {
@@ -180,6 +182,94 @@ impl PublishFlow {
             }
         };
         let item_count = items.len() as u32;
+
+        // B2: two categories whose path templates differ only in field order
+        // (`{month}/{day}` vs `{day}/{month}`) map different dates to one
+        // file. Refuse before writing instead of overwriting the other
+        // category's report; the path is compared as stored.
+        if let Some(local_path) = self.ctx.publish_target_local.local_path(&report) {
+            match self
+                .ctx
+                .publish_record_repo
+                .find_local_path_holder(&claimed.category_key, &local_path)
+                .await
+            {
+                Ok(None) => {}
+                Ok(Some(holder)) => {
+                    let message = format!(
+                        "local path {local_path} already holds the report of category {} \
+                         (publish record {}); category {} would overwrite it. Add \
+                         {{category_key}} to the path template so each category writes its \
+                         own files",
+                        holder.category_key, holder.id, claimed.category_key
+                    );
+                    if let Err(persist_err) = self
+                        .ctx
+                        .publish_record_repo
+                        .release_permanent_failure(
+                            claimed.id,
+                            &owner,
+                            &message,
+                            LOCAL_PATH_CONFLICT,
+                            // A `rendered` record holds no candidates (R6).
+                            rss_ai_news_storage::UnverifiedWriteUpdate::Keep,
+                            now,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            publish_record_id = claimed.id,
+                            phase = "store_local.local_path_check",
+                            ?persist_err,
+                            "release_permanent_failure 持久化失败；lease 回收仍可兜底"
+                        );
+                    }
+                    emitter
+                        .emit(
+                            "publish_failed",
+                            "error",
+                            Some("publish_record"),
+                            Some(claimed.id),
+                            &message,
+                            Some(json!({
+                                "phase": "store_local",
+                                "error_kind": LOCAL_PATH_CONFLICT,
+                                "local_path": local_path,
+                                "holder_publish_record_id": holder.id,
+                                "holder_category_key": holder.category_key,
+                            })),
+                        )
+                        .await;
+                    return PublishStoreLocalOutcome {
+                        publish_record_id: claimed.id,
+                        status: PublishStoreLocalStatus::Failed {
+                            error_kind: LOCAL_PATH_CONFLICT.to_string(),
+                        },
+                        local_path: None,
+                        item_count,
+                    };
+                }
+                Err(error) => {
+                    self.release_classified_failure(
+                        claimed.id,
+                        &owner,
+                        &error,
+                        "store_local.local_path_check",
+                        now,
+                        &emitter,
+                    )
+                    .await;
+                    return PublishStoreLocalOutcome {
+                        publish_record_id: claimed.id,
+                        status: PublishStoreLocalStatus::Failed {
+                            error_kind: error.error_kind().to_string(),
+                        },
+                        local_path: None,
+                        item_count,
+                    };
+                }
+            }
+        }
 
         let artifact = match self.ctx.publish_target_local.publish(&report).await {
             Ok(artifact) => artifact,

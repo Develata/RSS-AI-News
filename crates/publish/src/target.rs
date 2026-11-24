@@ -76,6 +76,21 @@ pub trait PublishTarget: Send + Sync {
         Ok(None)
     }
 
+    /// R6: whether [`Self::publish_many`] lands all reports or none (GitHub:
+    /// one commit, one ref update). The default `false` makes the runtime
+    /// publish a batch member by member through the single-report path, so
+    /// each member gets its own result and release.
+    fn batch_is_atomic(&self) -> bool {
+        false
+    }
+
+    /// B2: the local path a write of `report` would be recorded with
+    /// (`publish_records.local_path`), computed without writing. `None` = the
+    /// target writes no local file (the default) or the path is invalid.
+    fn local_path(&self, _report: &RenderedReport) -> Option<String> {
+        None
+    }
+
     /// R5-2: the destination path and blob a write of `report` would put
     /// there, recorded with a write whose outcome is not on record so that
     /// its recovery checks the same blob at the same path even after the

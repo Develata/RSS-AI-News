@@ -288,6 +288,117 @@ async fn store_local_stops_the_higher_record_sharing_an_article_before_writing()
     assert_eq!(kept.status, PublishStoreLocalStatus::PublishedLocal);
 }
 
+#[tokio::test]
+async fn store_local_refuses_a_path_another_category_stored_on_another_date() {
+    // B2: `{MM}/{DD}` (ai, 2026-01-02) and `{DD}/{MM}` (math, 2026-02-01)
+    // both name `01/02.md`. The second store must not overwrite the first.
+    let (_dir, pool) = make_test_pool().await;
+    let rendered_at = fixed_time();
+    let ai = seed_rendered_publish_record(&pool, None, rendered_at).await;
+    let math = seed_rendered_publish_record(&pool, None, rendered_at).await;
+    set_category_and_date(&pool, ai, "ai", "2026-01-02").await;
+    set_category_and_date(&pool, math, "math", "2026-02-01").await;
+    let output_dir = tempfile::tempdir().unwrap();
+    let flow = flow(
+        pool.clone(),
+        Arc::new(LocalFsTarget::new(output_dir.path().to_path_buf())),
+    );
+
+    let mut ai_opts = store_opts(rendered_at);
+    ai_opts.path_template = Some("{MM}/{DD}.md".to_string());
+    let stored = flow.store_local_record(ai, ai_opts).await;
+    assert_eq!(stored.status, PublishStoreLocalStatus::PublishedLocal);
+    let file = output_dir.path().join("01").join("02.md");
+    assert_eq!(
+        stored.local_path.as_deref(),
+        Some(file.to_string_lossy().as_ref())
+    );
+    // A sentinel shows whether anything writes the file again.
+    std::fs::write(&file, "ai report").unwrap();
+
+    let mut math_opts = store_opts(rendered_at);
+    math_opts.path_template = Some("{DD}/{MM}.md".to_string());
+    let refused = flow.store_local_record(math, math_opts).await;
+
+    assert_eq!(
+        refused.status,
+        PublishStoreLocalStatus::Failed {
+            error_kind: "local_path_conflict".to_string()
+        }
+    );
+    assert_eq!(refused.local_path, None);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "ai report");
+    let (state, kind, message, local_path, lease): (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT state, last_error_kind, last_error, local_path, lease_owner \
+         FROM publish_records WHERE id = ?",
+    )
+    .bind(math)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "failed", "terminal");
+    assert_eq!(kind.as_deref(), Some("local_path_conflict"));
+    assert_eq!(local_path, None);
+    assert_eq!(lease, None);
+    let message = message.expect("message");
+    for needle in ["category ai", "category math", "{category_key}"] {
+        assert!(message.contains(needle), "{needle} in {message}");
+    }
+    let events: Vec<String> = sqlx::query_scalar(
+        "SELECT context_json FROM run_events \
+         WHERE event_kind = 'publish_failed' AND target_id = ?",
+    )
+    .bind(math)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(events.len(), 1);
+    assert!(events[0].contains("\"error_kind\":\"local_path_conflict\""));
+    assert!(events[0].contains(&format!("\"holder_publish_record_id\":{ai}")));
+    assert_referenced_articles_state(&pool, ai, "published").await;
+}
+
+#[tokio::test]
+async fn store_local_lets_a_category_replace_its_own_file() {
+    // B2 only guards other categories: one category writing one path on
+    // two dates replaces its own report, as before.
+    let (_dir, pool) = make_test_pool().await;
+    let rendered_at = fixed_time();
+    let first = seed_rendered_publish_record(&pool, None, rendered_at).await;
+    let second = seed_rendered_publish_record(&pool, None, rendered_at).await;
+    set_category_and_date(&pool, first, "ai", "2026-01-02").await;
+    set_category_and_date(&pool, second, "ai", "2026-01-03").await;
+    let output_dir = tempfile::tempdir().unwrap();
+    let flow = flow(
+        pool.clone(),
+        Arc::new(LocalFsTarget::new(output_dir.path().to_path_buf())),
+    );
+
+    for id in [first, second] {
+        let mut opts = store_opts(rendered_at);
+        opts.path_template = Some("{category_key}/latest.md".to_string());
+        let outcome = flow.store_local_record(id, opts).await;
+        assert_eq!(outcome.status, PublishStoreLocalStatus::PublishedLocal);
+        assert_record_state(&pool, id, "published_local").await;
+    }
+}
+
+async fn set_category_and_date(pool: &SqlitePool, id: i64, category: &str, date: &str) {
+    sqlx::query("UPDATE publish_records SET category_key = ?, report_date = ? WHERE id = ?")
+        .bind(category)
+        .bind(date)
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
 fn flow(pool: SqlitePool, target: Arc<dyn rss_ai_news_publish::PublishTarget>) -> PublishFlow {
     let app = Arc::new(app_config(RetentionPolicy::Always, 1));
     let ctx = Arc::new(publish_deps(pool, app, target, None));

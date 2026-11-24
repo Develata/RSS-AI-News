@@ -82,6 +82,14 @@ impl ClaimedPublishRecord {
     }
 }
 
+/// B2: a record of another category that already stored its report at a
+/// local path.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct LocalPathHolder {
+    pub id: i64,
+    pub category_key: String,
+}
+
 /// A settle candidate (B1): a failed-unknown record as
 /// [`PublishRecordRepository::list_settle_candidates`] reads it. Same
 /// projection as a claim, but nothing is leased.
@@ -446,6 +454,16 @@ pub trait PublishRecordRepository: Send + Sync {
         report_date_from: &str,
         limit: u32,
     ) -> Result<Vec<SettleCandidate>, StorageError>;
+    /// B2: the lowest-id record of a category other than `category_key`
+    /// whose `local_path` is exactly `local_path` (the spelling stored, no
+    /// further normalisation), in any state: store_local refuses to
+    /// overwrite another category's file. The asking record is of
+    /// `category_key`, so it never finds itself.
+    async fn find_local_path_holder(
+        &self,
+        category_key: &str,
+        local_path: &str,
+    ) -> Result<Option<LocalPathHolder>, StorageError>;
     /// B1: failed-unknown records of `category_key` (report date
     /// `report_date_from` or later) initialised for a destination other than
     /// `target_identity`, or for none: this target cannot settle them, so the

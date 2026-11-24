@@ -1051,6 +1051,38 @@ impl PublishFlow {
             };
         }
 
+        // R6: the batch release rules (never Remove, one verdict for every
+        // member) hold only for a target that lands a batch all or nothing
+        // (GitHub: one commit, one ref update). Any other target publishes
+        // member by member through the single-report path, so each member
+        // gets its own result, its own release and the single path's
+        // Remove-after-refusal rule. There is no batch commit then.
+        if !target.batch_is_atomic() {
+            let mut items = Vec::with_capacity(opts.items.len());
+            for item in opts.items {
+                let publish_record_id = item.publish_record_id;
+                let mut outcome = self
+                    .publish_remote_record(
+                        publish_record_id,
+                        PublishRemoteOptions {
+                            category_display_name: item.category_display_name,
+                            report_title: item.report_title,
+                            generated_at: item.generated_at,
+                            path_template: item.path_template,
+                        },
+                    )
+                    .await;
+                // The single path reports id 0 when it claims nothing; a
+                // batch outcome names its member.
+                outcome.publish_record_id = publish_record_id;
+                items.push(outcome);
+            }
+            return PublishRemoteBatchOutcome {
+                items,
+                commit_sha: None,
+            };
+        }
+
         // W15 §5：remote batch 是独立 CLI 入口（publish_all 跨类目第二阶段），
         // 首次 claim 前执行一次 ① reclaim + ② sweep（顺序固定，best-effort）。
         self.run_publish_maintenance(&emitter).await;
