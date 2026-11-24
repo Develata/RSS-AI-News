@@ -149,6 +149,11 @@ crontab 语法可用 supercronic 自带的 `-test`（只解析、不执行 job�
 让 schema 变更只在一处、带可见输出地发生，而不是混在某个 cron job 的日志里；`migrate run` 在仍有活动 reindex job 时
 会拒绝执行（写命令遇到待应用迁移时同样拒绝，见上）。
 
+升级顺序（DR-S2）：先 `docker compose -f docker-compose.scheduler.yml config --images` 核对实际镜像，再停止并排空 scheduler、
+宿主 cron 与所有手工 writer，然后只跑**一次**显式 `migrate run`，最后启动核对过的镜像。迁移必须单进程：SQLite 上 sqlx 0.9.1
+的迁移锁是空操作，两个新版进程同时从旧 schema 启动会重做同一迁移；旧版进程遇到新迁移则因未知版本失败。完整步骤见
+[../operations/docker-and-scheduler.md](../operations/docker-and-scheduler.md) §升级顺序。
+
 ```bash
 # 与 scheduler 同一个 compose 服务：镜像版本（.env 的 RSS_AI_NEWS_VERSION，经 compose 插值）、挂载、网络与
 # 环境变量都与常驻容器一致；只把 entrypoint 换成 CLI 本身。
