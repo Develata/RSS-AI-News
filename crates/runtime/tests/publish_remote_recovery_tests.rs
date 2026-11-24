@@ -2792,22 +2792,40 @@ async fn permanent_failure_with_candidates_is_failed_unknown_and_keeps_its_artic
             .fetch_all(&pool)
             .await
             .unwrap();
-    let selected = PublishItemRepo::new(pool.clone())
-        .select_ai_path_candidates(
-            "ai",
-            0,
-            OffsetDateTime::UNIX_EPOCH,
-            OffsetDateTime::now_utc() + time::Duration::days(365),
-            std::num::NonZeroU32::new(50).unwrap(),
-        )
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|row| row.article_id)
-        .collect::<Vec<_>>();
+    let items = PublishItemRepo::new(pool.clone());
+    let selected = || async {
+        items
+            .select_ai_path_candidates(
+                "ai",
+                0,
+                OffsetDateTime::UNIX_EPOCH,
+                OffsetDateTime::now_utc() + time::Duration::days(365),
+                std::num::NonZeroU32::new(50).unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.article_id)
+            .collect::<Vec<_>>()
+    };
+    let held = selected().await;
     assert!(
-        articles.iter().all(|article| !selected.contains(article)),
-        "{articles:?} must not be selectable: {selected:?}"
+        articles.iter().all(|article| !held.contains(article)),
+        "{articles:?} must not be selectable: {held:?}"
+    );
+
+    // Positive control: once the settle rules the earlier write out, the
+    // same query selects them.
+    assert!(
+        rss_ai_news_storage::PublishRecordRepo::new(pool.clone())
+            .settle_absent(id, OffsetDateTime::now_utc())
+            .await
+            .unwrap()
+    );
+    let released = selected().await;
+    assert!(
+        articles.iter().all(|article| released.contains(article)),
+        "{articles:?} must be selectable once absent: {released:?}"
     );
 }
 
