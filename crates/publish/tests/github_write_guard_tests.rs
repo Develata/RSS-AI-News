@@ -229,3 +229,78 @@ async fn rebuild_after_a_non_fast_forward_asks_the_guard_again() {
     assert_eq!(guard.calls.load(Ordering::SeqCst), 2);
     assert_eq!(requests(&server, "PATCH").await.len(), 1);
 }
+fn git_blob_sha(content: &str) -> String {
+    use sha1::{Digest, Sha1};
+    let mut hasher = Sha1::new();
+    hasher.update(format!("blob {}\0", content.len()).as_bytes());
+    hasher.update(content.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// R6: content the branch already holds byte for byte is reported as a
+/// receipt only once the guard was asked (the caller takes that blob as its
+/// write); a refusal reports nothing. Single report and batch alike; nothing
+/// is written either way.
+#[tokio::test]
+async fn content_already_there_is_reported_only_after_the_guard() {
+    let reports = [report("ai", 1), report("tech", 2)];
+    for batch in [false, true] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/git/ref/heads/main"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "object": { "sha": "head" }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/git/commits/head"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "tree": { "sha": "tree" }
+            })))
+            .mount(&server)
+            .await;
+        for report in &reports {
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/repos/owner/repo/contents/reports/{}",
+                    report.relative_path
+                )))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "sha": git_blob_sha(&report.markdown_content)
+                })))
+                .mount(&server)
+                .await;
+        }
+        let guard = ScriptedGuard::new(&[false]);
+        let result = if batch {
+            target(&server)
+                .publish_many_guarded(&reports, &guard)
+                .await
+                .map(|_| ())
+        } else {
+            target(&server)
+                .publish_guarded(&reports[0], &guard)
+                .await
+                .map(|_| ())
+        };
+
+        assert!(
+            matches!(result, Err(PublishError::WriteNotConfirmed { .. })),
+            "batch={batch}: {result:?}"
+        );
+        assert_eq!(guard.calls.load(Ordering::SeqCst), 1, "batch={batch}");
+        let written = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.method.as_str() != "GET")
+            .count();
+        assert_eq!(written, 0, "batch={batch}: nothing written");
+    }
+}
