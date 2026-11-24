@@ -4,7 +4,7 @@
 
 按时间窗 + 目标段重做线上业务：
 - `--target extract`：把窗内（UTC 日历日，`--date-from` 与 `--date-to` 当天都含）`Failed` 的 `FeedEntry` 重置回 `PendingFetch`（`FallbackPersisted` 不重置），
-  等待下一次 ingest / extract 重做
+  等待下一次 ingest / extract 重做；给了全局 `--category` 时只处理该分类（条目所属 source 的分类），不给时全部分类（DR-S7b）
 - `--target ai`：`get_or_create` 一行 `rule_versions(kind='prompt')`（已有 active 时为 `pending`，不激活），
   对窗内**所选分类**（全局 `--category`，单分类时可省略）的非 retired article 批量插入新 prompt_version 的
   `Pending` ai_result（不动旧 ai_result），仍为 `Persisted` 的 article 同事务推进到 `AiPending`；文章按来源条目的
@@ -20,6 +20,7 @@
 
 - `--target extract` + 时间窗 → 重置窗内 Failed entry；不动 Persisted / FallbackPersisted 行
 - `--target extract` + 无时间窗 → 重置全部 Failed
+- `--category A backfill --target extract` → 只重置 / 计数 / 恢复 A 的条目，B 不动；未配置的分类报错；不给 `--category` 覆盖全部分类
 - `--target extract --include-legacy-discovered` 同时恢复窗内 v0.5.2 及更早版本留下的 `discovered` 行：只有 canonical、无文章、
   无 lease、同链接无文章的行回到 `PendingFetch` 并可被 extract 领取；shadow / 已有文章 / 持有 lease / 同链接已入库的保留原状并计入
   `discovered_skipped`；窗外的不动（DR-S4，两方言）
@@ -66,6 +67,8 @@
 | `sqlite_a_routine_extract_backfill_leaves_legacy_rows_alone` / `pg_…` | 同上 | DR-S4 不带 flag 不动遗留行 |
 | `backfill_extract_recovers_legacy_discovered_entries_only_when_asked` | `crates/runtime/tests/backfill_tests.rs` | DR-S4 flag 经 flow 传到存储 |
 | `args_parsing_backfill_include_legacy_discovered_flag` | `crates/cli/tests/args_parsing_tests.rs` | DR-S4 flag 解析，默认关闭 |
+| `sqlite_extract_backfill_honours_the_category` / `pg_…` | `crates/storage/tests/feed_entry_backfill_category_tests.rs` | DR-S7b 两方言按分类重置、计数、恢复；无分类覆盖全部 |
+| `extract_backfill_with_a_category_resets_only_that_category` / `extract_backfill_without_a_category_covers_every_category` | `crates/cli/tests/backfill_cmd_tests.rs` | DR-S7b 真实 CLI：`--category`、未知分类报错、全分类 |
 | `sqlite_window_bounds_legacy_rows` / `pg_…` | 同上 | DR-S4 窗口外不动 |
 | `summary_pretty_reports_legacy_discovered_rows` / `summary_pretty_points_at_the_flag_when_legacy_rows_were_left_alone` | `crates/cli/src/commands/backfill.rs` | DR-S4 summary 显示恢复 / 保留数与 flag 提示 |
 | `article_backfill_lists_all_non_retired` | 同上 | repo article 列表 |

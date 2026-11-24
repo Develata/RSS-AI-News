@@ -319,10 +319,16 @@ WHERE state = 'pending_fetch'
        OR COALESCE(julianday(lease_expires_at) < julianday($3), lease_expires_at < $3))
 "#;
 
+/// `backfill --target extract` window statements (this one and the reset /
+/// recover / discovered-count ones below) take an optional category
+/// (DR-S7b): `NULL` = every category, else entries whose source belongs to
+/// it (`feed_entries.source_id → feed_sources.category_key`).
 pub(super) const COUNT_FEED_ENTRIES_IN_WINDOW_SQL: &str = r#"
 SELECT COUNT(*) FROM feed_entries
 WHERE ($1 IS NULL OR created_at >= $1)
   AND ($2 IS NULL OR created_at < $2)
+  AND ($3::TEXT IS NULL
+       OR source_id IN (SELECT fs.id FROM feed_sources fs WHERE fs.category_key = $3))
 "#;
 
 // 重置目标必须是 'pending_fetch'：extract 的 claim 只认 'pending_fetch'
@@ -342,6 +348,8 @@ SET state = 'pending_fetch',
 WHERE state = 'failed'
   AND ($1 IS NULL OR created_at >= $1)
   AND ($2 IS NULL OR created_at < $2)
+  AND ($4::TEXT IS NULL
+       OR source_id IN (SELECT fs.id FROM feed_sources fs WHERE fs.category_key = $4))
 "#;
 
 // SQLite stores `created_at` as TEXT: rows get `CURRENT_TIMESTAMP`
@@ -353,6 +361,8 @@ pub(super) const COUNT_FEED_ENTRIES_IN_WINDOW_SQLITE_SQL: &str = r#"
 SELECT COUNT(*) FROM feed_entries
 WHERE ($1 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') >= $1)
   AND ($2 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') < $2)
+  AND ($3 IS NULL
+       OR source_id IN (SELECT fs.id FROM feed_sources fs WHERE fs.category_key = $3))
 "#;
 
 pub(super) const RESET_FAILED_IN_WINDOW_SQLITE_SQL: &str = r#"
@@ -368,6 +378,8 @@ SET state = 'pending_fetch',
 WHERE state = 'failed'
   AND ($1 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') >= $1)
   AND ($2 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') < $2)
+  AND ($4 IS NULL
+       OR source_id IN (SELECT fs.id FROM feed_sources fs WHERE fs.category_key = $4))
 "#;
 
 // DR-S4: `reset_failed_in_window` up to v0.5.2 reset `failed` rows to
@@ -403,6 +415,8 @@ WHERE state = 'discovered'
   )
   AND ($1 IS NULL OR created_at >= $1)
   AND ($2 IS NULL OR created_at < $2)
+  AND ($4::TEXT IS NULL
+       OR source_id IN (SELECT fs.id FROM feed_sources fs WHERE fs.category_key = $4))
 "#;
 
 /// SQLite window variant of [`RECOVER_DISCOVERED_IN_WINDOW_SQL`] (TEXT
@@ -430,6 +444,8 @@ WHERE state = 'discovered'
   )
   AND ($1 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') >= $1)
   AND ($2 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') < $2)
+  AND ($4 IS NULL
+       OR source_id IN (SELECT fs.id FROM feed_sources fs WHERE fs.category_key = $4))
 "#;
 
 /// 'discovered' rows left in the window (after the recovery: the guarded-out ones).
@@ -438,6 +454,8 @@ SELECT COUNT(*) FROM feed_entries
 WHERE state = 'discovered'
   AND ($1 IS NULL OR created_at >= $1)
   AND ($2 IS NULL OR created_at < $2)
+  AND ($3::TEXT IS NULL
+       OR source_id IN (SELECT fs.id FROM feed_sources fs WHERE fs.category_key = $3))
 "#;
 
 pub(super) const COUNT_DISCOVERED_IN_WINDOW_SQLITE_SQL: &str = r#"
@@ -445,6 +463,8 @@ SELECT COUNT(*) FROM feed_entries
 WHERE state = 'discovered'
   AND ($1 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') >= $1)
   AND ($2 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') < $2)
+  AND ($3 IS NULL
+       OR source_id IN (SELECT fs.id FROM feed_sources fs WHERE fs.category_key = $3))
 "#;
 
 pub(super) const LIST_FOR_LINK_HASH_REINDEX_SQL: &str = r#"

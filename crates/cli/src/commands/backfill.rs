@@ -106,11 +106,22 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
 
     match args.target {
         BackfillTarget::Extract => {
+            // DR-S7b: with --category only that (configured) category's
+            // entries; without it every category, as before.
+            let category_key = match &cli.category {
+                Some(_) => Some(
+                    super::ai_run::select_category(cli, &categories)?
+                        .key()
+                        .to_string(),
+                ),
+                None => None,
+            };
             let summary = flow
                 .extract(BackfillExtractOptions {
                     date_from,
                     date_to,
                     include_legacy_discovered: args.include_legacy_discovered,
+                    category_key,
                 })
                 .await?;
             Ok(BackfillCommandSummary {

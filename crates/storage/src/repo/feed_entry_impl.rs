@@ -492,6 +492,7 @@ async fn sqlite_reset_failed_in_window(
     let examined = sqlx::query_scalar::<_, i64>(COUNT_FEED_ENTRIES_IN_WINDOW_SQLITE_SQL)
         .bind(filter.date_from.map(super::sqlite_utc_seconds))
         .bind(filter.date_to.map(super::sqlite_utc_seconds))
+        .bind(filter.category_key.as_deref())
         .fetch_one(pool)
         .await
         .map_err(StorageError::from)?;
@@ -501,6 +502,7 @@ async fn sqlite_reset_failed_in_window(
         .bind(filter.date_from.map(super::sqlite_utc_seconds))
         .bind(filter.date_to.map(super::sqlite_utc_seconds))
         .bind(now)
+        .bind(filter.category_key.as_deref())
         .execute(pool)
         .await
         .map_err(StorageError::from)?
@@ -510,6 +512,7 @@ async fn sqlite_reset_failed_in_window(
             .bind(filter.date_from.map(super::sqlite_utc_seconds))
             .bind(filter.date_to.map(super::sqlite_utc_seconds))
             .bind(now)
+            .bind(filter.category_key.as_deref())
             .execute(pool)
             .await
             .map_err(StorageError::from)?
@@ -520,6 +523,7 @@ async fn sqlite_reset_failed_in_window(
     let skipped = sqlx::query_scalar::<_, i64>(COUNT_DISCOVERED_IN_WINDOW_SQLITE_SQL)
         .bind(filter.date_from.map(super::sqlite_utc_seconds))
         .bind(filter.date_to.map(super::sqlite_utc_seconds))
+        .bind(filter.category_key.as_deref())
         .fetch_one(pool)
         .await
         .map_err(StorageError::from)?;
@@ -837,6 +841,7 @@ async fn pg_reset_failed_in_window(
     let examined = sqlx::query_scalar::<_, i64>(COUNT_FEED_ENTRIES_IN_WINDOW_SQL)
         .bind(filter.date_from)
         .bind(filter.date_to)
+        .bind(filter.category_key.as_deref())
         .fetch_one(pool)
         .await
         .map_err(StorageError::from)?;
@@ -846,6 +851,7 @@ async fn pg_reset_failed_in_window(
         .bind(filter.date_from)
         .bind(filter.date_to)
         .bind(now)
+        .bind(filter.category_key.as_deref())
         .execute(pool)
         .await
         .map_err(StorageError::from)?
@@ -855,6 +861,7 @@ async fn pg_reset_failed_in_window(
             .bind(filter.date_from)
             .bind(filter.date_to)
             .bind(now)
+            .bind(filter.category_key.as_deref())
             .execute(pool)
             .await
             .map_err(StorageError::from)?
@@ -865,6 +872,7 @@ async fn pg_reset_failed_in_window(
     let skipped = sqlx::query_scalar::<_, i64>(COUNT_DISCOVERED_IN_WINDOW_SQL)
         .bind(filter.date_from)
         .bind(filter.date_to)
+        .bind(filter.category_key.as_deref())
         .fetch_one(pool)
         .await
         .map_err(StorageError::from)?;

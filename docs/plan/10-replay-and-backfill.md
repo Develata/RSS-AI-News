@@ -163,6 +163,9 @@ rss-ai-news --category ai backfill --target ai --date-from 2026-05-01 \
 
 - 范围：`created_at >= date_from 00:00 UTC` 且 `< date_to 次日 00:00 UTC`（两端日期都**含**，按 UTC 日历日）
   且当前 state = `failed`（`fallback_persisted` 不重置）
+- 分类（DR-S7b，2026-11-24）：给了全局 `--category` 时只取该分类的条目（`feed_entries.source_id → feed_sources.category_key`，
+  与 `--target ai` 的文章映射同源：文章经 `origin_feed_entry_id` 落到同一条目）；分类须已配置，否则报错。不给 `--category`
+  时仍覆盖全部分类。计数（`examined`、`discovered_skipped`）与重置、遗留恢复都用同一条件
 - 动作：state 重置回 `PendingFetch`，清理 `lease_*` 与 `attempt_count`
 - 不动 `Persisted` 行（已成功的不重做）
 - 不写新 `articles`/`raw_artifacts`
@@ -175,7 +178,7 @@ rss-ai-news --category ai backfill --target ai --date-from 2026-05-01 \
   可以安全领取的行：
   `article_id IS NULL`、没有以它为 `origin_feed_entry_id` 的文章、`lease_owner IS NULL`、是该链接的 canonical 行
   （`link_dedup_shadow = FALSE`），且同 `link_hash` 的其它行都没有文章。其余 `discovered` 行（shadow、已有文章、持有 lease、
-  同链接已入库）原样保留并计数，由运维人工判断。两方言同一谓词；与 `failed` 的重置一样不按 `--category` 过滤
+  同链接已入库）原样保留并计数，由运维人工判断。两方言同一谓词；与 `failed` 的重置一样受时间窗与 `--category` 约束
 
 `BackfillExtractSummary { examined, reset, discovered_reset, discovered_skipped }` 返回审计计数：`reset` 为重置回
 `pending_fetch` 的总数（`failed` + 恢复的 `discovered`），后两项为遗留 `discovered` 行的恢复数与窗内保留数

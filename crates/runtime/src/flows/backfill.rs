@@ -15,6 +15,8 @@ pub struct BackfillExtractOptions {
     /// DR-S4: also recover the window's legacy `discovered` entries
     /// (`--include-legacy-discovered`); off for a routine extract backfill.
     pub include_legacy_discovered: bool,
+    /// DR-S7b: only this category's entries (`--category`); `None` = all.
+    pub category_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -79,6 +81,7 @@ impl BackfillFlow {
                 Some(json!({
                     "target": "extract",
                     "include_legacy_discovered": opts.include_legacy_discovered,
+                    "category": opts.category_key,
                 })),
             )
             .await;
@@ -90,6 +93,7 @@ impl BackfillFlow {
                 date_from: opts.date_from,
                 date_to: opts.date_to,
                 include_legacy_discovered: opts.include_legacy_discovered,
+                category_key: opts.category_key.clone(),
             })
             .await?;
 

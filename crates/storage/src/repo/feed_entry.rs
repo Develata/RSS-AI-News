@@ -120,6 +120,9 @@ pub struct ResetFailedFilter {
     /// Off by default: a routine extract backfill leaves them untouched and
     /// only counts them (`backfill --include-legacy-discovered`).
     pub include_legacy_discovered: bool,
+    /// DR-S7b: only entries whose source belongs to this category
+    /// (`--category`); `None` = every category.
+    pub category_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]

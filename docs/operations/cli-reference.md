@@ -85,7 +85,8 @@
 - 仅 `--target ai`：`--prompt-version-tag` / `--prompt-version-description` / `--model`
 - `--target ai` 只给全局 `--category` 所选分类的文章入队（只配置一个分类时可省略；多分类必须给出）；
   文章按来源条目的 source 归属分类
-- `--target extract` 目前不按 `--category` 过滤：重置窗内全库的 `failed` 条目
+- `--target extract` 给了全局 `--category` 时只重置该分类（条目所属 source 的分类）的窗内 `failed` 条目，未配置的分类报错；
+  不给 `--category` 时覆盖全部分类（DR-S7b）
 - 仅 `--target extract`：`--include-legacy-discovered`——同时恢复窗内 v0.5.2 及更早版本遗留的 `discovered` 条目，带守卫，
   只恢复可安全重抓的行（canonical、无文章、无 lease、同链接无文章）。不加时这些行原样保留，只计入
   `feed_entries_discovered_skipped`；summary 的 `feed_entries_discovered_reset` 为本次恢复数（DR-S4）
