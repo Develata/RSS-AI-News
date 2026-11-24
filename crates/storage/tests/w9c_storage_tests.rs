@@ -180,7 +180,7 @@ async fn article_backfill_window_compares_current_timestamp_rows_by_instant() {
             .await
             .unwrap();
         let rows = repo
-            .list_in_window_for_backfill(window.date_from, window.date_to, 10, 0)
+            .list_in_window_for_backfill("ai", window.date_from, window.date_to, 10, 0)
             .await
             .unwrap();
         assert_eq!(rows.len() == 1, in_window, "{created_at}");
@@ -217,7 +217,7 @@ async fn article_backfill_lists_all_non_retired() {
     let repo = ArticleRepo::new(pool);
 
     let rows = repo
-        .list_in_window_for_backfill(None, None, 10, 0)
+        .list_in_window_for_backfill("ai", None, None, 10, 0)
         .await
         .unwrap();
 
@@ -239,7 +239,7 @@ async fn article_backfill_honors_date_from() {
     let repo = ArticleRepo::new(pool);
 
     let rows = repo
-        .list_in_window_for_backfill(Some(now - Duration::hours(1)), None, 10, 0)
+        .list_in_window_for_backfill("ai", Some(now - Duration::hours(1)), None, 10, 0)
         .await
         .unwrap();
 
@@ -255,6 +255,7 @@ async fn article_backfill_honors_date_to_and_after_id() {
 
     let rows = repo
         .list_in_window_for_backfill(
+            "ai",
             None,
             Some(OffsetDateTime::now_utc() + Duration::days(1)),
             10,

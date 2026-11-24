@@ -753,13 +753,14 @@ impl rss_ai_news_storage::ArticleRepository for FlakyArticleRepo {
     }
     async fn list_in_window_for_backfill(
         &self,
+        category_key: &str,
         date_from: Option<OffsetDateTime>,
         date_to: Option<OffsetDateTime>,
         batch_size: u32,
         after_id: i64,
     ) -> Result<Vec<rss_ai_news_storage::BackfillArticleCandidate>, StorageError> {
         self.inner
-            .list_in_window_for_backfill(date_from, date_to, batch_size, after_id)
+            .list_in_window_for_backfill(category_key, date_from, date_to, batch_size, after_id)
             .await
     }
     async fn list_for_content_hash_reindex(
@@ -1162,6 +1163,7 @@ async fn backfilled_persisted_article_becomes_publishable_after_ai_success() {
         rss_ai_news_runtime::BackfillFlow::new(Arc::new(common::backfill_deps(pool.clone())));
     let backfilled = backfill
         .ai(rss_ai_news_runtime::BackfillAiOptions {
+            category_key: "ai".to_string(),
             date_from: None,
             date_to: None,
             batch_size: 1,

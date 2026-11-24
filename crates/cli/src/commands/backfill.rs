@@ -119,6 +119,7 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
                 .await?;
             let options = build_backfill_ai_options(
                 args,
+                category.key(),
                 &loaded.app.ai.model,
                 &prompt_template,
                 output_schema_version,
@@ -158,6 +159,7 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
 ///     指纹对比的能力）
 pub fn build_backfill_ai_options(
     args: &BackfillArgs,
+    category_key: &str,
     loaded_model: &str,
     prompt_template: &str,
     output_schema_version: i64,
@@ -178,6 +180,8 @@ pub fn build_backfill_ai_options(
         .clone()
         .unwrap_or_else(|| loaded_model.to_string());
     BackfillAiOptions {
+        // DR-S7: candidates are this category's articles only.
+        category_key: category_key.to_string(),
         date_from,
         date_to,
         batch_size: args.batch_size,
@@ -270,6 +274,7 @@ mod tests {
         let now = datetime!(2026-05-11 0:00 UTC);
         let options = build_backfill_ai_options(
             &args,
+            "ai",
             "config-model",
             "prompt template body",
             42,
@@ -303,6 +308,7 @@ mod tests {
         };
         let options = build_backfill_ai_options(
             &args,
+            "ai",
             "config-model",
             "template",
             42,
@@ -326,8 +332,8 @@ mod tests {
             ..args_with_target(BackfillTarget::Ai)
         };
         let without_tag = args_with_target(BackfillTarget::Ai);
-        let a = build_backfill_ai_options(&with_tag, "m", body, 1, None, None, now);
-        let b = build_backfill_ai_options(&without_tag, "m", body, 1, None, None, now);
+        let a = build_backfill_ai_options(&with_tag, "ai", "m", body, 1, None, None, now);
+        let b = build_backfill_ai_options(&without_tag, "ai", "m", body, 1, None, None, now);
         assert_eq!(a.new_prompt_version_sha256, b.new_prompt_version_sha256);
         assert_ne!(a.new_prompt_version_tag, b.new_prompt_version_tag);
     }

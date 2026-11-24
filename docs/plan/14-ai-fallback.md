@@ -108,7 +108,7 @@ fallback_models = ["gpt-4o-mini"]                # 省略(None)=继承全局 / [
 
 **主模型解析修正**（既有缺陷）：`ai-run` 走 `effective.model` 再套 CLI `--model`
 （`--model` > category > global），不再直接 `ai_override.model.clone()`（会把示例里 `model=""` 当真实模型）。
-**backfill**：候选文章经 `list_in_window_for_backfill` **不按 category 过滤**（跨 category 全局回填），
+**backfill**：候选文章经 `list_in_window_for_backfill` 选取（2026-11-24 起只取所选 category 的文章，DR-S7；此前跨 category 全局回填），
 故 A 期 backfill **仍只用全局 model + 全局 fallback**，不引入 category model。
 
 ## 8. 第一期 A 实现阶段

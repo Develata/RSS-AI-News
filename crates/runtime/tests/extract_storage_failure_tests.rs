@@ -125,13 +125,14 @@ impl ArticleRepository for FlakyArticleRepo {
     }
     async fn list_in_window_for_backfill(
         &self,
+        category_key: &str,
         date_from: Option<OffsetDateTime>,
         date_to: Option<OffsetDateTime>,
         batch_size: u32,
         after_id: i64,
     ) -> Result<Vec<BackfillArticleCandidate>, StorageError> {
         self.inner
-            .list_in_window_for_backfill(date_from, date_to, batch_size, after_id)
+            .list_in_window_for_backfill(category_key, date_from, date_to, batch_size, after_id)
             .await
     }
     async fn list_for_content_hash_reindex(

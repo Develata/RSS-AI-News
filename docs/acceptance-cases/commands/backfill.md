@@ -6,9 +6,9 @@
 - `--target extract`：把窗内（UTC 日历日，`--date-from` 与 `--date-to` 当天都含）`Failed` 的 `FeedEntry` 重置回 `PendingFetch`（`FallbackPersisted` 不重置），
   等待下一次 ingest / extract 重做
 - `--target ai`：`get_or_create` 一行 `rule_versions(kind='prompt')`（已有 active 时为 `pending`，不激活），
-  对窗内全部非 retired article 批量插入新 prompt_version 的 `Pending` ai_result（不动旧 ai_result），
-  仍为 `Persisted` 的 article 同事务推进到 `AiPending`；
-  不按分类过滤、模型取全局，见 [plan/10 §5.2](../../plan/10-replay-and-backfill.md) 已知限制
+  对窗内**所选分类**（全局 `--category`，单分类时可省略）的非 retired article 批量插入新 prompt_version 的
+  `Pending` ai_result（不动旧 ai_result），仍为 `Persisted` 的 article 同事务推进到 `AiPending`；文章按来源条目的
+  source 归属分类（DR-S7）。模型取全局，见 [plan/10 §5.2](../../plan/10-replay-and-backfill.md) 已知限制
 
 与 `reindex` 的边界：`backfill` 重做业务，**不**算法升级；`reindex` 升级算法 → 重算字段。
 
@@ -24,7 +24,7 @@
 - `--target ai` → 写入 / 复用 `kind='prompt'` 的 `rule_versions` 行；窗内非 retired article 各自插入新 prompt_version 的 Pending ai_result；
   仍为 `Persisted` 的 article 推进到 `AiPending`（新插入或冲突行 pending/running），其它状态（`AiDone`、`Published` 等）不改
 - `(article_id, prompt_version, output_schema_version, model_id)` 唯一冲突 → 不重复插入，conflict 计数累计
-- 分页（按 article id）覆盖所有窗内 article
+- 分页（按 article id）覆盖所选分类的所有窗内 article；其它分类的文章（含被本分类条目 dedup 到的它类文章）不入队
 - `--prompt-version-tag` 未指定时 fallback 为 `backfill-<unix-ts>`
 - summary（pretty/JSON）输出 prompt_version_id / tag / model_id / inserted / conflict 计数
 
@@ -60,6 +60,8 @@
 | `reset_failed_ignores_non_failed` | 同上 | repo 不动其它状态 |
 | `article_backfill_lists_all_non_retired` | 同上 | repo article 列表 |
 | `article_backfill_honors_date_from` / `_date_to_and_after_id` | 同上 | repo 分页 |
+| `backfill_ai_only_schedules_the_selected_categorys_articles` | `crates/runtime/tests/backfill_tests.rs` | DR-S7 只给所选分类入队 |
+| `sqlite_backfill_candidates_are_the_selected_categorys_articles` / `pg_…` | `crates/storage/tests/article_backfill_category_tests.rs` | DR-S7 两方言按来源条目归属分类 |
 | `backfill_summary_pretty_renders` | `crates/cli/tests/w9c_cli_tests.rs` | summary pretty |
 | `backfill_summary_serializes_inserted_count` | 同上 | summary JSON |
 

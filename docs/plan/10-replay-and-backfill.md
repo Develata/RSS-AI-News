@@ -172,8 +172,10 @@ rss-ai-news --category ai backfill --target ai --date-from 2026-05-01 \
 2. **prompt 版本行**：`rule_versions.get_or_create(kind='prompt', tag, description, sha)`。tag 默认
    `backfill-<unix-ts>`；sha 由所选分类的生效模板（省略 / 空串 = 内置默认模板）派生，不含 model。
    已有 active 的 `prompt` 行时新行为 `pending`，backfill 不激活它；同 tag 已存在则复用。
-3. **扫描**：窗内（`created_at`，与 §5.1 相同的 UTC 日历日窗口，两端日期都含）全部非 `retired` article，
-   按 id 分页；**不按分类过滤**。
+3. **扫描**：窗内（`created_at`，与 §5.1 相同的 UTC 日历日窗口，两端日期都含）**所选分类**的非 `retired` article，
+   按 id 分页。文章按来源条目归属分类（`articles.origin_feed_entry_id → feed_entries.source_id → feed_sources.category_key`，与 AI claim
+   同一映射；其它分类被 dedup 到该文章上的条目不算）。2026-11-24 前不按分类过滤（DR-S7），与 CLI 契约
+   「`--category` 仅处理该分类」不符；现按 CLI 契约收窄。
 4. **插入**：每篇插入 `pending` 的 `article_ai_results`（新 prompt_version、当前 v1 schema、
    `model_id = --model` 或全局 `[ai].model`）；`(article_id, prompt_version, output_schema_version, model_id)`
    冲突跳过并计数。同一事务内，仍为 `persisted` 的 article 推进到 `ai_pending`（新插入，或冲突的
@@ -184,17 +186,16 @@ rss-ai-news --category ai backfill --target ai --date-from 2026-05-01 \
 
 返回 `BackfillAiSummary { new_prompt_version_id, articles_scanned, ai_tasks_inserted, ai_tasks_conflict }`。
 
-后续各分类的 `ai-run` 按 `feed_sources.category_key` claim 这些行，使用该分类**当前**的模板
+后续该分类的 `ai-run` 按 `feed_sources.category_key` claim 这些行，使用该分类**当前**的模板
 与凭证，链首模型为行内 `model_id`。不覆盖已有结果；成功后只推进处于 `ai_pending` / `ai_done`
 的 article，已发布文章不回退。
 
 **已知限制（2026-10-16 登记，生产未使用，暂不修复）**：
-- 扫描不按分类过滤：`--category` 只决定版本行的 sha，其它分类的文章同样入队。
 - `model_id` 取全局模型而非分类有效模型：自带 `base_url` / 模型的分类会用全局模型名调用
   自己的 endpoint，可能触发 `ModelUnavailable` 后走该分类的 fallback 链。
 - 版本行描述的模板（sha）未必等于 ai-run 实际使用的模板。
 
-需要用于生产前，先补分类过滤、模型来源与版本语义的设计说明再改实现。
+分类过滤已在 2026-11-24 补上（DR-S7，见上文步骤 3）；需要用于生产前，仍先补模型来源与版本语义的设计说明再改实现。
 
 ### 5.3 与 reindex 的边界
 

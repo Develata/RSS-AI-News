@@ -188,6 +188,38 @@ async fn backfill_ai_pagination_covers_all_articles() {
     assert_eq!(summary.articles_scanned, 2);
 }
 
+/// DR-S7: `--category A backfill --target ai` schedules A's prompt for A's
+/// articles only; B's article gets no task and keeps its state.
+#[tokio::test]
+async fn backfill_ai_only_schedules_the_selected_categorys_articles() {
+    let (_dir, pool) = common::make_test_pool().await;
+    let ours = common::seed_persisted_article(&pool, "bf-ours", "Ours", "body text").await;
+    let theirs = common::seed_persisted_article_for_passthrough(
+        &pool,
+        "other",
+        "bf-theirs",
+        "Theirs",
+        "body text",
+    )
+    .await;
+    let summary = backfill(&pool)
+        .ai(ai_opts(&pool, "prompt-scoped", 10).await)
+        .await
+        .unwrap();
+    assert_eq!(summary.articles_scanned, 1);
+    assert_eq!(summary.ai_tasks_inserted, 1);
+    let tasks: Vec<i64> = sqlx::query_scalar(
+        "SELECT article_id FROM article_ai_results WHERE prompt_version = ? ORDER BY article_id",
+    )
+    .bind(summary.new_prompt_version_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(tasks, vec![ours]);
+    assert_eq!(article_state(&pool, ours).await, "ai_pending");
+    assert_eq!(article_state(&pool, theirs).await, "persisted");
+}
+
 #[tokio::test]
 async fn backfill_ai_requeues_ai_pending_article_whose_results_all_failed() {
     let (_dir, pool) = common::make_test_pool().await;
@@ -231,6 +263,7 @@ fn backfill(pool: &SqlitePool) -> BackfillFlow {
 async fn ai_opts(pool: &SqlitePool, tag: &str, batch_size: u32) -> BackfillAiOptions {
     let output_schema_version = common::seed_output_schema_rule_version(pool).await;
     BackfillAiOptions {
+        category_key: "ai".to_string(),
         date_from: None,
         date_to: None,
         batch_size,

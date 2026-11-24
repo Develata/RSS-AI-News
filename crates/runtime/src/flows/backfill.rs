@@ -22,6 +22,9 @@ pub struct BackfillExtractSummary {
 
 #[derive(Debug, Clone)]
 pub struct BackfillAiOptions {
+    /// DR-S7: only this category's articles get a task (the CLI's
+    /// `--category`, or the single configured category).
+    pub category_key: String,
     pub date_from: Option<OffsetDateTime>,
     pub date_to: Option<OffsetDateTime>,
     pub batch_size: u32,
@@ -107,7 +110,7 @@ impl BackfillFlow {
                 None,
                 None,
                 "backfill ai started",
-                Some(json!({ "target": "ai" })),
+                Some(json!({ "target": "ai", "category": opts.category_key })),
             )
             .await;
 
@@ -133,7 +136,13 @@ impl BackfillFlow {
             let rows = self
                 .ctx
                 .article_repo
-                .list_in_window_for_backfill(opts.date_from, opts.date_to, batch_size, after_id)
+                .list_in_window_for_backfill(
+                    &opts.category_key,
+                    opts.date_from,
+                    opts.date_to,
+                    batch_size,
+                    after_id,
+                )
                 .await?;
             if rows.is_empty() {
                 break;
