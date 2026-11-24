@@ -16,7 +16,7 @@ pub use ai_run::{
 };
 pub use backfill::{
     BackfillAiOptions, BackfillAiSummary, BackfillExtractOptions, BackfillExtractSummary,
-    BackfillFlow,
+    BackfillFlow, RepairPublishSkippedOptions,
 };
 pub use decision_run::{
     CategoryPlan, CategoryStats, DecisionRunDeps, DecisionRunFlow, DecisionRunOptions,

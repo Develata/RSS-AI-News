@@ -37,10 +37,11 @@ pub use repo::{
     PublishTimestampField, RawArtifactRepo, RawArtifactRepository, RecentFeedEntry,
     RecentFeedEntryFilter, RecentFeedEntryRepository, RecentFeedSourceHealth,
     RecentFeedSourceHealthRepository, RecordedWrite, ReindexBatchCheckpoint, ReindexJob,
-    ReindexJobRepo, ReindexJobRepository, ReleaseSuccessOutcome, ResetFailedFilter,
-    ResetFailedOutcome, ResumeReindexOutcome, RuleVersion, RuleVersionRepo, RuleVersionRepository,
-    RunEventRepo, RunEventRepository, StartReindexTxOutcome, TerminalAdvanceOutcome,
-    TerminalAdvanceStatus, UnverifiedWriteUpdate, UpdateContentHashOutcome, UpdateLinkHashOutcome,
+    ReindexJobRepo, ReindexJobRepository, ReleaseSuccessOutcome, RepairPublishSkippedOutcome,
+    RepairPublishSkippedRequest, ResetFailedFilter, ResetFailedOutcome, ResumeReindexOutcome,
+    RuleVersion, RuleVersionRepo, RuleVersionRepository, RunEventRepo, RunEventRepository,
+    StartReindexTxOutcome, TerminalAdvanceOutcome, TerminalAdvanceStatus, UnverifiedWriteUpdate,
+    UpdateContentHashOutcome, UpdateLinkHashOutcome,
 };
 pub use repo::{FeedEndpoint, FreshWindow, ShareMark, ShareSide, ShareStage};
 pub use repo::{

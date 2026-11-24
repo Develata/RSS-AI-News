@@ -89,8 +89,8 @@ pub use article::{
 pub use article_ai_result::FreshWindow;
 pub use article_ai_result::{
     AiCompleteArticleAdvance, AiSuccessOutcome, ArticleAiResultRepo, ArticleAiResultRepository,
-    ClaimedAiResult, InsertPendingOutcome, NewAiResult, ReleaseSuccessOutcome, ShareMark,
-    ShareSide, ShareStage,
+    ClaimedAiResult, InsertPendingOutcome, NewAiResult, ReleaseSuccessOutcome,
+    RepairPublishSkippedOutcome, RepairPublishSkippedRequest, ShareMark, ShareSide, ShareStage,
 };
 pub use decision_result::{
     ClaimedDecision, DecisionArticle, DecisionAttemptRecord, DecisionExecution, DecisionFailure,

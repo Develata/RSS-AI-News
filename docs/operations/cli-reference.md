@@ -85,6 +85,11 @@
 - 仅 `--target ai`：`--prompt-version-tag` / `--prompt-version-description` / `--model`
 - `--target ai` 只给全局 `--category` 所选分类的文章入队（只配置一个分类时可省略；多分类必须给出）；
   文章按来源条目的 source 归属分类
+- 仅 `--target ai`：`--repair-publish-skipped`——一次性修复，不建 prompt 版本、不入队 AI 任务。把所选分类、`--date-from` /
+  `--date-to` 窗内（按 `articles.created_at`）仍为 `publish_skipped`、却已有 `succeeded` 保留结果（`keep_decision = 1`）的文章，
+  按该分类的**有效**门槛（`[category.publish_override].min_importance_score`，否则全局 `[publish]`）改为 `ready_for_publish`
+  （最高保留分 ≥ 门槛）或 `ai_done`。没有保留结果的不动，`published` / `retired` 不动；可重复执行。summary 的
+  `publish_skipped_repair` 给出 examined / to_ready_for_publish / to_ai_done（DR-S6b）
 - `--target extract` 给了全局 `--category` 时只重置该分类（条目所属 source 的分类）的窗内 `failed` 条目，未配置的分类报错；
   不给 `--category` 时覆盖全部分类（DR-S7b）
 - 仅 `--target extract`：`--include-legacy-discovered`——同时恢复窗内 v0.5.2 及更早版本遗留的 `discovered` 条目，带守卫，

@@ -328,6 +328,11 @@ pub struct BackfillArgs {
     /// 带守卫，只恢复可安全重抓的行）。不加时这些行原样保留、只计数
     #[arg(long = "include-legacy-discovered")]
     pub include_legacy_discovered: bool,
+    /// 一次性修复（仅 --target ai）：把本分类、时间窗内已有保留结果（keep=true）却仍为
+    /// publish_skipped 的文章按分类有效门槛改为 ready_for_publish / ai_done。只修复，
+    /// 不建新 prompt 版本、不入队 AI 任务；已发布与 retired 的文章不动
+    #[arg(long = "repair-publish-skipped")]
+    pub repair_publish_skipped: bool,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]

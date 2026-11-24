@@ -209,6 +209,9 @@ rss-ai-news --category ai backfill --target ai --date-from 2026-05-01 \
 
 返回 `BackfillAiSummary { new_prompt_version_id, articles_scanned, ai_tasks_inserted, ai_tasks_conflict }`。
 
+`--repair-publish-skipped` 是 `--target ai` 的另一种模式：不执行上面的步骤 2–4，只按已有结果修复所选分类、窗内的历史
+`publish_skipped` 文章，见 [./03-ai.md](./03-ai.md) §8.1（DR-S6b）。
+
 后续该分类的 `ai-run` 按 `feed_sources.category_key` claim 这些行，使用该分类**当前**的模板
 与凭证，链首模型为行内 `model_id`。不覆盖已有结果；成功后推进处于 `ai_pending` / `ai_done` 的 article，
 以及原结果已把它过滤成 `publish_skipped`、而本次是保留结果的 article（只向上，DR-S6，见 [./03-ai.md](./03-ai.md) §5.3）；

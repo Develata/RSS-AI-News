@@ -1,7 +1,10 @@
 use std::io::{self, Write};
 
 use rss_ai_news_config::{self as config, CategoryConfig};
-use rss_ai_news_runtime::{BackfillAiOptions, BackfillExtractOptions, BackfillFlow, RuntimeError};
+use rss_ai_news_runtime::{
+    BackfillAiOptions, BackfillExtractOptions, BackfillFlow, RepairPublishSkippedOptions,
+    RuntimeError,
+};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
@@ -30,6 +33,9 @@ pub struct BackfillCommandSummary {
     pub feed_entries_discovered_skipped: u32,
     /// Whether `--include-legacy-discovered` was given (`--target extract`).
     pub include_legacy_discovered: bool,
+    /// DR-S6b: set by `--target ai --repair-publish-skipped` (no tasks are
+    /// inserted then).
+    pub publish_skipped_repair: Option<PublishSkippedRepairSummary>,
     /// 仅 `--target ai` 填充：runtime 写入的新 prompt_version 行 id。
     pub new_prompt_version_id: Option<i64>,
     /// 仅 `--target ai` 填充：用户给定的 `--prompt-version-tag`，或
@@ -41,6 +47,16 @@ pub struct BackfillCommandSummary {
     pub articles_scanned: u32,
     pub ai_tasks_inserted: u32,
     pub ai_tasks_conflict: u32,
+}
+
+/// DR-S6b: what `--repair-publish-skipped` found and changed.
+#[derive(Debug, Clone, Serialize)]
+pub struct PublishSkippedRepairSummary {
+    pub category: String,
+    pub min_importance_score: i32,
+    pub examined: u32,
+    pub to_ready_for_publish: u32,
+    pub to_ai_done: u32,
 }
 
 impl CommandSummary for BackfillCommandSummary {
@@ -78,6 +94,17 @@ impl CommandSummary for BackfillCommandSummary {
         }
         if let Some(model) = &self.model_id {
             writeln!(writer, "  Model:                 {model}")?;
+        }
+        if let Some(repair) = &self.publish_skipped_repair {
+            writeln!(
+                writer,
+                "  Repaired publish_skipped ({}, threshold {}): {} examined, {} -> ready_for_publish, {} -> ai_done",
+                repair.category,
+                repair.min_importance_score,
+                repair.examined,
+                repair.to_ready_for_publish,
+                repair.to_ai_done
+            )?;
         }
         writeln!(writer, "  Articles scanned:      {}", self.articles_scanned)?;
         writeln!(
@@ -133,6 +160,7 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
                 feed_entries_discovered_reset: summary.discovered_reset,
                 feed_entries_discovered_skipped: summary.discovered_skipped,
                 include_legacy_discovered: args.include_legacy_discovered,
+                publish_skipped_repair: None,
                 new_prompt_version_id: None,
                 new_prompt_version_tag: None,
                 model_id: None,
@@ -143,16 +171,52 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
         }
         BackfillTarget::Ai => {
             let category = super::ai_run::select_category(cli, &categories)?;
-            // 与 ai-run 同源：省略 / 空串 = 内置默认模板，sha 由生效模板派生。
-            let prompt_template = loaded
+            let effective = loaded
                 .effective_for_category(category.key())
-                .map(|effective| effective.prompt_template)
                 .ok_or_else(|| {
                     CliError::Runtime(RuntimeError::Config(format!(
                         "category {} not found in loaded config",
                         category.key()
                     )))
                 })?;
+            if args.repair_publish_skipped {
+                // DR-S6b: repair only; the threshold is the category's
+                // effective one, as in ai-run's success release.
+                let min_importance_score = i32::from(effective.min_importance_score.get());
+                let outcome = flow
+                    .repair_publish_skipped(RepairPublishSkippedOptions {
+                        category_key: category.key().to_string(),
+                        date_from,
+                        date_to,
+                        min_importance_score,
+                    })
+                    .await?;
+                return Ok(BackfillCommandSummary {
+                    target: "ai".to_string(),
+                    date_from: args.date_from.clone(),
+                    date_to: args.date_to.clone(),
+                    feed_entries_examined: 0,
+                    feed_entries_reset: 0,
+                    feed_entries_discovered_reset: 0,
+                    feed_entries_discovered_skipped: 0,
+                    include_legacy_discovered: false,
+                    publish_skipped_repair: Some(PublishSkippedRepairSummary {
+                        category: category.key().to_string(),
+                        min_importance_score,
+                        examined: outcome.examined,
+                        to_ready_for_publish: outcome.to_ready_for_publish,
+                        to_ai_done: outcome.to_ai_done,
+                    }),
+                    new_prompt_version_id: None,
+                    new_prompt_version_tag: None,
+                    model_id: None,
+                    articles_scanned: 0,
+                    ai_tasks_inserted: 0,
+                    ai_tasks_conflict: 0,
+                });
+            }
+            // 与 ai-run 同源：省略 / 空串 = 内置默认模板，sha 由生效模板派生。
+            let prompt_template = effective.prompt_template;
             // F15-3: 同 ai_run，走 active_rule_or_register 读路径
             let output_schema_version = ctx
                 .rule_version_repo
@@ -180,6 +244,7 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
                 feed_entries_discovered_reset: 0,
                 feed_entries_discovered_skipped: 0,
                 include_legacy_discovered: false,
+                publish_skipped_repair: None,
                 new_prompt_version_id: Some(summary.new_prompt_version_id),
                 new_prompt_version_tag: Some(tag),
                 model_id: Some(model_id),
@@ -309,6 +374,7 @@ mod tests {
             prompt_version_description: None,
             model: None,
             include_legacy_discovered: false,
+            repair_publish_skipped: false,
         }
     }
 
@@ -351,6 +417,7 @@ mod tests {
             prompt_version_description: Some("prompt v2 rerun".to_string()),
             model: Some("gpt-4o".to_string()),
             include_legacy_discovered: false,
+            repair_publish_skipped: false,
         };
         let options = build_backfill_ai_options(
             &args,
@@ -396,6 +463,7 @@ mod tests {
             feed_entries_discovered_reset: 0,
             feed_entries_discovered_skipped: 0,
             include_legacy_discovered: false,
+            publish_skipped_repair: None,
             new_prompt_version_id: Some(7),
             new_prompt_version_tag: Some("exp-A".to_string()),
             model_id: Some("gpt-4o".to_string()),
@@ -422,6 +490,7 @@ mod tests {
             feed_entries_discovered_reset: 0,
             feed_entries_discovered_skipped: 0,
             include_legacy_discovered: false,
+            publish_skipped_repair: None,
             new_prompt_version_id: None,
             new_prompt_version_tag: None,
             model_id: None,
@@ -452,6 +521,7 @@ mod tests {
             feed_entries_discovered_reset: 2,
             feed_entries_discovered_skipped: 1,
             include_legacy_discovered: true,
+            publish_skipped_repair: None,
             new_prompt_version_id: None,
             new_prompt_version_tag: None,
             model_id: None,
@@ -478,6 +548,7 @@ mod tests {
             feed_entries_discovered_reset: 0,
             feed_entries_discovered_skipped: 3,
             include_legacy_discovered: false,
+            publish_skipped_repair: None,
             new_prompt_version_id: None,
             new_prompt_version_tag: None,
             model_id: None,
