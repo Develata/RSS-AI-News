@@ -126,14 +126,19 @@ UTF-8，并把声明里写的其它编码改写成 `UTF-8`（否则 quick-xml �
   只认 encoding_rs 知道的标签，WHATWG "replacement" 编码不用；未知标签忽略。
 - 严格解码：BOM 或 header 指定的编码解不干净（有非法序列）时原字节交给 parser，由声明 / UTF-8 决定。所以服务器默认的
   `charset=utf-8` 盖在一篇声明了 `encoding="GBK"` 的 GBK 正文上时仍按声明解析，与此前相同。
-- 已知取舍：header charset 能完整解码正文时以它为准，即使声明写的是别的编码。windows-1252 / ISO-8859-1 这类单字节编码
-  任何字节都能解码，若服务器对 UTF-8 正文错误地声明 `charset=ISO-8859-1`，按 RFC 会得到乱码，而此前按声明能读对。
+- header charset 能完整解码正文时以它为准，即使声明写的是别的编码——**唯一例外**是常见的服务器默认误标（Develata 2026-11-24
+  决定）：header charset 为 ISO-8859-1、windows-1252 或 US-ASCII（及其 WHATWG 别名，如 `latin1`、`cp1252`、`ascii`，在
+  encoding_rs 中都解析为 windows-1252，它能解码任何字节，严格解码拦不住），**且** XML 声明写 UTF-8，**且** 正文是合法 UTF-8
+  并含非 ASCII 字节——三者同时成立时按 UTF-8 读。缺任何一条（没有声明、声明是别的编码、正文不是合法 UTF-8、纯 ASCII）都仍按
+  RFC 7303 先后，由 header 解码。
 - replay：ingest 写 `feed_payload` artifact 时把识别出的 charset 记在 `raw_artifacts.content_encoding`
   （`charset=<规范名>`，例如 `charset=GBK`；没有可用 header charset 时仍写旧值 `utf-8`），`replay --kind feed` 读回后同样解码，
   见 [./10-replay-and-backfill.md](./10-replay-and-backfill.md) §4。旧 artifact 的 `utf-8` 不当作 charset。
 
 测试：`crates/feed/tests/charset_tests.rs`（GBK fixture `fixtures/rss_2.0_gbk_no_declaration.xml` 由 `iconv` 生成，无 BOM、无声明；
-header 胜过冲突声明、BOM 胜过 header、header 解不开时退回声明、wiremock 端到端）、
+header 胜过冲突声明、BOM 胜过 header、header 解不开时退回声明、wiremock 端到端；误标例外
+`utf8_feed_mislabelled_latin1_with_a_utf8_declaration_reads_as_utf8` 与三个 `near_miss_*`：windows-1252 header 配 GBK 声明、
+ISO-8859-1 header 无声明、纯 ASCII）、`charset::tests::mislabelled_utf8_needs_every_condition`、
 `crates/runtime/tests/ingest_tests.rs::gbk_feed_decodes_by_the_response_charset_and_records_it`、
 `flows::replay::tests::feed_replay_decodes_by_the_recorded_transport_charset`。
 

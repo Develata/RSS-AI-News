@@ -15,10 +15,20 @@
 //! in the BOM's or the header's encoding is passed on unchanged, so a server
 //! default such as `charset=utf-8` over a GBK body that declares
 //! `encoding="GBK"` still parses as it did before this module.
+//!
+//! One exception to the header's precedence (Develata, 2026-11-24): the
+//! common server default that labels a UTF-8 feed `charset=ISO-8859-1`,
+//! `windows-1252` or `US-ASCII`. Those labels (and their WHATWG aliases such
+//! as `latin1`, `cp1252`, `ascii`) all name windows-1252, which decodes any
+//! byte, so strict decoding cannot reject them. The document is read as
+//! UTF-8 instead only when **all** of these hold: the header charset is one
+//! of those labels, the XML declaration says UTF-8, and the bytes are valid
+//! UTF-8 containing non-ASCII. Everything else (no declaration, another
+//! declared encoding, invalid UTF-8, ASCII only) keeps the RFC 7303 order.
 
 use std::borrow::Cow;
 
-use encoding_rs::{Encoding, UTF_8};
+use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
 use rss_ai_news_domain::media_type::charset_param;
 
 /// Prefix of the `raw_artifacts.content_encoding` value that records a feed
@@ -82,12 +92,29 @@ pub(crate) fn xml_input(bytes: &[u8], charset: Option<TransportCharset>) -> Cow<
             None => Cow::Borrowed(bytes),
         };
     }
-    if let Some(TransportCharset(encoding)) = charset
-        && let Some(text) = decode_strict(encoding, bytes)
-    {
-        return utf8_document(text);
+    if let Some(TransportCharset(encoding)) = charset {
+        if is_mislabelled_utf8(encoding, bytes) {
+            // Already UTF-8 with a UTF-8 declaration: quick-xml reads it so.
+            return Cow::Borrowed(bytes);
+        }
+        if let Some(text) = decode_strict(encoding, bytes) {
+            return utf8_document(text);
+        }
     }
     Cow::Borrowed(bytes)
+}
+
+/// The mislabelled-UTF-8 exception (module docs): a windows-1252-family
+/// header (`ISO-8859-1`, `windows-1252`, `US-ASCII` and aliases) over bytes
+/// that are valid UTF-8, contain non-ASCII, and declare `encoding="UTF-8"`.
+fn is_mislabelled_utf8(header: &'static Encoding, bytes: &[u8]) -> bool {
+    if header != WINDOWS_1252 {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    !text.is_ascii() && declared_encoding_span(text).is_some_and(|span| label_is_utf8(&text[span]))
 }
 
 /// Strict decode without BOM handling; `None` on any malformed sequence.
@@ -201,6 +228,35 @@ mod tests {
             None,
             "replacement"
         );
+    }
+
+    #[test]
+    fn mislabelled_utf8_needs_every_condition() {
+        let latin1 = TransportCharset::from_label("ISO-8859-1").unwrap().0;
+        let utf8_decl = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><rss><t>中文</t></rss>";
+        assert!(is_mislabelled_utf8(latin1, utf8_decl.as_bytes()));
+        for label in ["windows-1252", "us-ascii", "latin1", "cp1252", "ascii"] {
+            let header = TransportCharset::from_label(label).unwrap().0;
+            assert!(is_mislabelled_utf8(header, utf8_decl.as_bytes()), "{label}");
+        }
+        // Another header charset.
+        let gbk = TransportCharset::from_label("GBK").unwrap().0;
+        assert!(!is_mislabelled_utf8(gbk, utf8_decl.as_bytes()));
+        // No declaration, or one naming another encoding.
+        assert!(!is_mislabelled_utf8(
+            latin1,
+            "<rss><t>中文</t></rss>".as_bytes()
+        ));
+        let gbk_decl = "<?xml version=\"1.0\" encoding=\"GBK\"?><rss><t>中文</t></rss>";
+        assert!(!is_mislabelled_utf8(latin1, gbk_decl.as_bytes()));
+        // ASCII only.
+        let ascii = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><rss><t>plain</t></rss>";
+        assert!(!is_mislabelled_utf8(latin1, ascii.as_bytes()));
+        // Not valid UTF-8.
+        let mut latin1_bytes = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><rss><t>".to_vec();
+        latin1_bytes.extend_from_slice(&[0xE9, 0x74, 0xE9]);
+        latin1_bytes.extend_from_slice(b"</t></rss>");
+        assert!(!is_mislabelled_utf8(latin1, &latin1_bytes));
     }
 
     #[test]

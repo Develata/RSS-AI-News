@@ -120,6 +120,65 @@ fn a_header_charset_the_body_does_not_decode_in_leaves_the_declaration_in_charge
     assert_eq!(title, TITLE);
 }
 
+// ── The mislabelled-UTF-8 exception (header ISO-8859-1 / windows-1252 /
+// US-ASCII, declaration UTF-8, valid non-ASCII UTF-8) and its near misses.
+
+fn windows_1252_reading(text: &str) -> String {
+    encoding_rs::WINDOWS_1252
+        .decode(text.as_bytes())
+        .0
+        .into_owned()
+}
+
+#[test]
+fn utf8_feed_mislabelled_latin1_with_a_utf8_declaration_reads_as_utf8() {
+    let body = rss("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+    for content_type in [
+        "application/rss+xml; charset=ISO-8859-1",
+        "text/xml; charset=windows-1252",
+        "application/xml; charset=US-ASCII",
+        "text/xml; charset=latin1",
+    ] {
+        let (title, summary) = first(body.as_bytes(), charset(content_type));
+        assert_eq!(title, TITLE, "{content_type}");
+        assert_eq!(summary.as_deref(), Some(SUMMARY), "{content_type}");
+    }
+}
+
+#[test]
+fn near_miss_another_declared_encoding_keeps_the_header() {
+    // Header windows-1252, declaration GBK, bytes valid UTF-8: not the
+    // exception (the declaration does not say UTF-8), so RFC 7303 applies and
+    // the header decodes the bytes.
+    let body = rss("<?xml version=\"1.0\" encoding=\"GBK\"?>");
+    let (title, _) = first(body.as_bytes(), charset("text/xml; charset=windows-1252"));
+    assert_eq!(title, windows_1252_reading(TITLE));
+}
+
+#[test]
+fn near_miss_no_declaration_keeps_the_header() {
+    let body = rss("");
+    let (title, _) = first(
+        body.as_bytes(),
+        charset("application/xml; charset=ISO-8859-1"),
+    );
+    assert_eq!(title, windows_1252_reading(TITLE));
+}
+
+#[test]
+fn near_miss_ascii_only_reads_the_same_either_way() {
+    // No non-ASCII byte: not the exception; windows-1252 and UTF-8 agree.
+    let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><rss version=\"2.0\"><channel>\
+                <title>c</title><link>https://example.test/</link><description>d</description>\
+                <item><guid>a-1</guid><title>Plain ASCII title</title>\
+                <link>https://example.test/a</link></item></channel></rss>";
+    let (title, _) = first(
+        body.as_bytes(),
+        charset("application/xml; charset=ISO-8859-1"),
+    );
+    assert_eq!(title, "Plain ASCII title");
+}
+
 #[test]
 fn an_unknown_header_charset_is_ignored() {
     let body = gbk(&rss("<?xml version=\"1.0\" encoding=\"GBK\"?>"));

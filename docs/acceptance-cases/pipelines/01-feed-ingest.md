@@ -21,6 +21,8 @@
 - bootstrap：首次 ingest 会把 active `config` kind rule_version_id 写入 `feed_sources.config_rule_version_id`
 - 字符集按 RFC 7303 §3.2：BOM → 响应 `Content-Type` 的 `charset` → XML 声明 → UTF-8；无 BOM、无声明、只由 header 声明 GBK 的源
   标题与摘要解码正确，`feed_payload` artifact 的 `content_encoding` 记 `charset=GBK`（DR-S5）
+- 误标例外：header 为 ISO-8859-1 / windows-1252 / US-ASCII、声明为 UTF-8、正文为含非 ASCII 的合法 UTF-8 时按 UTF-8 读；
+  任一条件不满足仍按 header（DR-S5）
 
 ### 失败条件（failure path）
 
@@ -63,7 +65,7 @@
 | `chained_link_hash_moves_promote_remaining_shadow` | `crates/storage/tests/w9c_storage_tests.rs` | collision chain 后 old/new groups 各恰一 canonical |
 | `feed_entry_uid_unique_duplicate_returns_none` | `crates/storage/tests/dedup_tests.rs` | repo 兼容层 uid 唯一 |
 | `feed_entry_link_hash_lookup_distinguishes_hit_and_miss` | 同上 | repo 层 link_hash |
-| `gbk_feed_without_bom_or_declaration_decodes_by_the_header_charset` 等 7 项 | `crates/feed/tests/charset_tests.rs` | DR-S5 header charset、与 BOM / 声明的先后、严格解码回退、wiremock 端到端 |
+| `gbk_feed_without_bom_or_declaration_decodes_by_the_header_charset`、`utf8_feed_mislabelled_latin1_with_a_utf8_declaration_reads_as_utf8`、`near_miss_*` 等 11 项 | `crates/feed/tests/charset_tests.rs` | DR-S5 header charset、与 BOM / 声明的先后、严格解码回退、wiremock 端到端 |
 | `gbk_feed_decodes_by_the_response_charset_and_records_it` | `crates/runtime/tests/ingest_tests.rs` | DR-S5 ingest 解码并在 artifact 记 charset |
 
 ## 当前状态
