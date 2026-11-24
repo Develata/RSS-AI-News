@@ -189,6 +189,100 @@ async fn window_bounds_legacy_rows(pool: &StoragePool) {
     assert!(states.contains(&(9208, "pending_fetch".to_string())));
 }
 
+/// DR-S4b (review R6): v0.10.4 inserted the article before pointing its
+/// entry at it, so a crash between the two left `articles.origin_feed_entry_id
+/// = 9207` with `9207.article_id` NULL. 9207's link (shared with 9206) is
+/// then still taken, and 9206 must stay `discovered`.
+async fn a_sibling_that_is_only_an_articles_origin_still_holds_the_link(pool: &StoragePool) {
+    let detach = "UPDATE feed_entries SET article_id = NULL WHERE id = 9207";
+    match pool {
+        StoragePool::Sqlite(p) => sqlx::query(detach).execute(p).await.map(drop),
+        StoragePool::Postgres(p) => sqlx::query(detach).execute(p).await.map(drop),
+    }
+    .expect("detach 9207 from its article");
+    let outcome = FeedEntryRepo::new_with_storage(pool.clone())
+        .reset_failed_in_window(&with_flag())
+        .await
+        .expect("reset");
+    assert_eq!(
+        (
+            outcome.reset,
+            outcome.discovered_reset,
+            outcome.discovered_skipped
+        ),
+        (2, 1, 4)
+    );
+    let states = states(pool).await;
+    assert!(
+        states.contains(&(9206, "discovered".to_string())),
+        "{states:?}"
+    );
+    assert!(states.contains(&(9201, "pending_fetch".to_string())));
+}
+
+/// The other half of the sibling check: 9207 only references an article
+/// that originates elsewhere (as a dedup-skipped entry does). It still
+/// holds the link, so 9206 stays `discovered`.
+async fn a_sibling_that_only_references_an_article_still_holds_the_link(pool: &StoragePool) {
+    let elsewhere = "UPDATE articles SET origin_feed_entry_id = 9203 WHERE id = 9303";
+    match pool {
+        StoragePool::Sqlite(p) => sqlx::query(elsewhere).execute(p).await.map(drop),
+        StoragePool::Postgres(p) => sqlx::query(elsewhere).execute(p).await.map(drop),
+    }
+    .expect("move 9303's origin away from 9207");
+    let outcome = FeedEntryRepo::new_with_storage(pool.clone())
+        .reset_failed_in_window(&with_flag())
+        .await
+        .expect("reset");
+    assert_eq!(
+        (
+            outcome.reset,
+            outcome.discovered_reset,
+            outcome.discovered_skipped
+        ),
+        (2, 1, 4)
+    );
+    assert!(
+        states(pool)
+            .await
+            .contains(&(9206, "discovered".to_string()))
+    );
+}
+
+#[tokio::test]
+async fn sqlite_a_sibling_that_only_references_an_article_still_holds_the_link() {
+    let (_dir, raw) = common::make_test_pool().await;
+    let pool = StoragePool::Sqlite(raw);
+    seed(&pool).await;
+    a_sibling_that_only_references_an_article_still_holds_the_link(&pool).await;
+}
+
+#[tokio::test]
+#[ignore = "需要 docker daemon"]
+async fn pg_a_sibling_that_only_references_an_article_still_holds_the_link() {
+    let ctx = common::pg::make_pg_test_pool().await;
+    seed(ctx.storage_pool()).await;
+    a_sibling_that_only_references_an_article_still_holds_the_link(ctx.storage_pool()).await;
+    ctx.cleanup().await;
+}
+
+#[tokio::test]
+async fn sqlite_a_sibling_that_is_only_an_articles_origin_still_holds_the_link() {
+    let (_dir, raw) = common::make_test_pool().await;
+    let pool = StoragePool::Sqlite(raw);
+    seed(&pool).await;
+    a_sibling_that_is_only_an_articles_origin_still_holds_the_link(&pool).await;
+}
+
+#[tokio::test]
+#[ignore = "需要 docker daemon"]
+async fn pg_a_sibling_that_is_only_an_articles_origin_still_holds_the_link() {
+    let ctx = common::pg::make_pg_test_pool().await;
+    seed(ctx.storage_pool()).await;
+    a_sibling_that_is_only_an_articles_origin_still_holds_the_link(ctx.storage_pool()).await;
+    ctx.cleanup().await;
+}
+
 #[tokio::test]
 async fn sqlite_a_routine_extract_backfill_leaves_legacy_rows_alone() {
     let (_dir, raw) = common::make_test_pool().await;

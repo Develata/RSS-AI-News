@@ -177,7 +177,8 @@ rss-ai-news --category ai backfill --target ai --date-from 2026-05-01 \
   不带窗口的 backfill 把大量旧链接重新抓取并送进 AI）。恢复同样清 lease / 错误 / `attempt_count` / `next_attempt_at`，且只限 extract
   可以安全领取的行：
   `article_id IS NULL`、没有以它为 `origin_feed_entry_id` 的文章、`lease_owner IS NULL`、是该链接的 canonical 行
-  （`link_dedup_shadow = FALSE`），且同 `link_hash` 的其它行都没有文章。其余 `discovered` 行（shadow、已有文章、持有 lease、
+  （`link_dedup_shadow = FALSE`），且同 `link_hash` 的其它行都没有文章——既看其它行的 `article_id`，也看是否有文章以它为
+  `origin_feed_entry_id`（DR-S4b：v0.10.4 先插文章、后回写条目，崩溃可能只留下后者）。其余 `discovered` 行（shadow、已有文章、持有 lease、
   同链接已入库）原样保留并计数，由运维人工判断。两方言同一谓词；与 `failed` 的重置一样受时间窗与 `--category` 约束
 
 `BackfillExtractSummary { examined, reset, discovered_reset, discovered_skipped }` 返回审计计数：`reset` 为重置回

@@ -390,8 +390,11 @@ WHERE state = 'failed'
 // and only rows the extract claim may safely take: no article (`article_id`, or an article
 // originating in the row), no lease, the canonical row of its link
 // (`link_dedup_shadow = FALSE`), and no other row of the same link already
-// holding an article. Every other 'discovered' row is left as it is and
-// counted (`COUNT_DISCOVERED_IN_WINDOW_*`).
+// holding an article, by `article_id` or as an article's origin (DR-S4b:
+// v0.10.4 inserted the article before pointing its entry at it, so a crash
+// could leave only `articles.origin_feed_entry_id`). Every other
+// 'discovered' row is left as it is and counted
+// (`COUNT_DISCOVERED_IN_WINDOW_*`).
 pub(super) const RECOVER_DISCOVERED_IN_WINDOW_SQL: &str = r#"
 UPDATE feed_entries
 SET state = 'pending_fetch',
@@ -411,7 +414,8 @@ WHERE state = 'discovered'
       SELECT 1 FROM feed_entries other
       WHERE other.link_hash = feed_entries.link_hash
         AND other.id <> feed_entries.id
-        AND other.article_id IS NOT NULL
+        AND (other.article_id IS NOT NULL
+             OR EXISTS (SELECT 1 FROM articles sa WHERE sa.origin_feed_entry_id = other.id))
   )
   AND ($1 IS NULL OR created_at >= $1)
   AND ($2 IS NULL OR created_at < $2)
@@ -440,7 +444,8 @@ WHERE state = 'discovered'
       SELECT 1 FROM feed_entries other
       WHERE other.link_hash = feed_entries.link_hash
         AND other.id <> feed_entries.id
-        AND other.article_id IS NOT NULL
+        AND (other.article_id IS NOT NULL
+             OR EXISTS (SELECT 1 FROM articles sa WHERE sa.origin_feed_entry_id = other.id))
   )
   AND ($1 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') >= $1)
   AND ($2 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') < $2)

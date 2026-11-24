@@ -65,6 +65,8 @@
 | `reset_failed_ignores_non_failed` | 同上 | repo 不动其它状态 |
 | `sqlite_legacy_discovered_rows_are_recovered_only_when_safe` / `pg_…` | `crates/storage/tests/feed_entry_legacy_discovered_tests.rs` | DR-S4 遗留 discovered 带守卫恢复、可领取、幂等 |
 | `sqlite_a_routine_extract_backfill_leaves_legacy_rows_alone` / `pg_…` | 同上 | DR-S4 不带 flag 不动遗留行 |
+| `sqlite_a_sibling_that_is_only_an_articles_origin_still_holds_the_link` / `pg_…` | 同上 | DR-S4b 同链接兄弟只作为文章 origin 时仍占用链接 |
+| `sqlite_a_sibling_that_only_references_an_article_still_holds_the_link` / `pg_…` | 同上 | DR-S4b 同链接兄弟只引用他处文章时仍占用链接 |
 | `backfill_extract_recovers_legacy_discovered_entries_only_when_asked` | `crates/runtime/tests/backfill_tests.rs` | DR-S4 flag 经 flow 传到存储 |
 | `args_parsing_backfill_include_legacy_discovered_flag` | `crates/cli/tests/args_parsing_tests.rs` | DR-S4 flag 解析，默认关闭 |
 | `sqlite_extract_backfill_honours_the_category` / `pg_…` | `crates/storage/tests/feed_entry_backfill_category_tests.rs` | DR-S7b 两方言按分类重置、计数、恢复；无分类覆盖全部 |
