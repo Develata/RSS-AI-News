@@ -6,7 +6,7 @@ use rss_ai_news_domain::dto::feed::FeedEntryMeta;
 use rss_ai_news_domain::state::FeedKind;
 use time::OffsetDateTime;
 
-use crate::charset::{TransportCharset, xml_input};
+use crate::charset::{TransportCharset, parser_input};
 use crate::error::FeedError;
 
 /// [`parse_feed_with_charset`] without a transport charset (BOM, then the XML
@@ -25,7 +25,7 @@ pub fn parse_feed_with_charset(
     charset: Option<TransportCharset>,
 ) -> Result<Vec<FeedEntryMeta>, FeedError> {
     let _ = feed_kind;
-    let input = xml_input(bytes, charset);
+    let input = parser_input(bytes, charset);
     let feed = feed_rs::parser::parse(Cursor::new(input.as_ref())).map_err(|error| {
         FeedError::ParseFailed {
             reason: error.to_string(),

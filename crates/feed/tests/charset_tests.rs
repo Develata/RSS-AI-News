@@ -10,7 +10,8 @@ use std::time::Duration;
 use rss_ai_news_domain::dto::feed::FeedFetchRequest;
 use rss_ai_news_domain::state::FeedKind;
 use rss_ai_news_feed::{
-    FeedFetcher, ReqwestFeedFetcher, TransportCharset, parse_feed, parse_feed_with_charset,
+    FeedFetcher, ReqwestFeedFetcher, TransportCharset, detect_feed_kind, parse_feed,
+    parse_feed_with_charset,
 };
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -177,6 +178,62 @@ fn near_miss_ascii_only_reads_the_same_either_way() {
         charset("application/xml; charset=ISO-8859-1"),
     );
     assert_eq!(title, "Plain ASCII title");
+}
+
+// ── JSON Feed (DR-S5b): JSON is UTF-8 (RFC 8259 §8.1, JSON Feed 1.1); the
+// XML charset precedence does not apply to it.
+
+const JSON_TITLE: &str = "Café 咖啡：JSON 标题";
+
+fn json_feed() -> String {
+    format!(
+        "{{\"version\":\"https://jsonfeed.org/version/1.1\",\"title\":\"频道\",\
+         \"items\":[{{\"id\":\"j-1\",\"url\":\"https://example.test/j/1\",\
+         \"title\":\"{JSON_TITLE}\",\"content_text\":\"正文\"}}]}}"
+    )
+}
+
+#[test]
+fn json_feed_stays_utf8_under_a_mislabelled_latin1_header() {
+    let body = json_feed();
+    for kind in [FeedKind::JsonFeed, FeedKind::Rss] {
+        // `Rss`: a source configured with the wrong kind, or replay, which
+        // has no kind; the parser itself decides JSON vs XML by content.
+        let entries = parse_feed_with_charset(
+            body.as_bytes(),
+            kind,
+            charset("application/feed+json; charset=ISO-8859-1"),
+        )
+        .expect("parses");
+        assert_eq!(entries[0].title_raw, JSON_TITLE, "{kind:?}");
+    }
+}
+
+#[test]
+fn json_feed_with_a_utf8_bom_parses_and_ignores_the_header() {
+    let mut body = vec![0xEF, 0xBB, 0xBF];
+    body.extend_from_slice(json_feed().as_bytes());
+    let entries = parse_feed_with_charset(
+        &body,
+        FeedKind::JsonFeed,
+        charset("application/json; charset=GBK"),
+    )
+    .expect("parses");
+    assert_eq!(entries[0].title_raw, JSON_TITLE);
+}
+
+#[test]
+fn detect_feed_kind_tells_json_from_xml() {
+    assert_eq!(detect_feed_kind(json_feed().as_bytes()), FeedKind::JsonFeed);
+    assert_eq!(
+        detect_feed_kind(b"\xEF\xBB\xBF  {\"version\":1}"),
+        FeedKind::JsonFeed
+    );
+    assert_eq!(detect_feed_kind(rss("").as_bytes()), FeedKind::Rss);
+    assert_eq!(
+        detect_feed_kind(b"<?xml version=\"1.0\"?><feed/>"),
+        FeedKind::Rss
+    );
 }
 
 #[test]

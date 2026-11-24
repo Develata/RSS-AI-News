@@ -99,7 +99,7 @@ rss-ai-news replay --kind feed   --id 678
 
 | kind | 解析路径 | 输出 |
 |---|---|---|
-| `feed` | `rss_ai_news_feed::parse_feed_with_charset(bytes, FeedKind::Rss, charset)`，`charset` 读自 artifact 的 `content_encoding`（见下） | `parsed = { "entry_count": N, "entries": [{ "uid", "title", "link" }, …] }`（前 5 条，`REPLAY_FEED_SAMPLE_LIMIT`） |
+| `feed` | `rss_ai_news_feed::parse_feed_with_charset(bytes, detect_feed_kind(bytes), charset)`：artifact 不记来源的 kind，按内容判断（DR-S5b，JSON 不转码）；`charset` 读自 artifact 的 `content_encoding`（见下，只对 XML 生效） | `parsed = { "entry_count": N, "entries": [{ "uid", "title", "link" }, …] }`（前 5 条，`REPLAY_FEED_SAMPLE_LIMIT`） |
 | `html` | 线上同一条策略链：`extractor.strategy_order` 启用的 HTML 策略（当前只有 Readability），由 `context_factory::configured_html_strategies` 为 extract 与 replay 共同构造；base URI 见下 | 抽取出的 title / word_count / content_quality / body_preview，以及所用 `base_uri` |
 | `ai` | `rss_ai_news_ai::parse_response(raw)` | 解析后的 `ParsedResponse`（含 schema 校验） |
 

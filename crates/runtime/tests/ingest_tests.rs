@@ -136,6 +136,43 @@ async fn gbk_feed_decodes_by_the_response_charset_and_records_it() {
     assert_eq!(content_encoding, "charset=GBK");
 }
 
+/// DR-S5b: a JSON Feed with a non-ASCII title served with a mislabelled
+/// Latin-1 charset keeps its UTF-8 title: JSON is never transcoded.
+#[tokio::test]
+async fn json_feed_title_stays_utf8_under_a_mislabelled_latin1_header() {
+    let (_dir, pool) = make_test_pool().await;
+    let config_id = insert_config_rule(&pool).await;
+    let source_id = insert_source(&pool, config_id, "s1", "https://example.com/s1.json").await;
+    let body = "{\"version\":\"https://jsonfeed.org/version/1.1\",\"title\":\"t\",\
+                \"items\":[{\"id\":\"j-1\",\"url\":\"https://example.com/j/1\",\
+                \"title\":\"Café 咖啡\"}]}";
+    let mut response = raw(source_id, body.as_bytes().to_vec());
+    response.content_type = Some("application/feed+json; charset=ISO-8859-1".to_string());
+    let flow = flow(
+        pool.clone(),
+        RetentionPolicy::Always,
+        1,
+        category_with_sources(&["s1"]),
+        responses([(
+            source_id,
+            MockResponse {
+                delay: Duration::ZERO,
+                result: Ok(response),
+            },
+        )]),
+    );
+
+    let summary = flow.run(IngestOptions::default()).await;
+    assert_eq!(summary.entries_inserted, 1);
+    let title: String =
+        sqlx::query_scalar("SELECT title_raw FROM feed_entries WHERE source_id = ?")
+            .bind(source_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(title, "Café 咖啡");
+}
+
 #[tokio::test]
 async fn feed_entry_persist_error_marks_source_failed() {
     let (_dir, pool) = make_test_pool().await;

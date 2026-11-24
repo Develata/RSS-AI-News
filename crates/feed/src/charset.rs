@@ -6,7 +6,7 @@
 //! without BOM or declaration was decoded as UTF-8. RFC 7303 §3.2 orders the
 //! sources: **BOM > Content-Type `charset` > XML declaration > UTF-8**.
 //!
-//! `xml_input` applies the first two itself: it decodes the document to
+//! `parser_input` applies the first two itself: it decodes the document to
 //! UTF-8 by the BOM, else by the transport charset, and rewrites a
 //! declaration naming another encoding to `UTF-8`, so quick-xml (which would
 //! otherwise re-decode the already converted text with the declared
@@ -25,17 +25,28 @@
 //! of those labels, the XML declaration says UTF-8, and the bytes are valid
 //! UTF-8 containing non-ASCII. Everything else (no declaration, another
 //! declared encoding, invalid UTF-8, ASCII only) keeps the RFC 7303 order.
+//!
+//! All of the above applies to XML only (DR-S5b). JSON is UTF-8 (RFC 8259
+//! §8.1; JSON Feed 1.1 recommends serving it as such) and has no
+//! declaration, so a JSON Feed is handed to the parser as its UTF-8 bytes
+//! whatever the header says; only a UTF-8 BOM is dropped, which the JSON
+//! parser would reject. JSON vs XML is decided by content, exactly as
+//! feed-rs decides it ([`detect_feed_kind`]), not by the configured
+//! `feed_kind`, which can be wrong and is unknown to replay.
 
 use std::borrow::Cow;
 
 use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
 use rss_ai_news_domain::media_type::charset_param;
+use rss_ai_news_domain::state::FeedKind;
 
 /// Prefix of the `raw_artifacts.content_encoding` value that records a feed
 /// payload's transport charset, e.g. `charset=GBK`. Artifacts written before
 /// DR-S5 carry `utf-8` whatever the header said, so only this tagged form is
 /// read back as a transport charset; anything else means "not recorded".
 const ARTIFACT_CHARSET_PREFIX: &str = "charset=";
+
+const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 
 /// The `charset` a feed response declared in its `Content-Type`, when
 /// encoding_rs knows the label (WHATWG Encoding Standard labels; the
@@ -79,13 +90,28 @@ impl TransportCharset {
     }
 }
 
-/// The bytes to hand to the XML parser.
+/// The format feed-rs will parse `bytes` as: it looks for the first `<` or
+/// `{` byte (BOM, whitespace and anything else before it are skipped) and
+/// parses JSON on `{`, XML otherwise. `JsonFeed` for JSON, `Rss` for XML
+/// (RSS and Atom are not told apart here; the parser reads both).
+pub fn detect_feed_kind(bytes: &[u8]) -> FeedKind {
+    match bytes.iter().find(|byte| **byte == b'<' || **byte == b'{') {
+        Some(b'{') => FeedKind::JsonFeed,
+        _ => FeedKind::Rss,
+    }
+}
+
+/// The bytes to hand to the parser.
 ///
-/// Pre: `bytes` is the raw response body. Post: either the unchanged bytes
-/// (no BOM and no usable transport charset, or the chosen encoding does not
+/// Pre: `bytes` is the raw response body. Post: for JSON, the bytes without
+/// a UTF-8 BOM, never transcoded; for XML, either the unchanged bytes (no
+/// BOM and no usable transport charset, or the chosen encoding does not
 /// decode them cleanly), or a UTF-8 document without BOM whose declaration,
 /// if any, names UTF-8. Borrowed when no conversion was needed.
-pub(crate) fn xml_input(bytes: &[u8], charset: Option<TransportCharset>) -> Cow<'_, [u8]> {
+pub(crate) fn parser_input(bytes: &[u8], charset: Option<TransportCharset>) -> Cow<'_, [u8]> {
+    if detect_feed_kind(bytes) == FeedKind::JsonFeed {
+        return Cow::Borrowed(bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes));
+    }
     if let Some((encoding, bom_len)) = Encoding::for_bom(bytes) {
         return match decode_strict(encoding, &bytes[bom_len..]) {
             Some(text) => utf8_document(text),
@@ -262,8 +288,8 @@ mod tests {
     #[test]
     fn utf8_input_without_bom_or_charset_is_borrowed_unchanged() {
         let bytes = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><rss/>".as_bytes();
-        assert!(matches!(xml_input(bytes, None), Cow::Borrowed(b) if b == bytes));
+        assert!(matches!(parser_input(bytes, None), Cow::Borrowed(b) if b == bytes));
         let utf8 = TransportCharset::from_label("utf-8");
-        assert!(matches!(xml_input(bytes, utf8), Cow::Borrowed(b) if b == bytes));
+        assert!(matches!(parser_input(bytes, utf8), Cow::Borrowed(b) if b == bytes));
     }
 }
