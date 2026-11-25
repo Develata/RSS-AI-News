@@ -12,20 +12,21 @@ use crate::{ClaimRequest, ReleaseFailureOutcome, StorageError, StoragePool, clas
 
 use super::{
     publish_record::{
-        AuthorizeOutcome, ClaimedPublishRecord, ConfirmFoundOutcome, FailedUnknownRecord,
-        LocalPathHolder, LocalStoreCommit, LocalStoreOutcome, MAX_RECORDS_PER_WRITE_CHECK,
-        MAX_UNVERIFIED_CANDIDATES, NewPublishRecord, PENDING_WRITE_NOTE, PendingRename,
-        PublishAdvanceExtras, PublishRecord, PublishRecordRepo, PublishRecordRepository,
-        PublishState, PublishTimestampField, SettleCandidate, SettleConfirmation, SettleScope,
-        TerminalAdvanceOutcome, TerminalAdvanceStatus, UnverifiedWriteUpdate, WriteAuthorization,
-        is_git_blob_id, parse_candidates,
+        AbsentConfirmation, AuthorizeOutcome, ClaimedPublishRecord, ConfirmFoundOutcome,
+        FailedUnknownRecord, LocalPathHolder, LocalStoreCommit, LocalStoreOutcome,
+        MAX_RECORDS_PER_WRITE_CHECK, MAX_UNVERIFIED_CANDIDATES, NewPublishRecord,
+        PENDING_WRITE_NOTE, PendingRename, PublishAdvanceExtras, PublishRecord, PublishRecordRepo,
+        PublishRecordRepository, PublishState, PublishTimestampField, SettleCandidate,
+        SettleConfirmation, SettleScope, TerminalAdvanceOutcome, TerminalAdvanceStatus,
+        UnverifiedWriteUpdate, WriteAuthorization, is_git_blob_id, parse_candidates,
     },
     publish_record_sql::{
         ADVANCE_LOCAL_SQL, ADVANCE_REMOTE_SQL, ADVANCE_RENDERED_SQL, ADVANCE_SNAPSHOT_SQL,
         AUTHORIZE_OWNED_RECORDS_PREFIX_SQL, CLEAR_PENDING_RENAME_SQL, COMMIT_LOCAL_STORE_SQL,
-        COUNT_SETTLE_LEGACY_PG_SQL, COUNT_SETTLE_LEGACY_SQLITE_SQL, CREATE_IF_NEW_SQL,
-        FIND_LOCAL_PATH_HOLDER_SQL, FIND_REMOTE_DESTINATION_HOLDER_PG_SQL,
-        FIND_REMOTE_DESTINATION_HOLDER_SQLITE_SQL, LIST_FAILED_UNKNOWN_PG_SQL,
+        COUNT_PENDING_RENAMES_PG_SQL, COUNT_PENDING_RENAMES_SQLITE_SQL, COUNT_SETTLE_LEGACY_PG_SQL,
+        COUNT_SETTLE_LEGACY_SQLITE_SQL, CREATE_IF_NEW_SQL, FIND_LOCAL_PATH_HOLDER_SQL,
+        FIND_REMOTE_DESTINATION_HOLDER_PG_SQL, FIND_REMOTE_DESTINATION_HOLDER_SQLITE_SQL,
+        LATEST_LOCAL_STORE_PG_SQL, LATEST_LOCAL_STORE_SQLITE_SQL, LIST_FAILED_UNKNOWN_PG_SQL,
         LIST_FAILED_UNKNOWN_SQL, LIST_PENDING_RENAMES_PG_SQL, LIST_PENDING_RENAMES_SQLITE_SQL,
         LIST_SETTLE_CANDIDATES_PG_SQL, LIST_SETTLE_CANDIDATES_SQLITE_SQL,
         LIST_SETTLE_LEGACY_PG_SQL, LIST_SETTLE_LEGACY_SQLITE_SQL, LIST_SETTLE_SKIPPED_PG_SQL,
@@ -35,12 +36,12 @@ use super::{
         RELEASE_DEFERRED_RETRY_SQL, RELEASE_EMPTY_SNAPSHOT_SQL, RELEASE_FREEZE_CONFLICT_SQL,
         RELEASE_OWNERSHIP_CONFLICT_SQL, RELEASE_PERMANENT_FAILURE_SQL,
         RELEASE_PUBLISH_RETRYABLE_FAILURE_SQL, SELECT_CANDIDATES_SQL, SELECT_PUBLISH_RECORD_BY_ID,
-        SELECT_PUBLISH_RECORD_BY_IDEMPOTENCY_KEY, SET_READ_COMMITTED_PG_SQL,
-        SET_SYNCHRONOUS_COMMIT_PG_SQL, SETTLE_ABSENT_PG_SQL, SETTLE_ABSENT_SQLITE_SQL,
-        SETTLE_FOUND_PG_SQL, SETTLE_FOUND_SQLITE_SQL, SETTLE_LOCK_ARTICLES_PG_SQL,
-        SETTLE_PROMOTE_ARTICLES_SQL, TERMINALIZE_EXHAUSTED_PUBLISH_SQL,
-        TERMINALIZE_EXHAUSTED_PUBLISH_SQLITE_SQL, TOUCH_SETTLE_ATTEMPT_PG_SQL,
-        TOUCH_SETTLE_ATTEMPT_SQLITE_SQL, claim_pending_in_category_pg,
+        SELECT_PUBLISH_RECORD_BY_IDEMPOTENCY_KEY, SET_LOCAL_STORED_AT_SQL,
+        SET_READ_COMMITTED_PG_SQL, SET_SYNCHRONOUS_COMMIT_PG_SQL, SETTLE_ABSENT_PG_SQL,
+        SETTLE_ABSENT_SQLITE_SQL, SETTLE_FOUND_PG_SQL, SETTLE_FOUND_SQLITE_SQL,
+        SETTLE_LOCK_ARTICLES_PG_SQL, SETTLE_PROMOTE_ARTICLES_SQL,
+        TERMINALIZE_EXHAUSTED_PUBLISH_SQL, TERMINALIZE_EXHAUSTED_PUBLISH_SQLITE_SQL,
+        TOUCH_SETTLE_ATTEMPT_PG_SQL, TOUCH_SETTLE_ATTEMPT_SQLITE_SQL, claim_pending_in_category_pg,
         claim_pending_in_category_sqlite, claim_publish_pg, claim_publish_sqlite,
         sqlite_lease_cutoff, sqlite_stored_deadline,
     },
@@ -738,6 +739,28 @@ impl PublishRecordRepository for PublishRecordRepo {
         Ok(affected == 1)
     }
 
+    async fn count_pending_renames(
+        &self,
+        committed_before: OffsetDateTime,
+    ) -> Result<u64, StorageError> {
+        let count: i64 = match self.storage_pool() {
+            StoragePool::Sqlite(p) => {
+                sqlx::query_scalar(COUNT_PENDING_RENAMES_SQLITE_SQL)
+                    .bind(sqlite_lease_cutoff(committed_before))
+                    .fetch_one(p)
+                    .await
+            }
+            StoragePool::Postgres(p) => {
+                sqlx::query_scalar(COUNT_PENDING_RENAMES_PG_SQL)
+                    .bind(committed_before)
+                    .fetch_one(p)
+                    .await
+            }
+        }
+        .map_err(StorageError::from)?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+
     async fn list_settle_skipped(
         &self,
         scope: &SettleScope<'_>,
@@ -789,6 +812,7 @@ impl PublishRecordRepository for PublishRecordRepo {
             category_key: confirmation.category_key,
             receipt: confirmation.receipt,
             note: confirmation.note,
+            row_version: confirmation.row_version,
             now: confirmation.now,
             destination: Some(&destination),
         };
@@ -810,6 +834,7 @@ impl PublishRecordRepository for PublishRecordRepo {
             category_key: Some(category_key),
             receipt,
             note: None,
+            row_version: None,
             now,
             destination: None,
         };
@@ -820,26 +845,28 @@ impl PublishRecordRepository for PublishRecordRepo {
         Ok(outcome == ConfirmFoundOutcome::Settled)
     }
 
-    async fn settle_absent(
+    async fn confirm_settle_absent(
         &self,
-        id: i64,
-        category_key: Option<&str>,
-        now: OffsetDateTime,
+        absent: &AbsentConfirmation<'_>,
     ) -> Result<bool, StorageError> {
         let affected = match self.storage_pool() {
             StoragePool::Sqlite(p) => sqlx::query(SETTLE_ABSENT_SQLITE_SQL)
-                .bind(now)
-                .bind(id)
-                .bind(category_key)
-                .bind(sqlite_lease_cutoff(now))
+                .bind(absent.now)
+                .bind(absent.id)
+                .bind(absent.category_key)
+                .bind(sqlite_lease_cutoff(absent.now))
+                .bind(absent.note)
+                .bind(absent.row_version)
                 .execute(p)
                 .await
                 .map(|result| result.rows_affected()),
             StoragePool::Postgres(p) => sqlx::query(SETTLE_ABSENT_PG_SQL)
-                .bind(now)
-                .bind(id)
-                .bind(category_key)
-                .bind(now)
+                .bind(absent.now)
+                .bind(absent.id)
+                .bind(absent.category_key)
+                .bind(absent.now)
+                .bind(absent.note)
+                .bind(absent.row_version)
                 .execute(p)
                 .await
                 .map(|result| result.rows_affected()),
@@ -1136,14 +1163,32 @@ async fn sqlite_authorize_remote_write(
 }
 
 /// A found settle: by the settle itself (`destination` = `None`) or an
-/// operator's confirmation (the destination re-checked for holders).
+/// operator's confirmation (the destination re-checked for holders, the
+/// row version it was prepared against compared, R9 Q1).
 struct FoundSettle<'a> {
     id: i64,
     category_key: Option<&'a str>,
     receipt: &'a PublishAdvanceExtras,
     note: Option<&'a str>,
+    row_version: Option<&'a str>,
     now: OffsetDateTime,
     destination: Option<&'a FoldedMember<'a>>,
+}
+
+/// R9 Q7: the commit time of a local store of a path: max(`now`, the latest
+/// other store of the path + 1 ms). The stores of one path are serialised
+/// by the caller's lock, so the commit order is the order of these times,
+/// at least 1 ms apart: 1 ms is the coarsest precision either dialect
+/// compares (SQLite's `julianday`), so two commits within one millisecond
+/// still order by commit, never by id.
+fn ordered_commit_time(
+    now: OffsetDateTime,
+    latest_other: Option<OffsetDateTime>,
+) -> OffsetDateTime {
+    match latest_other {
+        Some(latest) => now.max(latest + time::Duration::milliseconds(1)),
+        None => now,
+    }
 }
 
 /// SQLite: the guarded record UPDATE first (it takes the write lock), then,
@@ -1164,6 +1209,7 @@ async fn sqlite_settle_found(
         .bind(found.category_key)
         .bind(found.note)
         .bind(sqlite_lease_cutoff(found.now))
+        .bind(found.row_version)
         .execute(&mut *tx)
         .await
         .map_err(StorageError::from)?
@@ -1217,6 +1263,21 @@ async fn sqlite_commit_local_store(
     if advanced != 1 {
         tx.rollback().await.map_err(StorageError::from)?;
         return Ok(LocalStoreOutcome::PublishRecordConflict);
+    }
+    let latest_other: Option<OffsetDateTime> = sqlx::query_scalar(LATEST_LOCAL_STORE_SQLITE_SQL)
+        .bind(commit.local_path)
+        .bind(commit.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(StorageError::from)?;
+    let stored_at = ordered_commit_time(commit.now, latest_other);
+    if stored_at != commit.now {
+        sqlx::query(SET_LOCAL_STORED_AT_SQL)
+            .bind(stored_at)
+            .bind(commit.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(StorageError::from)?;
     }
     let holder = sqlx::query_as::<_, LocalPathHolder>(FIND_LOCAL_PATH_HOLDER_SQL)
         .bind(commit.local_path)
@@ -1642,6 +1703,7 @@ async fn pg_settle_found(
         .bind(found.category_key)
         .bind(found.note)
         .bind(found.now)
+        .bind(found.row_version)
         .execute(&mut *tx)
         .await
         .map_err(StorageError::from)?
@@ -1698,9 +1760,16 @@ async fn pg_commit_local_store(
         tx.rollback().await.map_err(StorageError::from)?;
         return Ok(LocalStoreOutcome::HeldBy(holder));
     }
+    let latest_other: Option<OffsetDateTime> = sqlx::query_scalar(LATEST_LOCAL_STORE_PG_SQL)
+        .bind(commit.local_path)
+        .bind(commit.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(StorageError::from)?;
+    let stored_at = ordered_commit_time(commit.now, latest_other);
     let advanced = sqlx::query(COMMIT_LOCAL_STORE_SQL)
         .bind(commit.to.as_str())
-        .bind(commit.now)
+        .bind(stored_at)
         .bind(commit.local_path)
         .bind(&commit.extras.remote_target)
         .bind(&commit.extras.commit_sha)

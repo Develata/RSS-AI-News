@@ -9,6 +9,7 @@ use tokio::fs;
 use tokio::io::AsyncWriteExt;
 
 use crate::error::PublishError;
+use crate::github::git_blob_sha;
 use crate::target::{PublishTarget, PublishedArtifact, StagedLocalWrite, StagedRename};
 
 #[derive(Debug, Clone)]
@@ -38,7 +39,10 @@ impl PublishTarget for LocalFsTarget {
 
     async fn publish(&self, report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
         let staged = self.stage(report).await?;
-        commit_temp(&staged.temp, &staged.dest, &staged.dir).await?;
+        if let Err(error) = commit_temp(&staged.temp, &staged.dest, &staged.dir).await {
+            remove_temp(&staged.temp).await;
+            return Err(error);
+        }
         Ok(PublishedArtifact {
             local_path: Some(staged.local_path),
             commit_sha: None,
@@ -46,8 +50,10 @@ impl PublishTarget for LocalFsTarget {
         })
     }
 
-    /// R8 D2: the report in a temp file in its destination's directory,
-    /// with the final permissions; the destination is untouched.
+    /// R8 D2 / R9 Q5 / Q9: the report in a 0600 temp file in its
+    /// destination's directory, its content and directory entry durable
+    /// (an error, not a warning, when they cannot be made so); the
+    /// destination is untouched.
     async fn stage_local(
         &self,
         report: &RenderedReport,
@@ -59,11 +65,14 @@ impl PublishTarget for LocalFsTarget {
         }))
     }
 
-    /// R8 D2: renames `temp_path` (a temp file this target staged) to the
-    /// file name of `local_path` in the temp file's directory — the
-    /// destination's canonical directory — and syncs that directory. A
-    /// failed rename keeps the temp file for the next attempt; a missing
-    /// temp file was renamed already.
+    /// R8 D2 / R9 Q5 / Q9: gives `temp_path` (a temp file this target
+    /// staged) its final mode and renames it to the file name of
+    /// `local_path` in the temp file's directory — the destination's
+    /// canonical directory — then syncs that directory. Any failure is an
+    /// error and keeps the temp file (or, after the rename, the pending
+    /// mark) for the next attempt. A missing temp file is answered by what
+    /// the destination holds: the committed report (its git blob id is in
+    /// the temp file's name) → `AlreadyInPlace`; anything else → `Missing`.
     async fn commit_staged_local(
         &self,
         temp_path: &str,
@@ -83,14 +92,16 @@ impl PublishTarget for LocalFsTarget {
                 "{temp_path}: not a publish temp file"
             )));
         }
-        match fs::rename(temp, dir.join(file_name)).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound && !temp.exists() => {
-                return Ok(StagedRename::TempMissing);
+        let dest = dir.join(file_name);
+        if fs::symlink_metadata(temp).await.is_err() {
+            let outcome = in_place_or_missing(temp, &dest).await?;
+            if matches!(outcome, StagedRename::AlreadyInPlace) {
+                // An earlier rename whose directory sync failed: synced now.
+                sync_dir(dir).await?;
             }
-            Err(error) => return Err(error.into()),
+            return Ok(outcome);
         }
-        sync_dir(dir).await;
+        commit_temp(temp, &dest, dir).await?;
         Ok(StagedRename::Renamed)
     }
 
@@ -117,8 +128,9 @@ struct Staged {
 
 impl LocalFsTarget {
     /// Validates the path, resolves the destination below the root and
-    /// writes the report to a temp file in the destination's directory with
-    /// the final permissions.
+    /// writes the report to a 0600 temp file in the destination's
+    /// directory; the temp file, every directory created for it and their
+    /// entries are synced, failures returned (R9 Q5).
     async fn stage(&self, report: &RenderedReport) -> Result<Staged, PublishError> {
         let relative = Path::new(&report.relative_path);
         if relative.is_absolute()
@@ -134,39 +146,28 @@ impl LocalFsTarget {
 
         // The output root itself is operator-configured and may be a symlink;
         // everything below it must stay inside its canonical location.
-        fs::create_dir_all(&self.base_dir).await?;
+        create_dir_all_synced(&self.base_dir).await?;
         let root = fs::canonicalize(&self.base_dir).await?;
         let parent = relative.parent().unwrap_or(Path::new(""));
         let dir = resolve_dir_under_root(&root, parent, &report.relative_path).await?;
         let dest = dir.join(file_name);
         reject_escaping_symlink(&root, &dest, &report.relative_path).await?;
 
-        // R1-P-S9 / R3F-S9: on Unix every temp file is created 0600, so no
-        // other user can open it while the content is being written (a
-        // descriptor opened then would keep reading after a later chmod).
-        // Just before the rename it gets its final mode: the replaced
-        // report's permissions, or for a new report the mode a plain create
-        // in that directory gives (umask / default ACL), read from an empty
-        // probe file. Windows: the temp file inherits the directory's ACL and
-        // a replaced report's explicit ACL is not carried over (only the
-        // read-only flag is), a documented limitation (plan/04 §4.1).
-        let final_permissions = match existing_permissions(&dest).await? {
-            Some(permissions) => Some(permissions),
-            None => default_create_permissions(&dir).await?,
-        };
+        // R1-P-S9 / R3F-S9 / R9 Q9: on Unix every temp file is created 0600
+        // and stays so until its commit (a crash before the commit leaves no
+        // copy other users can read); `commit_temp` gives it its final mode
+        // right before the rename.
         let temp = write_temp(&dir, report.markdown_content.as_bytes()).await?;
-        if let Some(permissions) = final_permissions
-            && let Err(error) = fs::set_permissions(&temp, permissions).await
-        {
+        // R8 D2 / R9 Q5: the temp file's directory entry is made durable
+        // before the record that names it is committed — after a crash
+        // between the commit and the rename the committed report must still
+        // be there for the next run to rename into place (its content was
+        // fsynced by `write_temp`). A failure fails the stage: nothing is
+        // committed.
+        if let Err(error) = sync_dir(&dir).await {
             remove_temp(&temp).await;
-            return Err(error.into());
+            return Err(error);
         }
-        // R8 D2: the temp file's directory entry is made durable too, before
-        // the record that names it is committed: after a crash between the
-        // commit and the rename, the committed report must still be there
-        // for the next run to rename into place (its content was fsynced by
-        // `write_temp`).
-        sync_dir(&dir).await;
         // Reported path keeps the configured (non-canonical) spelling.
         let local_path = self.base_dir.join(relative).to_string_lossy().into_owned();
         Ok(Staged {
@@ -206,7 +207,9 @@ async fn resolve_dir_under_root(
             Ok(metadata) => metadata,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 match fs::create_dir(&candidate).await {
-                    Ok(()) => {}
+                    // R9 Q5: the new directory's entry must survive a crash
+                    // too, or the committed report would vanish with it.
+                    Ok(()) => sync_dir(&current).await?,
                     // Raced with another writer; re-inspect what is there now.
                     Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
                     Err(error) => return Err(error.into()),
@@ -271,6 +274,17 @@ fn is_temp_name(name: &str) -> bool {
     name.starts_with(".rss-ai-news.") && name.ends_with(".tmp")
 }
 
+/// R9 Q5: the git blob id (40 lowercase hex digits) a temp file's name
+/// carries for its content, if it carries one.
+fn content_sha_of(name: &str) -> Option<&str> {
+    let sha = name.strip_prefix(".rss-ai-news.")?.split('.').next()?;
+    (sha.len() == 40
+        && sha
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+    .then_some(sha)
+}
+
 /// A short hidden temp name, independent of the report's own name (a name
 /// near the volume's 255-byte limit plus a suffix would not fit, R1-P-S8):
 /// pid, clock and a process-wide counter, all hex.
@@ -284,6 +298,40 @@ fn next_temp_name() -> String {
         std::process::id(),
         TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     )
+}
+
+/// R9 Q5: a temp name that also names the content's git blob id, so that a
+/// missing temp file can be told from a report that is in place.
+fn next_content_temp_name(content_sha: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    format!(
+        ".rss-ai-news.{content_sha}.{:x}.{nanos:x}.{:x}.tmp",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// R9 Q5: the temp file is gone. `AlreadyInPlace` only when `dest` holds the
+/// content the temp file's name names; otherwise `Missing` (the rename may
+/// not have happened: a directory entry lost to a crash, an outside
+/// deletion).
+async fn in_place_or_missing(temp: &Path, dest: &Path) -> Result<StagedRename, PublishError> {
+    let Some(expected) = temp
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(content_sha_of)
+    else {
+        return Ok(StagedRename::Missing);
+    };
+    match fs::read(dest).await {
+        Ok(content) if git_blob_sha(&content) == expected => Ok(StagedRename::AlreadyInPlace),
+        Ok(_) => Ok(StagedRename::Missing),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(StagedRename::Missing),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Permissions of the file `dest` currently names (following a link, as the
@@ -347,7 +395,8 @@ fn no_free_temp_name(dir: &Path) -> PublishError {
 /// destination is untouched until [`commit_temp`]. On Unix the file is
 /// created with mode 0600 (R3F-S9); the caller applies the final mode.
 async fn write_temp(dir: &Path, contents: &[u8]) -> Result<PathBuf, PublishError> {
-    write_temp_named(dir, contents, next_temp_name).await
+    let sha = git_blob_sha(contents);
+    write_temp_named(dir, contents, || next_content_temp_name(&sha)).await
 }
 
 /// [`write_temp`] with the name source injectable for tests. A name that
@@ -387,29 +436,67 @@ async fn write_temp_named(
     Err(no_free_temp_name(dir))
 }
 
-/// Atomically replaces `dest` with `temp`, then fsyncs the directory so the
-/// rename itself survives a crash (Unix; best effort).
+/// Gives `temp` its final mode — the replaced report's permissions, or for a
+/// new report the mode a plain create in that directory gives (umask /
+/// default ACL), read from an empty probe file — then atomically replaces
+/// `dest` with it and fsyncs the directory so the rename survives a crash.
+/// Windows: the temp file inherits the directory's ACL and a replaced
+/// report's explicit ACL is not carried over (only the read-only flag is), a
+/// documented limitation (plan/04 §4.1). Every failure is returned; the
+/// temp file is left to the caller.
 async fn commit_temp(temp: &Path, dest: &Path, dir: &Path) -> Result<(), PublishError> {
-    if let Err(error) = fs::rename(temp, dest).await {
-        remove_temp(temp).await;
-        return Err(error.into());
+    let final_permissions = match existing_permissions(dest).await? {
+        Some(permissions) => Some(permissions),
+        None => default_create_permissions(dir).await?,
+    };
+    if let Some(permissions) = final_permissions {
+        fs::set_permissions(temp, permissions).await?;
     }
-    sync_dir(dir).await;
+    fs::rename(temp, dest).await?;
+    sync_dir(dir).await
+}
+
+/// R9 Q5: `fs::create_dir_all(dir)`, then each directory it created is
+/// synced into its parent (outermost first), so the output root created on
+/// a first run survives a crash after the commit too.
+async fn create_dir_all_synced(dir: &Path) -> Result<(), PublishError> {
+    let mut missing = Vec::new();
+    let mut current = dir;
+    loop {
+        match fs::symlink_metadata(current).await {
+            Ok(_) => break,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                missing.push(current.to_path_buf());
+                match current.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => current = parent,
+                    _ => break,
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    fs::create_dir_all(dir).await?;
+    for created in missing.iter().rev() {
+        let parent = created
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        sync_dir(parent).await?;
+    }
     Ok(())
 }
 
-/// Fsyncs `dir` so a rename in it survives a crash (Unix; best effort: the
-/// report is already in place, only the rename's durability is at stake).
-async fn sync_dir(dir: &Path) {
+/// Fsyncs `dir` so an entry created or renamed in it survives a crash
+/// (Unix). R9 Q5: a failure is returned, never only logged. A no-op off
+/// Unix, where directories cannot be opened for syncing.
+async fn sync_dir(dir: &Path) -> Result<(), PublishError> {
     #[cfg(unix)]
     {
-        let synced = async { fs::File::open(dir).await?.sync_all().await }.await;
-        if let Err(error) = synced {
-            tracing::warn!(dir = %dir.display(), %error, "fsync of publish directory failed");
-        }
+        fs::File::open(dir).await?.sync_all().await?;
     }
     #[cfg(not(unix))]
     let _ = dir;
+    Ok(())
 }
 
 async fn remove_temp(temp: &Path) {
@@ -531,7 +618,7 @@ mod tests {
                 .commit_staged_local(&staged.temp_path, &staged.local_path)
                 .await
                 .unwrap(),
-            StagedRename::TempMissing
+            StagedRename::AlreadyInPlace
         );
 
         let foreign = dir.path().join("ai/notes.md");
@@ -546,6 +633,175 @@ mod tests {
         target.discard_staged_local(&foreign).await;
         assert_eq!(std::fs::read_to_string(&foreign).unwrap(), "keep");
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new report");
+    }
+
+    fn report_at(relative: &str, content: &str) -> RenderedReport {
+        RenderedReport {
+            publish_record_id: 1,
+            category_key: "ai".to_string(),
+            report_date: "2026-11-25".to_string(),
+            relative_path: relative.to_string(),
+            markdown_content: content.to_string(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Makes directory `path` impossible to open (so to sync) while entries
+    /// can still be created in it: write and search permission only. `false`
+    /// (mode restored, the caller skips) where that does not hold, e.g. as
+    /// root.
+    #[cfg(unix)]
+    fn make_unsyncable(path: &std::path::Path) -> bool {
+        set_mode(path, 0o300);
+        if std::fs::File::open(path).is_ok() {
+            set_mode(path, 0o700);
+            eprintln!("skipped: {} can still be opened (root?)", path.display());
+            return false;
+        }
+        true
+    }
+
+    /// R9 Q5, review B5: the directory of the staged file cannot be synced
+    /// (here it cannot be opened: write and search permission only). The
+    /// stage fails, so nothing is committed, and no temp file is left.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_staged_file_whose_directory_cannot_be_synced_fails_the_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("ai");
+        std::fs::create_dir(&sub).unwrap();
+        if !make_unsyncable(&sub) {
+            return;
+        }
+        let target = LocalFsTarget::new(dir.path().to_path_buf());
+
+        let staged = target.stage_local(&report_at("ai/report.md", "new")).await;
+
+        set_mode(&sub, 0o700);
+        assert!(staged.is_err(), "{staged:?}");
+        assert_eq!(
+            std::fs::read_dir(&sub).unwrap().count(),
+            0,
+            "no temp file left"
+        );
+    }
+
+    /// R9 Q5: a directory created for the report is synced into its parent;
+    /// a parent that cannot be synced fails the stage.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_directory_created_for_the_report_is_synced_into_its_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("ai");
+        std::fs::create_dir(&sub).unwrap();
+        if !make_unsyncable(&sub) {
+            return;
+        }
+        let target = LocalFsTarget::new(dir.path().to_path_buf());
+
+        let staged = target
+            .stage_local(&report_at("ai/2026/report.md", "new"))
+            .await;
+
+        set_mode(&sub, 0o700);
+        assert!(staged.is_err(), "{staged:?}");
+    }
+
+    /// R9 Q5: an output root created for the report is synced into its
+    /// parent too; a parent that cannot be synced fails the stage.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_output_root_created_for_the_report_is_synced_into_its_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("data");
+        std::fs::create_dir(&parent).unwrap();
+        if !make_unsyncable(&parent) {
+            return;
+        }
+        let target = LocalFsTarget::new(parent.join("output"));
+
+        let staged = target.stage_local(&report_at("ai/report.md", "new")).await;
+
+        set_mode(&parent, 0o700);
+        assert!(staged.is_err(), "{staged:?}");
+    }
+
+    /// R9 Q5: the rename happened but its directory cannot be synced: the
+    /// commit is reported failed (the caller keeps the pending rename).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rename_whose_directory_cannot_be_synced_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = LocalFsTarget::new(dir.path().to_path_buf());
+        let staged = target
+            .stage_local(&report_at("ai/report.md", "new"))
+            .await
+            .unwrap()
+            .unwrap();
+        let sub = dir.path().join("ai");
+        if !make_unsyncable(&sub) {
+            return;
+        }
+
+        let renamed = target
+            .commit_staged_local(&staged.temp_path, &staged.local_path)
+            .await;
+        // The next attempt finds the report in place: the directory is
+        // synced before that is reported (the caller then clears the mark).
+        let retried = target
+            .commit_staged_local(&staged.temp_path, &staged.local_path)
+            .await;
+
+        set_mode(&sub, 0o700);
+        assert!(renamed.is_err(), "{renamed:?}");
+        assert!(retried.is_err(), "{retried:?}");
+        assert_eq!(
+            target
+                .commit_staged_local(&staged.temp_path, &staged.local_path)
+                .await
+                .unwrap(),
+            StagedRename::AlreadyInPlace
+        );
+    }
+
+    /// R9 Q9: a staged report stays 0600 until its commit (a crash before
+    /// the commit leaves no readable copy); the rename gives it the final
+    /// mode — here that of the report it replaces.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_staged_file_stays_private_until_its_commit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("ai")).unwrap();
+        let dest = dir.path().join("ai/report.md");
+        std::fs::write(&dest, "old").unwrap();
+        set_mode(&dest, 0o644);
+        let target = LocalFsTarget::new(dir.path().to_path_buf());
+
+        let staged = target
+            .stage_local(&report_at("ai/report.md", "new"))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode(Path::new(&staged.temp_path)),
+            0o600,
+            "private before the commit"
+        );
+        target
+            .commit_staged_local(&staged.temp_path, &staged.local_path)
+            .await
+            .unwrap();
+        assert_eq!(mode(&dest), 0o644, "the replaced report's mode");
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
     }
 
     #[test]

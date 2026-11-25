@@ -703,3 +703,163 @@ fn store_opts(generated_at: OffsetDateTime) -> PublishStoreLocalOptions {
 fn fixed_time() -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(0).unwrap()
 }
+
+/// R9 Q5, review B5: the commit landed, the rename did not, and the temp
+/// file is gone while an old report sits at P (a directory entry lost to a
+/// power cut). "Temp file missing" no longer means "renamed": the mark
+/// stays and `publish_local_file_missing` is reported until P holds the
+/// committed report; once it does, the mark is cleared.
+#[tokio::test]
+async fn a_missing_temp_file_clears_the_mark_only_when_the_report_is_in_place() {
+    let (_dir, pool) = make_test_pool().await;
+    let rendered_at = fixed_time();
+    let id = seed_rendered_publish_record(&pool, None, rendered_at).await;
+    let output_dir = tempfile::tempdir().unwrap();
+    let mut opts = store_opts(rendered_at);
+    opts.path_template = Some("{category_key}/latest.md".to_string());
+    let file = output_dir.path().join("ai").join("latest.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "old report").unwrap();
+    let flow = short_lease_flow(
+        pool.clone(),
+        Interrupted::fails_renames(output_dir.path(), 1),
+    );
+    assert_eq!(
+        flow.store_local_record(id, opts.clone()).await.status,
+        PublishStoreLocalStatus::PublishedLocal
+    );
+    let temp = pending_rename(&pool, id).await.expect("pending");
+    let committed = std::fs::read(&temp).unwrap();
+    std::fs::remove_file(&temp).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+
+    flow.store_local(opts.clone()).await;
+
+    assert_eq!(
+        pending_rename(&pool, id).await.as_deref(),
+        Some(temp.as_str()),
+        "kept"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "old report");
+    let missing: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM run_events WHERE event_kind = 'publish_local_file_missing'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(missing, 1);
+
+    std::fs::write(&file, &committed).unwrap();
+    flow.store_local(opts).await;
+    assert_eq!(
+        pending_rename(&pool, id).await,
+        None,
+        "the committed report is in place"
+    );
+}
+
+/// R9 Q8: twenty pending renames that fail every time do not starve the
+/// twenty-first: one maintenance pass reaches it.
+#[tokio::test]
+async fn failing_pending_renames_do_not_starve_the_others() {
+    let (_dir, pool) = make_test_pool().await;
+    let rendered_at = fixed_time();
+    let output_dir = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(output_dir.path()).unwrap();
+    let old = OffsetDateTime::now_utc() - time::Duration::hours(1);
+    for n in 0..20 {
+        let id = seed_rendered_publish_record(&pool, None, rendered_at).await;
+        sqlx::query(
+            "UPDATE publish_records SET state = 'published_local', local_path = ?, \
+             local_pending_rename = ?, local_stored_at = ? WHERE id = ?",
+        )
+        .bind(
+            dir.join(format!("bad-{n}.md"))
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .bind(
+            dir.join(format!("not-a-temp-{n}"))
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .bind(old + time::Duration::seconds(n))
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let good = seed_rendered_publish_record(&pool, None, rendered_at).await;
+    let temp = dir.join(".rss-ai-news.good.0.0.0.tmp");
+    std::fs::write(&temp, "good report").unwrap();
+    let dest = dir.join("good.md");
+    sqlx::query(
+        "UPDATE publish_records SET state = 'published_local', local_path = ?, \
+         local_pending_rename = ?, local_stored_at = ? WHERE id = ?",
+    )
+    .bind(dest.to_string_lossy().into_owned())
+    .bind(temp.to_string_lossy().into_owned())
+    .bind(old + time::Duration::seconds(30))
+    .bind(good)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let flow = short_lease_flow(
+        pool.clone(),
+        Arc::new(LocalFsTarget::new(output_dir.path().to_path_buf())),
+    );
+
+    flow.store_local(store_opts(rendered_at)).await;
+
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "good report");
+    assert_eq!(pending_rename(&pool, good).await, None);
+}
+
+/// R9 Q8: one pass takes at most 500 pending renames; the rest are counted
+/// in one `publish_local_rename_pending` event (no record named).
+#[tokio::test]
+async fn pending_renames_beyond_one_pass_are_counted() {
+    let (_dir, pool) = make_test_pool().await;
+    let rendered_at = fixed_time();
+    let output_dir = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(output_dir.path()).unwrap();
+    let old = OffsetDateTime::now_utc() - time::Duration::hours(1);
+    for n in 0..502 {
+        let id = seed_rendered_publish_record(&pool, None, rendered_at).await;
+        sqlx::query(
+            "UPDATE publish_records SET state = 'published_local', local_path = ?, \
+             local_pending_rename = ?, local_stored_at = ? WHERE id = ?",
+        )
+        .bind(
+            dir.join(format!("bad-{n}.md"))
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .bind(
+            dir.join(format!("not-a-temp-{n}"))
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .bind(old)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let flow = short_lease_flow(
+        pool.clone(),
+        Arc::new(LocalFsTarget::new(output_dir.path().to_path_buf())),
+    );
+
+    flow.store_local(store_opts(rendered_at)).await;
+
+    let counted: Vec<String> = sqlx::query_scalar(
+        "SELECT context_json FROM run_events \
+         WHERE event_kind = 'publish_local_rename_pending' AND target_id IS NULL",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(counted.len(), 1, "{counted:?}");
+    assert!(counted[0].contains("\"not_processed\":2"), "{}", counted[0]);
+}

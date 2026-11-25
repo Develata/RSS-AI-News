@@ -1319,6 +1319,7 @@ async fn operator_confirmation_rechecks_the_destination_holder() {
                     destination,
                     receipt: &receipt,
                     note: Some("confirmed by publish-audit"),
+                    row_version: None,
                     now: now(),
                 })
                 .await
@@ -1532,4 +1533,118 @@ async fn legacy_records_page_by_id_and_count_the_rest() {
     assert_eq!(count(0).await, 3);
     assert_eq!(count(legacy[1]).await, 1);
     assert_eq!(count(legacy[2]).await, 0);
+}
+
+/// R9 Q1 / Q10: an operator's confirmation carries the row version the
+/// listing showed. Any change of the record since (a claim, a send
+/// authorisation, a release: each moves `updated_at` or a counter) makes
+/// the final UPDATE match nothing: found and absent write nothing. At the
+/// listed version the absent keeps its note as `last_error` in the same
+/// statement.
+#[tokio::test]
+async fn a_confirmation_at_another_row_version_writes_nothing() {
+    use rss_ai_news_storage::{
+        AbsentConfirmation, ConfirmFoundOutcome, PublishAdvanceExtras, PublishRecordRepo,
+        PublishRecordRepository, SettleConfirmation, WriteAuthorization,
+    };
+    let (_dir, pool) = make_test_pool().await;
+    let items = PublishItemRepo::new(pool.clone());
+    let records = PublishRecordRepo::new(pool.clone());
+    let id = frozen_record(&pool, &items, &[]).await;
+    set_failed(&pool, id, "remote_write_unverified").await;
+    let version = |records: PublishRecordRepo| async move {
+        records
+            .list_failed_unknown(None, now())
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|record| record.id == id)
+            .unwrap()
+            .row_version
+    };
+    let listed = version(records.clone()).await;
+    let absent = |row_version: &str| {
+        let records = records.clone();
+        let row_version = row_version.to_string();
+        async move {
+            records
+                .confirm_settle_absent(&AbsentConfirmation {
+                    id,
+                    category_key: Some("ai"),
+                    row_version: Some(&row_version),
+                    note: Some("publish-audit absent: evidence"),
+                    now: now(),
+                })
+                .await
+                .unwrap()
+        }
+    };
+    sqlx::query("UPDATE publish_records SET attempt_count = attempt_count + 1 WHERE id = ?")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!absent(&listed).await, "a counter moved");
+    let counted = version(records.clone()).await;
+    assert_ne!(counted, listed);
+    sqlx::query("UPDATE publish_records SET updated_at = ? WHERE id = ?")
+        .bind(now() + Duration::seconds(3))
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!absent(&counted).await, "updated_at moved");
+    let receipt = PublishAdvanceExtras {
+        local_path: None,
+        remote_target: Some("github://o/r/main/p.md".to_string()),
+        commit_sha: Some("c0ffee".to_string()),
+    };
+    assert_eq!(
+        records
+            .confirm_settle_found(&SettleConfirmation {
+                id,
+                category_key: Some("ai"),
+                destination: WriteAuthorization {
+                    id,
+                    category_key: "ai",
+                    target_identity: "o/r:main",
+                    receipt_target: "github://o/r/main/p.md",
+                    path: "p.md",
+                    blob_sha: "",
+                },
+                receipt: &receipt,
+                note: Some("publish-audit found"),
+                row_version: Some(&counted),
+                now: now(),
+            })
+            .await
+            .unwrap(),
+        ConfirmFoundOutcome::NotFailedUnknown
+    );
+    let row: (String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT state, last_error_kind, last_error FROM publish_records WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row.1.as_deref(), Some("remote_write_unverified"), "{row:?}");
+
+    let current = version(records.clone()).await;
+    assert!(absent(&current).await);
+    let row: (String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT state, last_error_kind, last_error FROM publish_records WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        row,
+        (
+            "failed".to_string(),
+            Some("remote_write_absent".to_string()),
+            Some("publish-audit absent: evidence".to_string())
+        )
+    );
 }

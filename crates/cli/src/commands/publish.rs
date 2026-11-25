@@ -197,6 +197,10 @@ pub async fn run(cli: &Cli, args: &PublishArgs) -> Result<PublishCommandSummary,
     let ctx = build_publish_deps(&loaded, &pool, args.local_only)?;
     let rule_version_repo = rss_ai_news_storage::RuleVersionRepo::new_with_storage(pool.clone());
     let flow = PublishFlow::new(ctx.clone());
+    // R9 Q6: before anything can end the run early (a record of this date
+    // already terminal runs no stage), so a same-day rerun still completes
+    // the pending local renames.
+    flow.run_maintenance().await;
     let mode = if args.local_only || ctx.publish_target_remote.is_none() {
         "local"
     } else {

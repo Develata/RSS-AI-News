@@ -274,10 +274,10 @@ pub struct PublishArgs {
 /// `--found` / `--absent` refuse a record of another category.
 #[derive(Args, Debug, Clone, Default)]
 pub struct PublishAuditArgs {
-    /// 确认该记录的报告已在远端：--path（默认记录的路径，否则按当前配置渲染的路径）在固定的 HEAD（或 --commit）是普通文件、有候选的记录其 blob 属于候选时，记回执并晋升文章
+    /// 确认该记录的报告已在远端并记回执、晋升文章。有候选（有记录写入）的记录只在其记录的目的地与路径 P 上核对：固定 HEAD 或其前 10 个历史提交中 P 为普通文件且 blob 属于候选（或 --commit 指定的提交）；旧行：--path（默认按当前配置渲染的路径）在固定的 HEAD（或 --commit）是普通文件
     #[arg(long, value_name = "ID", conflicts_with = "absent")]
     pub found: Option<i64>,
-    /// 与 --found 同用：确认的远端最终路径（含 github_path_prefix）
+    /// 与 --found 同用：确认的远端最终路径（含 github_path_prefix；规范形式，无空段、`.`、`..`、首尾 `/`）。有记录写入的记录只能是其记录的路径
     #[arg(
         long,
         value_name = "PATH",
@@ -294,11 +294,11 @@ pub struct PublishAuditArgs {
         conflicts_with = "absent"
     )]
     pub target: Option<String>,
-    /// 与 --target 同用：核对该 commit（40 位十六进制）而非该目的地的 HEAD
+    /// 与 --found 同用：核对该 commit（40 位小写十六进制）而非 HEAD 及其历史（有记录写入的记录：其记录的目的地与路径；旧行：配置的或 --target 的目的地）
     #[arg(
         long,
         value_name = "SHA",
-        requires = "target",
+        requires = "found",
         conflicts_with = "absent"
     )]
     pub commit: Option<String>,

@@ -762,6 +762,19 @@ impl PublishFlow {
         // W15-P4 复审）。
         self.run_publish_maintenance(&emitter).await;
 
+        if let Some(status) = self
+            .rate_limited_send(target.as_ref(), publish_record_id.into_iter(), &emitter)
+            .await
+        {
+            return PublishRemoteOutcome {
+                publish_record_id: publish_record_id.unwrap_or(0),
+                status,
+                commit_sha: None,
+                remote_target: None,
+                item_count: 0,
+            };
+        }
+
         let deadline = remote_deadline(self.ctx.lease.publish_duration_seconds);
         let now = OffsetDateTime::now_utc();
         let owner = build_owner_id();
@@ -1031,6 +1044,41 @@ impl PublishFlow {
         }
     }
 
+    /// R9 Q11: this run's settle saw `target` rate limited and the wait is
+    /// not over: the send stage claims and sends nothing (the records stay
+    /// as they are, for a later run) and reports `github_rate_limit` for
+    /// `ids`. `None` = no such wait.
+    async fn rate_limited_send(
+        &self,
+        target: &dyn PublishTarget,
+        ids: impl Iterator<Item = i64>,
+        emitter: &RunEventEmitter<'_>,
+    ) -> Option<PublishRemoteStatus> {
+        let identity = target.target_identity()?;
+        let until = self.settle_cooldown(&identity, OffsetDateTime::now_utc())?;
+        let error_kind = PublishError::rate_limit(until).error_kind().to_string();
+        for id in ids {
+            emitter
+                .emit(
+                    "publish_failed",
+                    "warn",
+                    Some("publish_record"),
+                    Some(id),
+                    &format!(
+                        "not sent: {identity} is rate limited until {until} (seen by this run's \
+                         settle); the record is left for a later run"
+                    ),
+                    Some(json!({
+                        "phase": "publish_remote",
+                        "error_kind": error_kind,
+                        "claimed": false,
+                    })),
+                )
+                .await;
+        }
+        Some(PublishRemoteStatus::Failed { error_kind })
+    }
+
     pub async fn publish_remote_batch(
         &self,
         opts: PublishRemoteBatchOptions,
@@ -1088,6 +1136,31 @@ impl PublishFlow {
                         status: PublishRemoteStatus::Failed {
                             error_kind: DUPLICATE_BATCH_RECORD_KIND.to_string(),
                         },
+                        commit_sha: None,
+                        remote_target: None,
+                        item_count: 0,
+                    })
+                    .collect(),
+            };
+        }
+
+        if let Some(status) = self
+            .rate_limited_send(
+                target.as_ref(),
+                opts.items.iter().map(|item| item.publish_record_id),
+                &emitter,
+            )
+            .await
+        {
+            self.run_publish_maintenance(&emitter).await;
+            return PublishRemoteBatchOutcome {
+                commit_sha: None,
+                items: opts
+                    .items
+                    .into_iter()
+                    .map(|item| PublishRemoteOutcome {
+                        publish_record_id: item.publish_record_id,
+                        status: status.clone(),
                         commit_sha: None,
                         remote_target: None,
                         item_count: 0,

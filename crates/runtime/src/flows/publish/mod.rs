@@ -158,6 +158,19 @@ impl PublishFlow {
         }
     }
 
+    /// R9 Q6: the publish maintenance (lease reclaim, exhausted sweep and
+    /// the pending local renames) for a caller that may run no stage
+    /// (`publish` / `publish-all` on a record already terminal): run first,
+    /// so a same-day rerun still completes the pending local renames.
+    pub async fn run_maintenance(&self) {
+        let emitter = RunEventEmitter {
+            run_id: &self.ctx.run.run_id,
+            stage: "publish",
+            repo: self.ctx.event_repo.as_ref(),
+        };
+        self.run_publish_maintenance(&emitter).await;
+    }
+
     /// W15 §5：publish_records 的启动期 maintenance（① reclaim + ② sweep，
     /// 顺序固定，best-effort）。publish CLI 支持断点续跑，freeze / render /
     /// store_local / publish_remote（单条与 batch）任一阶段都可能是本次 run

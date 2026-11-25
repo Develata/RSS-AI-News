@@ -3,16 +3,21 @@
 //! records (`failed` with the recovery mark) and marked `stored_local`
 //! records whose lease expired (R8 P4) — whose report may or may not have
 //! reached the destination. They keep their snapshot's articles out of
-//! selection until decided. The settle decides **found only** (R8 D1):
+//! selection until decided. The settle decides **found only** (R8 D1, as
+//! worded by R9 E3):
 //! - a record with a recorded write (path P and candidates C) is found when
-//!   the blob at P at the destination's head is in C, or when one of the
-//!   commits that touched P since the first authorisation of C (at most
-//!   [`HISTORY_LIMIT`]) held a blob in C → `published_remote` with that
-//!   commit's receipt, the articles still `ready_for_publish` promoted;
-//! - not found: a failed-unknown record stays as it is, holds its articles
-//!   and is reported `operator_required` (only `publish-audit --absent`
-//!   releases it); a `stored_local` record is left to its remote stage or
-//!   the operator; both are touched so the next run tries the others first;
+//!   P at the destination's head is a regular file whose blob is in C, or
+//!   when any of the first [`HISTORY_LIMIT`] commits that touched P since
+//!   the first authorisation of C shows one → `published_remote` with that
+//!   commit's receipt, the articles still `ready_for_publish` promoted. The
+//!   commit a receipt names is always checked by [`candidate_at`] (R9 Q3:
+//!   the Trees entry, a regular file, never a symlink);
+//! - no match: a failed-unknown record stays as it is, holds its articles
+//!   and is reported `operator_required` (only `publish-audit` decides it;
+//!   when more commits touched P than were read, the operator can name the
+//!   commit with `--found <ID> --commit <SHA>`); a `stored_local` record is
+//!   left to its remote stage or the operator; both are touched so the next
+//!   run tries the others first;
 //! - an error or the deadline leaves the record as it is (touched); a rate
 //!   limit stops the settle of that target for the rest of the top-level
 //!   run, in every category (R8 P9), and persists its reset (S-b);
@@ -26,7 +31,9 @@
 //! goes on.
 
 use rss_ai_news_domain::error::ClassifiedError;
-use rss_ai_news_publish::{PublishError, PublishTarget, PublishedArtifact, with_request_deadline};
+use rss_ai_news_publish::{
+    PublishError, PublishTarget, PublishedArtifact, RemotePathState, with_request_deadline,
+};
 use rss_ai_news_report::render_relative_path;
 use rss_ai_news_storage::{PublishAdvanceExtras, SettleCandidate, SettleScope};
 use serde_json::json;
@@ -71,9 +78,98 @@ pub(super) enum Lookup {
     NotFound { head: String, truncated: bool },
 }
 
+/// A candidate blob of a recorded write, at the commit a receipt names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CandidateAt {
+    pub commit: String,
+    pub blob_sha: String,
+}
+
+/// R9 Q3: the one check of a commit a receipt is to name, for the settle
+/// and for `publish-audit --found` alike: the git tree entry at `path` at
+/// `commit` (Trees API: the mode, never a symlink's target) is a regular
+/// file (`100644` / `100755`) whose blob is one of `candidates`. Returns
+/// what the path holds and, when it passes, the candidate. Read-only.
+pub(super) async fn candidate_at(
+    target: &dyn PublishTarget,
+    path: &str,
+    candidates: &[String],
+    commit: &str,
+) -> Result<(RemotePathState, Option<CandidateAt>), PublishError> {
+    let state = target.inspect_remote_path(path, commit).await?;
+    let hit = state
+        .file_blob()
+        .filter(|blob| candidates.iter().any(|candidate| candidate == blob))
+        .map(|blob| CandidateAt {
+            commit: commit.to_string(),
+            blob_sha: blob.to_string(),
+        });
+    Ok((state, hit))
+}
+
+/// [`candidate_at`] behind one Contents read: a commit whose Contents blob
+/// at `path` is no candidate cannot pass the Trees check (a regular file's
+/// blob is its Contents blob), so only a Contents match is walked. Contents
+/// answers a symlink with its target's blob: the Trees check decides.
+async fn located_at(
+    target: &dyn PublishTarget,
+    path: &str,
+    candidates: &[String],
+    commit: &str,
+) -> Result<Option<CandidateAt>, PublishError> {
+    let listed = target.remote_blob_at(path, commit).await?;
+    if !listed.is_some_and(|blob| candidates.contains(&blob)) {
+        return Ok(None);
+    }
+    Ok(candidate_at(target, path, candidates, commit).await?.1)
+}
+
+/// R8 D1 / R9 E3: the first of the commits reachable from `head` that
+/// touched `path` since `since` (at most [`HISTORY_LIMIT`] read; `head`
+/// itself skipped) at which a candidate passes [`candidate_at`]; with
+/// `truncated` = more commits touched the path than were read. Read-only.
+pub(super) async fn candidate_in_history(
+    target: &dyn PublishTarget,
+    path: &str,
+    candidates: &[String],
+    head: &str,
+    since: Option<OffsetDateTime>,
+) -> Result<(Option<CandidateAt>, bool), PublishError> {
+    let history = target
+        .path_history(path, head, since, HISTORY_LIMIT)
+        .await?;
+    for commit in &history.commits {
+        if commit.sha == head {
+            continue;
+        }
+        if let Some(hit) = located_at(target, path, candidates, &commit.sha).await? {
+            return Ok((Some(hit), history.truncated));
+        }
+    }
+    Ok((None, history.truncated))
+}
+
+/// R8 D1 / R9 E3: one of `candidates` at `head`, or else in
+/// [`candidate_in_history`]. Read-only.
+pub(super) async fn locate_candidate(
+    target: &dyn PublishTarget,
+    path: &str,
+    candidates: &[String],
+    head: &str,
+    since: Option<OffsetDateTime>,
+) -> Result<(Option<CandidateAt>, bool), PublishError> {
+    if candidates.is_empty() {
+        return Ok((None, false));
+    }
+    if let Some(hit) = located_at(target, path, candidates, head).await? {
+        return Ok((Some(hit), false));
+    }
+    candidate_in_history(target, path, candidates, head, since).await
+}
+
 /// R8 D1: looks for one of `candidates` at `path` — first at the head of
 /// `target`, then in the commits reachable from it that touched `path` since
-/// `since`. Read-only.
+/// `since` ([`locate_candidate`]). Read-only.
 pub(super) async fn find_candidate(
     target: &dyn PublishTarget,
     path: &str,
@@ -81,43 +177,17 @@ pub(super) async fn find_candidate(
     since: Option<OffsetDateTime>,
 ) -> Result<Lookup, PublishError> {
     let head = target.head_commit().await?;
-    let receipt_at = |commit: &str| PublishedArtifact {
-        local_path: None,
-        commit_sha: Some(commit.to_string()),
-        remote_target: target.receipt_target(path),
-    };
-    if target
-        .remote_blob_at(path, &head)
-        .await?
-        .is_some_and(|blob| candidates.contains(&blob))
-    {
-        return Ok(Lookup::Found {
-            receipt: receipt_at(&head),
-            in_history: None,
-        });
+    match locate_candidate(target, path, candidates, &head, since).await? {
+        (Some(hit), _) => Ok(Lookup::Found {
+            receipt: PublishedArtifact {
+                local_path: None,
+                commit_sha: Some(hit.commit.clone()),
+                remote_target: target.receipt_target(path),
+            },
+            in_history: (hit.commit != head).then_some(hit.commit),
+        }),
+        (None, truncated) => Ok(Lookup::NotFound { head, truncated }),
     }
-    let history = target
-        .path_history(path, &head, since, HISTORY_LIMIT)
-        .await?;
-    for commit in &history.commits {
-        if commit.sha == head {
-            continue;
-        }
-        if target
-            .remote_blob_at(path, &commit.sha)
-            .await?
-            .is_some_and(|blob| candidates.contains(&blob))
-        {
-            return Ok(Lookup::Found {
-                receipt: receipt_at(&commit.sha),
-                in_history: Some(commit.sha.clone()),
-            });
-        }
-    }
-    Ok(Lookup::NotFound {
-        head,
-        truncated: history.truncated,
-    })
 }
 
 impl PublishFlow {
@@ -420,7 +490,9 @@ impl PublishFlow {
                 let history = if truncated {
                     format!(
                         "more than {HISTORY_LIMIT} commits touched it since the first \
-                         authorisation, the older ones were not read"
+                         authorisation, the older ones were not read (name the commit with \
+                         `publish-audit --found {id} --commit <SHA>`)",
+                        id = record.id
                     )
                 } else {
                     "nor in its commits since the first authorisation".to_string()
@@ -477,7 +549,11 @@ impl PublishFlow {
 
     /// R8 P9: when the settle of `identity` may look again, if it is rate
     /// limited at `now`.
-    fn settle_cooldown(&self, identity: &str, now: OffsetDateTime) -> Option<OffsetDateTime> {
+    pub(super) fn settle_cooldown(
+        &self,
+        identity: &str,
+        now: OffsetDateTime,
+    ) -> Option<OffsetDateTime> {
         self.settle_cooldowns
             .lock()
             .ok()?

@@ -491,6 +491,7 @@ async fn upgraded_record_confirmed_found_publishes_its_articles() {
                     commit_sha: Some("head".to_string()),
                 },
                 note: None,
+                row_version: None,
                 now: OffsetDateTime::now_utc(),
             })
             .await

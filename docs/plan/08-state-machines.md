@@ -174,7 +174,8 @@ ReindexJob 无 retry 预算：claim 不过滤 attempt_count，失败经 `mark_fa
 `model_id`）。`articles.state` 由所有 AiResult 行**联合决定**：
 
 - 任一 Succeeded → 至少 `AiDone`，分数达门槛 → `ReadyForPublish`；没有分数的保留结果不算达门槛（门槛为 0 也一样），
-  因为选稿只取有分数的保留结果（DR-R8-3）
+  因为选稿只取有分数的保留结果（DR-R8-3）。是否达门槛看所有 Succeeded 保留结果中最高的非 NULL 分数：task_gen 对仍为
+  `persisted` 的文章对账、`--repair-publish-skipped` 修复都这样取（DR-R9-8），只有 NULL 分数时为 `AiDone`
 - 全部 Failed 且无 Succeeded → 保持 `AiPending`（等待新版本补跑）
 - 全部 Filtered → `PublishSkipped`
 

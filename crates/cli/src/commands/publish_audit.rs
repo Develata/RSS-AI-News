@@ -1,7 +1,10 @@
 //! `publish-audit` (R7 L3 / R8, ADR 0012 §3): the unsettled publish
 //! records, with read-only evidence from the destination, and an operator's
 //! confirmation of one record's outcome (`--found <ID> [--path <P>]
-//! [--target <owner/repo:branch> [--commit <SHA>]]`, `--absent <ID>`).
+//! [--target <owner/repo:branch>] [--commit <SHA>]`, `--absent <ID>`).
+//!
+//! The listing opens storage read-only (R9 Q10: no migration, no config
+//! rotation); only a confirmation opens it for writing.
 //!
 //! A confirmation shows its evidence before anything is written (R8 P6):
 //! pretty output prints and flushes it first, and a failed write to stdout
@@ -21,7 +24,7 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::{
     args::{Cli, OutputFormat, PublishAuditArgs},
-    context_factory::{build_publish_deps, open_write_storage},
+    context_factory::{build_publish_deps, open_read_storage, open_write_storage},
     error::CliError,
     exit_code::ExitCode,
     output::{CommandSummary, RenderedError},
@@ -42,7 +45,8 @@ pub struct AuditPathEntry {
     pub destination: String,
     pub path: String,
     pub commit: String,
-    /// `file`, `absent`, `symlink`, `submodule`, `directory` or `mode <m>`.
+    /// `file`, `absent`, `symlink`, `submodule`, `directory`, `mode <m>`,
+    /// or `unknown` (R9 Q10: the read failed; see `evidence_errors`).
     pub entry: String,
     pub blob_sha: Option<String>,
     pub candidate: Option<bool>,
@@ -79,6 +83,9 @@ pub struct AuditEntry {
     pub head_commit: Option<String>,
     pub paths: Vec<AuditPathEntry>,
     pub candidate_seen: Option<AuditSighting>,
+    /// R9 Q10: the candidate lookup failed: `candidate_seen` = null is not
+    /// "not seen".
+    pub candidate_unknown: bool,
     pub evidence_errors: Vec<String>,
 }
 
@@ -112,9 +119,12 @@ impl From<AuditRecord> for AuditEntry {
                 .into_iter()
                 .map(|item| {
                     let (entry, blob_sha) = match item.entry {
-                        RemoteEntry::Absent => ("absent".to_string(), None),
-                        RemoteEntry::File { blob_sha } => ("file".to_string(), Some(blob_sha)),
-                        RemoteEntry::NotAFile { kind } => (kind, None),
+                        Some(RemoteEntry::Absent) => ("absent".to_string(), None),
+                        Some(RemoteEntry::File { blob_sha }) => {
+                            ("file".to_string(), Some(blob_sha))
+                        }
+                        Some(RemoteEntry::NotAFile { kind }) => (kind, None),
+                        None => ("unknown".to_string(), None),
                     };
                     AuditPathEntry {
                         role: item.role,
@@ -144,6 +154,7 @@ impl From<AuditRecord> for AuditEntry {
                 blob_sha: seen.blob_sha,
                 at_head: seen.at_head,
             }),
+            candidate_unknown: evidence.candidate_unknown,
             evidence_errors: evidence.errors,
         }
     }
@@ -274,6 +285,10 @@ fn render_record(writer: &mut dyn Write, record: &AuditEntry) -> io::Result<()> 
             Some(false) => ", none of the candidates",
             None => "",
         };
+        let entry = match item.entry.as_str() {
+            "unknown" => "unknown (could not check)",
+            entry => entry,
+        };
         writeln!(
             writer,
             "  [{}] {} {} at commit {}: {}{}{}",
@@ -281,7 +296,7 @@ fn render_record(writer: &mut dyn Write, record: &AuditEntry) -> io::Result<()> 
             item.destination,
             item.path,
             item.commit,
-            item.entry,
+            entry,
             item.blob_sha
                 .as_deref()
                 .map(|blob| format!(" (blob {blob})"))
@@ -315,6 +330,9 @@ fn render_record(writer: &mut dyn Write, record: &AuditEntry) -> io::Result<()> 
                     " (history)"
                 }
             )?,
+            None if record.candidate_unknown => {
+                writeln!(writer, "  candidate seen: unknown (could not check)")?
+            }
             None => writeln!(writer, "  candidate seen: no")?,
         }
     }
@@ -361,9 +379,9 @@ pub async fn run_with_writer(
                 })
         })
         .collect::<HashMap<_, _>>();
-    let pool = open_write_storage(&loaded).await?;
-    let ctx = build_publish_deps(&loaded, &pool, false)?;
-    let flow = PublishFlow::new(ctx);
+    let flow = |pool: &rss_ai_news_storage::StoragePool| {
+        build_publish_deps(&loaded, pool, false).map(PublishFlow::new)
+    };
 
     let (action, id, runtime_action) = match (args.found, args.absent) {
         (Some(id), _) => (
@@ -377,7 +395,10 @@ pub async fn run_with_writer(
         ),
         (None, Some(id)) => ("absent", id, RuntimeAction::Absent),
         (None, None) => {
-            let records = flow
+            // R9 Q10: the listing writes nothing, so it opens storage
+            // read-only: no migration, no config rotation.
+            let pool = open_read_storage(&loaded).await?;
+            let records = flow(&pool)?
                 .audit(cli.category.as_deref(), &path_templates)
                 .await?
                 .into_iter()
@@ -390,6 +411,8 @@ pub async fn run_with_writer(
             });
         }
     };
+    let pool = open_write_storage(&loaded).await?;
+    let flow = flow(&pool)?;
     let request = AuditRequest {
         id,
         category_key: cli.category.as_deref(),
@@ -445,4 +468,62 @@ pub async fn run_with_writer(
         },
         AuditConfirm::Refused { record, refusal } => refused(record, refusal.describe(), pretty),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use rss_ai_news_runtime::{AuditEvidence, PathEvidence};
+
+    use super::*;
+
+    /// R9 Q10 (a): a path that could not be read is `unknown`, never
+    /// `absent`, in JSON and in the pretty text; a failed candidate lookup
+    /// is `candidate_unknown` and "unknown (could not check)", not "no".
+    #[test]
+    fn unread_evidence_is_shown_as_unknown() {
+        let record = AuditRecord {
+            id: 7,
+            category_key: "ai".to_string(),
+            report_date: "2026-04-28".to_string(),
+            state: "failed".to_string(),
+            last_error: None,
+            remote_target: Some("owner/repo:main".to_string()),
+            recorded_path: Some("reports/ai.md".to_string()),
+            candidates: vec!["5bd1e5c0a5e6b0f6d7f3c1aa7c84b25f7e5ef1c2".to_string()],
+            authorized_at: None,
+            current_path: Some("reports/ai.md".to_string()),
+            evidence: AuditEvidence {
+                head_commit: Some("1111111111111111111111111111111111111111".to_string()),
+                paths: vec![PathEvidence {
+                    role: "current",
+                    destination: "owner/repo:main".to_string(),
+                    path: "reports/ai.md".to_string(),
+                    commit: "1111111111111111111111111111111111111111".to_string(),
+                    entry: None,
+                    candidate: None,
+                    history: Vec::new(),
+                    history_truncated: false,
+                    history_since: None,
+                }],
+                candidate_seen: None,
+                candidate_unknown: true,
+                errors: vec!["current path reports/ai.md: unavailable".to_string()],
+            },
+        };
+
+        let entry = AuditEntry::from(record);
+        let json = serde_json::to_value(&entry).unwrap();
+        assert_eq!(json["paths"][0]["entry"], "unknown");
+        assert_eq!(json["candidate_unknown"], true);
+        let mut pretty = Vec::new();
+        render_record(&mut pretty, &entry).unwrap();
+        let pretty = String::from_utf8(pretty).unwrap();
+        assert!(pretty.contains(": unknown (could not check)"), "{pretty}");
+        assert!(
+            pretty.contains("candidate seen: unknown (could not check)"),
+            "{pretty}"
+        );
+        assert!(!pretty.contains("absent"), "{pretty}");
+        assert!(!pretty.contains("candidate seen: no"), "{pretty}");
+    }
 }

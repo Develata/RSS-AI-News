@@ -2883,6 +2883,7 @@ async fn pg_operator_confirmation_rechecks_the_destination_holder() {
         destination,
         receipt: &receipt,
         note: Some("confirmed by publish-audit"),
+        row_version: None,
         now: at,
     };
     assert_eq!(
@@ -3176,5 +3177,269 @@ async fn pg_authorisation_time_is_the_first_of_the_current_set() {
     .await
     .unwrap();
     assert_eq!(authorized, Some(first));
+    ctx.cleanup().await;
+}
+
+/// R9 Q1 / Q10 (PG): the row version the listing shows is the one the
+/// final UPDATE compares (a fixed UTC rendering of `updated_at` and both
+/// counters); any change since refuses found and absent alike, and the
+/// absent at the listed version keeps its note as `last_error`.
+#[tokio::test]
+#[ignore = "需要 docker daemon"]
+async fn pg_a_confirmation_at_another_row_version_writes_nothing() {
+    use rss_ai_news_storage::{
+        AbsentConfirmation, ConfirmFoundOutcome, SettleConfirmation, WriteAuthorization,
+    };
+    let ctx = make_pg_test_pool().await;
+    let (repo, ids) = pg_destination_records(&ctx, "rv").await;
+    let id = ids[0];
+    sqlx::query(
+        "UPDATE publish_records SET state = 'failed',          last_error_kind = 'remote_write_unverified', unverified_write_path = 'p.md',          unverified_write_blob_shas = $1 WHERE id = $2",
+    )
+    .bind(bid("rv"))
+    .bind(id)
+    .execute(ctx.pg_pool())
+    .await
+    .unwrap();
+    let version = |repo: PublishRecordRepo| async move {
+        repo.list_failed_unknown(None, OffsetDateTime::now_utc())
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|record| record.id == id)
+            .unwrap()
+            .row_version
+    };
+    let absent = |row_version: String| {
+        let repo = repo.clone();
+        async move {
+            repo.confirm_settle_absent(&AbsentConfirmation {
+                id,
+                category_key: Some("ai"),
+                row_version: Some(&row_version),
+                note: Some("publish-audit absent: evidence"),
+                now: OffsetDateTime::now_utc(),
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let listed = version(repo.clone()).await;
+    sqlx::query(
+        "UPDATE publish_records SET stage_attempt_count = stage_attempt_count + 1 WHERE id = $1",
+    )
+    .bind(id)
+    .execute(ctx.pg_pool())
+    .await
+    .unwrap();
+    assert!(!absent(listed.clone()).await, "a counter moved");
+    let counted = version(repo.clone()).await;
+    assert_ne!(counted, listed);
+    sqlx::query(
+        "UPDATE publish_records SET updated_at = updated_at + interval '1 microsecond'          WHERE id = $1",
+    )
+    .bind(id)
+    .execute(ctx.pg_pool())
+    .await
+    .unwrap();
+    assert!(!absent(counted.clone()).await, "updated_at moved by 1 us");
+    let receipt = PublishAdvanceExtras {
+        local_path: None,
+        remote_target: Some("github://o/r/main/p.md".to_string()),
+        commit_sha: Some("c0ffee".to_string()),
+    };
+    assert_eq!(
+        repo.confirm_settle_found(&SettleConfirmation {
+            id,
+            category_key: Some("ai"),
+            destination: WriteAuthorization {
+                id,
+                category_key: "ai",
+                target_identity: "o/r:main",
+                receipt_target: "github://o/r/main/p.md",
+                path: "p.md",
+                blob_sha: "",
+            },
+            receipt: &receipt,
+            note: Some("publish-audit found"),
+            row_version: Some(&counted),
+            now: OffsetDateTime::now_utc(),
+        })
+        .await
+        .unwrap(),
+        ConfirmFoundOutcome::NotFailedUnknown
+    );
+    assert_eq!(
+        pg_candidates(&ctx, id).await.0.as_deref(),
+        Some("remote_write_unverified")
+    );
+    let current = version(repo.clone()).await;
+    assert!(absent(current).await);
+    let row: (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT last_error_kind, last_error FROM publish_records WHERE id = $1")
+            .bind(id)
+            .fetch_one(ctx.pg_pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        row,
+        (
+            pg_some("remote_write_absent"),
+            pg_some("publish-audit absent: evidence")
+        )
+    );
+    ctx.cleanup().await;
+}
+
+/// R9 Q7 (PG): a local store's `local_stored_at` follows the commit order
+/// of its path, not the time its caller sampled: B commits first with a
+/// later `now`, A commits last with an earlier one; A is the newer store,
+/// so its pending rename is not superseded.
+#[tokio::test]
+#[ignore = "需要 docker daemon"]
+async fn pg_superseded_follows_the_commit_order_not_the_claim_time() {
+    use rss_ai_news_storage::{LocalStoreCommit, LocalStoreOutcome};
+    let ctx = make_pg_test_pool().await;
+    let (repo, _) = pg_destination_records(&ctx, "co").await;
+    let (render, policy) = seed_render_and_policy_rules(&ctx, "co-me").await;
+    let mut rendered = Vec::new();
+    for n in 0..2 {
+        let id = repo
+            .create_if_new(&new_record(
+                &format!("idem-co-me-{n}"),
+                "ai",
+                render,
+                policy,
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query(
+            "UPDATE publish_records SET state = 'rendered', lease_owner = 'co',              lease_expires_at = now() + interval '5 minutes' WHERE id = $1",
+        )
+        .bind(id)
+        .execute(ctx.pg_pool())
+        .await
+        .unwrap();
+        rendered.push(id);
+    }
+    let (a, b) = (rendered[0], rendered[1]);
+    let at = OffsetDateTime::now_utc();
+    for (id, pending, now) in [
+        (b, None, at - time::Duration::seconds(5)),
+        (
+            a,
+            Some("/out/.rss-ai-news.a.tmp"),
+            at - time::Duration::seconds(10),
+        ),
+    ] {
+        assert_eq!(
+            repo.commit_local_store(&LocalStoreCommit {
+                id,
+                owner: "co",
+                category_key: "ai",
+                local_path: "/out/co.md",
+                pending_rename: pending,
+                to: PublishState::PublishedLocal,
+                promote_article_ids: Vec::new(),
+                extras: PublishAdvanceExtras::default(),
+                now,
+            })
+            .await
+            .unwrap(),
+            LocalStoreOutcome::Committed
+        );
+    }
+    let pending = repo
+        .list_pending_renames(at + time::Duration::hours(1), 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        pending
+            .iter()
+            .map(|rename| (rename.id, rename.superseded))
+            .collect::<Vec<_>>(),
+        vec![(a, false)]
+    );
+    assert_eq!(
+        repo.count_pending_renames(at + time::Duration::hours(1))
+            .await
+            .unwrap(),
+        1
+    );
+
+    // Within one millisecond: B (the higher id) commits at T, A (the lower
+    // id) at T + 0.4 ms; A's commit time is still at least 1 ms after B's.
+    let mut fresh = Vec::new();
+    for n in 2..4 {
+        let id = repo
+            .create_if_new(&new_record(
+                &format!("idem-co-me-{n}"),
+                "ai",
+                render,
+                policy,
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query(
+            "UPDATE publish_records SET state = 'rendered', lease_owner = 'co', \
+             lease_expires_at = now() + interval '5 minutes' WHERE id = $1",
+        )
+        .bind(id)
+        .execute(ctx.pg_pool())
+        .await
+        .unwrap();
+        fresh.push(id);
+    }
+    let (a, b) = (fresh[0], fresh[1]);
+    let t = at.replace_nanosecond(0).unwrap() - time::Duration::seconds(3);
+    for (id, pending, now) in [
+        (b, None, t),
+        (
+            a,
+            Some("/out/.rss-ai-news.a2.tmp"),
+            t + time::Duration::microseconds(400),
+        ),
+    ] {
+        assert_eq!(
+            repo.commit_local_store(&LocalStoreCommit {
+                id,
+                owner: "co",
+                category_key: "ai",
+                local_path: "/out/co-ms.md",
+                pending_rename: pending,
+                to: PublishState::PublishedLocal,
+                promote_article_ids: Vec::new(),
+                extras: PublishAdvanceExtras::default(),
+                now,
+            })
+            .await
+            .unwrap(),
+            LocalStoreOutcome::Committed
+        );
+    }
+    let stored: Vec<OffsetDateTime> = sqlx::query_scalar(
+        "SELECT local_stored_at FROM publish_records WHERE id IN ($1, $2) ORDER BY id",
+    )
+    .bind(a)
+    .bind(b)
+    .fetch_all(ctx.pg_pool())
+    .await
+    .unwrap();
+    assert!(
+        stored[0] >= stored[1] + time::Duration::milliseconds(1),
+        "{stored:?}"
+    );
+    let pending = repo
+        .list_pending_renames(at + time::Duration::hours(1), 10)
+        .await
+        .unwrap();
+    assert!(
+        pending
+            .iter()
+            .any(|rename| rename.id == a && !rename.superseded),
+        "{pending:?}"
+    );
     ctx.cleanup().await;
 }

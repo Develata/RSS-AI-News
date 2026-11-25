@@ -6,12 +6,13 @@ use std::{fs, path::Path};
 
 use rss_ai_news_cli::{
     args::{
-        AiRunArgs, Cli, Command, LogFormat, OutputFormat, PublishArgs, PublishAuditArgs, RunArgs,
+        AiRunArgs, Cli, Command, LogFormat, OutputFormat, PublishArgs, PublishAuditArgs,
+        RebuildReportArgs, RunArgs,
     },
     commands::{
         ai_run,
         publish::{self, StageVerdict},
-        publish_all, publish_audit, run,
+        publish_all, publish_audit, rebuild_report, run,
     },
     error::CliError,
     exit_code::ExitCode,
@@ -930,6 +931,293 @@ async fn publish_audit_binds_the_category_and_shows_the_evidence_first() {
     assert_eq!(document["action"]["result"], "confirmed");
 }
 
+// ── R9 ────────────────────────────────────────────────────────────────
+
+/// R9 Q6, review B6 = dry run #7, through the real CLI: a local publish
+/// committed, then its rename did not happen (here: the state a crash
+/// between the commit and the rename leaves, with an old file at P). A
+/// later plain `publish` of the same date meets the terminal record and
+/// skips every stage; it still completes the pending rename first.
+#[tokio::test]
+async fn a_same_day_plain_publish_completes_a_pending_local_rename() {
+    let temp = TempDir::new().expect("temp dir");
+    let db_path = temp.path().join("rss.sqlite");
+    write_config(temp.path(), &db_path, &temp.path().join("output"));
+    let pool = migrated_pool(&db_path).await;
+    seed_persisted_article(&pool, "ai").await;
+    pool.close().await;
+    let cli = cli_for(temp.path(), "ai");
+    let first = publish::run(&cli, publish_args(&cli))
+        .await
+        .expect("publish runs");
+    assert_eq!(first.exit_code(), ExitCode::Success, "{first:?}");
+    let local_path = first.local_path.clone().expect("local path");
+    let committed = fs::read(&local_path).expect("report");
+    let dir = fs::canonicalize(Path::new(&local_path).parent().unwrap()).unwrap();
+    let temp_file = dir.join(format!(
+        ".rss-ai-news.{}.0.0.0.tmp",
+        rss_ai_news_publish::git_blob_sha(&committed)
+    ));
+    // The crash: the committed report still in its temp file, the old
+    // report at P, the commit older than a lease.
+    let crash = || async {
+        fs::write(&temp_file, &committed).unwrap();
+        fs::write(&local_path, b"old report").unwrap();
+        let pool = build_sqlite_pool(&db_path, 1, 5_000).await.expect("pool");
+        sqlx::query(
+            "UPDATE publish_records SET local_pending_rename = ?, local_stored_at = ? WHERE id = ?",
+        )
+        .bind(temp_file.to_string_lossy().into_owned())
+        .bind(OffsetDateTime::now_utc() - Duration::hours(1))
+        .bind(first.publish_record_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    };
+    let completed = || async {
+        assert_eq!(
+            fs::read(&local_path).unwrap(),
+            committed,
+            "renamed into place"
+        );
+        assert!(!temp_file.exists());
+        let pool = build_sqlite_pool(&db_path, 1, 5_000).await.expect("pool");
+        let pending: Option<String> =
+            sqlx::query_scalar("SELECT local_pending_rename FROM publish_records WHERE id = ?")
+                .bind(first.publish_record_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(pending, None);
+        pool.close().await;
+    };
+
+    crash().await;
+    let again = publish::run(&cli, publish_args(&cli))
+        .await
+        .expect("publish runs");
+    assert_eq!(
+        again.publish_record_id, first.publish_record_id,
+        "same record"
+    );
+    completed().await;
+
+    // `publish-all` of the same date likewise.
+    crash().await;
+    publish_all::run(&cli, publish_args(&cli))
+        .await
+        .expect("publish-all runs");
+    completed().await;
+}
+
+/// R9 Q5 through the real CLI: the temp file of a committed store is gone
+/// and P still holds an old report. The pending rename is kept and
+/// `publish_local_file_missing` reported; `rebuild-report --publish-id <id>
+/// --output <P>` (same configuration) writes the committed bytes, and the
+/// next run's maintenance clears the mark.
+#[tokio::test]
+async fn a_missing_report_rebuilt_in_place_clears_its_pending_rename() {
+    let temp = TempDir::new().expect("temp dir");
+    let db_path = temp.path().join("rss.sqlite");
+    write_config(temp.path(), &db_path, &temp.path().join("output"));
+    let pool = migrated_pool(&db_path).await;
+    seed_persisted_article(&pool, "ai").await;
+    pool.close().await;
+    let cli = cli_for(temp.path(), "ai");
+    let first = publish::run(&cli, publish_args(&cli))
+        .await
+        .expect("publish runs");
+    let local_path = first.local_path.clone().expect("local path");
+    let committed = fs::read(&local_path).expect("report");
+    let dir = fs::canonicalize(Path::new(&local_path).parent().unwrap()).unwrap();
+    let gone = dir.join(format!(
+        ".rss-ai-news.{}.0.0.0.tmp",
+        rss_ai_news_publish::git_blob_sha(&committed)
+    ));
+    fs::write(&local_path, b"old report").unwrap();
+    let pool = build_sqlite_pool(&db_path, 1, 5_000).await.expect("pool");
+    sqlx::query(
+        "UPDATE publish_records SET local_pending_rename = ?, local_stored_at = ? WHERE id = ?",
+    )
+    .bind(gone.to_string_lossy().into_owned())
+    .bind(OffsetDateTime::now_utc() - Duration::hours(1))
+    .bind(first.publish_record_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let state = || async {
+        let pool = build_sqlite_pool(&db_path, 1, 5_000).await.expect("pool");
+        let pending: Option<String> =
+            sqlx::query_scalar("SELECT local_pending_rename FROM publish_records WHERE id = ?")
+                .bind(first.publish_record_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let missing: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM run_events WHERE event_kind = 'publish_local_file_missing'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        (pending, missing)
+    };
+
+    publish::run(&cli, publish_args(&cli))
+        .await
+        .expect("publish runs");
+    let (pending, missing) = state().await;
+    assert!(pending.is_some(), "kept while the report is not in place");
+    assert_eq!(missing, 1);
+    assert_eq!(fs::read(&local_path).unwrap(), b"old report");
+
+    let mut rebuild = cli_for(temp.path(), "ai");
+    let args = RebuildReportArgs {
+        publish_id: Some(first.publish_record_id),
+        date: None,
+        output: Some(Path::new(&local_path).to_path_buf()),
+    };
+    rebuild.command = Command::RebuildReport(args.clone());
+    rebuild_report::run(&rebuild, &args)
+        .await
+        .expect("rebuild-report runs");
+    assert_eq!(fs::read(&local_path).unwrap(), committed, "same bytes");
+    publish::run(&cli, publish_args(&cli))
+        .await
+        .expect("publish runs");
+
+    assert_eq!(
+        state().await,
+        (None, 1),
+        "mark cleared, nothing new missing"
+    );
+}
+
+/// R9 Q10 (b): the `publish-audit` listing opens storage read-only: no
+/// migration, no config rotation (a listing writes nothing).
+#[tokio::test]
+async fn publish_audit_listing_writes_nothing() {
+    let temp = TempDir::new().expect("temp dir");
+    let db_path = temp.path().join("rss.sqlite");
+    write_config(temp.path(), &db_path, &temp.path().join("output"));
+    let pool = migrated_pool(&db_path).await;
+    let configs = || {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM rule_versions WHERE kind = 'config'")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let before = configs().await;
+    let mut cli = cli_for(temp.path(), "ai");
+    let args = PublishAuditArgs::default();
+    cli.command = Command::PublishAudit(args.clone());
+
+    let listed = publish_audit::run(&cli, &args).await.expect("lists");
+
+    assert_eq!(listed.exit_code(), ExitCode::Success);
+    assert_eq!(configs().await, before, "no config rotation");
+    pool.close().await;
+}
+
+/// R9 Q12 (b), dry run 3 #1 through the real CLI: a quarantined record of
+/// today holds article X; `publish-audit --absent` releases it, the plain
+/// `publish` of the day meets the failed record, and `publish --date D
+/// --force` (the production rule-version path: a new pending render) puts
+/// X into the new report.
+#[tokio::test]
+async fn audit_absent_then_forced_publish_puts_the_released_article_in_the_new_report() {
+    let temp = TempDir::new().expect("temp dir");
+    let db_path = temp.path().join("rss.sqlite");
+    write_config(temp.path(), &db_path, &temp.path().join("output"));
+    let pool = migrated_pool(&db_path).await;
+    seed_persisted_article(&pool, "ai").await;
+    pool.close().await;
+    let cli = cli_for(temp.path(), "ai");
+    let first = publish::run(&cli, publish_args(&cli))
+        .await
+        .expect("publish runs");
+    assert_eq!(first.items, 1);
+    // The upgrade quarantined it: a legacy failed-unknown record whose
+    // article is still ready.
+    let pool = build_sqlite_pool(&db_path, 1, 5_000).await.expect("pool");
+    let article: i64 =
+        sqlx::query_scalar("SELECT article_id FROM publish_items WHERE publish_record_id = ?")
+            .bind(first.publish_record_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "UPDATE publish_records SET state = 'failed', last_error_kind = 'remote_write_unverified', \
+         remote_target = 'o/r:main', local_stored_at = ? WHERE id = ?",
+    )
+    .bind(OffsetDateTime::now_utc())
+    .bind(first.publish_record_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE articles SET state = 'ready_for_publish' WHERE id = ?")
+        .bind(article)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let absent = PublishAuditArgs {
+        absent: Some(first.publish_record_id),
+        ..Default::default()
+    };
+    let mut audit_cli = cli_for(temp.path(), "ai");
+    audit_cli.command = Command::PublishAudit(absent.clone());
+    let confirmed = publish_audit::run(&audit_cli, &absent)
+        .await
+        .expect("audit");
+    assert_eq!(confirmed.exit_code(), ExitCode::Success, "{confirmed:?}");
+    let plain = publish::run(&cli, publish_args(&cli)).await;
+    assert!(
+        format!("{plain:?}").contains("PublishConflict"),
+        "the plain publish meets the failed record: {plain:?}"
+    );
+
+    let mut force_cli = cli_for(temp.path(), "ai");
+    force_cli.command = Command::Publish(PublishArgs {
+        date: Some(REPORT_DATE.to_string()),
+        local_only: true,
+        force: true,
+    });
+    let forced = publish::run(&force_cli, publish_args(&force_cli))
+        .await
+        .expect("forced publish runs");
+
+    assert_eq!(forced.exit_code(), ExitCode::Success, "{forced:?}");
+    assert_ne!(forced.publish_record_id, first.publish_record_id);
+    let pool = build_sqlite_pool(&db_path, 1, 5_000).await.expect("pool");
+    let in_report: Vec<i64> =
+        sqlx::query_scalar("SELECT article_id FROM publish_items WHERE publish_record_id = ?")
+            .bind(forced.publish_record_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        in_report,
+        vec![article],
+        "the released article is in the new report"
+    );
+    let render_status: String = sqlx::query_scalar(
+        "SELECT status FROM rule_versions WHERE id = (SELECT render_version FROM publish_records WHERE id = ?)",
+    )
+    .bind(forced.publish_record_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(render_status, "pending", "the production --force render");
+    let report = fs::read_to_string(forced.local_path.unwrap()).unwrap();
+    assert!(report.contains("Title"), "{report}");
+}
 async fn migrated_pool(db_path: &Path) -> sqlx::SqlitePool {
     let pool = build_sqlite_pool(db_path, 1, 5_000).await.expect("pool");
     run_migrations(&StoragePool::Sqlite(pool.clone()))

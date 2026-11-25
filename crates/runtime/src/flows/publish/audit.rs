@@ -13,29 +13,41 @@
 //!   `--absent` and gathers the evidence; nothing is written, so the caller
 //!   shows the evidence first; [`PublishFlow::audit_commit`] then records
 //!   it:
-//!   - `--found`: a regular file at the path at the pinned commit (or the
-//!     commit the operator names); for a record with candidates, its blob
-//!     is one of them (or one was there in the path's history); the holder
-//!     check of that destination under its lock; `published_remote` with
-//!     that receipt. A legacy record may be confirmed at another repository
-//!     or branch (`--target`, R8 P5);
+//!   - `--found` on a record with candidates (R9 E2 / Q2 / Q3): bound to
+//!     its recorded destination and path P; the commit the receipt names —
+//!     the pinned head, else the first of the path's history commits that
+//!     shows a candidate, or the commit the operator names with `--commit`
+//!     — passes the one check of the settle (`candidate_at`: the Trees
+//!     entry is a regular file whose blob is a candidate);
+//!   - `--found` on a legacy record: a regular file at the path at the
+//!     pinned commit (or `--commit`), possibly at another repository or
+//!     branch (`--target`, R8 P5);
+//!   - then the holder check of that destination under its lock and
+//!     `published_remote` with that receipt;
 //!   - `--absent`: the earlier write ruled out, the articles released (a
 //!     `stored_local` record becomes `failed`, never sent again).
 //!
-//! With an explicit category, a record of another category is refused, in
-//! the final SQL guard too.
+//! A manual `--path` must be canonical (R9 Q2: no empty, `.` or `..`
+//! segment, no leading or trailing `/`); it is checked, like every other
+//! argument, before anything is read. With an explicit category, a record
+//! of another category is refused, in the final SQL guard too. The final
+//! guard also compares the row version the evidence was gathered at (R9
+//! Q1): a claim, send or release since refuses the decision as stale. The
+//! decision's evidence is kept as `last_error` in the same statement as the
+//! state change (R9 Q10).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use rss_ai_news_domain::error::ClassifiedError;
 use rss_ai_news_publish::{
-    PublishError, PublishTarget, RemoteCommit, RemoteEntry, with_request_deadline,
+    PublishError, PublishTarget, RemoteCommit, RemoteEntry, is_canonical_remote_path,
+    with_request_deadline,
 };
 use rss_ai_news_report::render_relative_path;
 use rss_ai_news_storage::{
-    ConfirmFoundOutcome, FailedUnknownRecord, PublishAdvanceExtras, SettleConfirmation,
-    WriteAuthorization,
+    AbsentConfirmation, ConfirmFoundOutcome, FailedUnknownRecord, PublishAdvanceExtras,
+    SettleConfirmation, WriteAuthorization,
 };
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
@@ -43,7 +55,9 @@ use tokio::time::Instant;
 
 use super::PublishFlow;
 use super::remote::remote_deadline;
-use super::settle::{HISTORY_LIMIT, HISTORY_MARGIN};
+use super::settle::{
+    HISTORY_LIMIT, HISTORY_MARGIN, candidate_at, candidate_in_history, locate_candidate,
+};
 use crate::RuntimeError;
 use crate::events::RunEventEmitter;
 
@@ -85,8 +99,12 @@ pub struct AuditEvidence {
     pub paths: Vec<PathEvidence>,
     /// A record with candidates: where one was seen — at the recorded path
     /// at the pinned commit, or in that path's history since the first
-    /// authorisation. `None` = not seen (or not looked for).
+    /// authorisation. `None` = not seen, not looked for, or (with
+    /// `candidate_unknown`) could not be checked.
     pub candidate_seen: Option<CandidateSighting>,
+    /// R9 Q10: the candidate lookup failed (its error is in `errors`): not
+    /// seen is not known.
+    pub candidate_unknown: bool,
     pub errors: Vec<String>,
 }
 
@@ -100,8 +118,12 @@ pub struct PathEvidence {
     pub destination: String,
     pub path: String,
     pub commit: String,
-    pub entry: RemoteEntry,
-    /// A record with candidates: whether the file there is one of them.
+    /// What the path holds; `None` = it could not be read (R9 Q10: not
+    /// checked, never shown as absent; the error is in the evidence's
+    /// `errors`).
+    pub entry: Option<RemoteEntry>,
+    /// A record with candidates whose path was read: whether the file
+    /// there is one of them.
     pub candidate: Option<bool>,
     /// Commits reachable from `commit` that touched `path` since
     /// `history_since`, at most ten (`HISTORY_LIMIT`); `history_truncated` =
@@ -136,6 +158,15 @@ pub enum AuditRefusal {
     NoDestination { reason: String },
     /// R8 P5: `--target` confirms legacy records only.
     TargetForLegacyOnly { id: i64 },
+    /// R9 Q2: a manual `--path` with an empty, `.` or `..` segment, or a
+    /// leading or trailing `/`.
+    BadPath { path: String },
+    /// R9 Q2: a record with candidates is confirmed at its recorded path
+    /// only.
+    NotTheRecordedPath { path: String, recorded: String },
+    /// R9 Q1: the record changed (a claim, a send authorisation, a release)
+    /// after the evidence was gathered.
+    Stale { id: i64 },
     /// R8 P5: `--target` is not `owner/repo:branch` (or the configured
     /// target cannot reach another destination).
     BadTarget { identity: String },
@@ -178,6 +209,19 @@ impl AuditRefusal {
                 "publish record {id} has a recorded write; --target confirms legacy records only \
                  (its report is looked for at its recorded destination)"
             ),
+            Self::BadPath { path } => format!(
+                "--path {path}: not a canonical repository path (an empty, `.` or `..` segment, \
+                 or a leading or trailing `/`); nothing was read or written"
+            ),
+            Self::NotTheRecordedPath { path, recorded } => format!(
+                "--path {path}: the record's write was to {recorded}; a record with a recorded \
+                 write is confirmed at that path only (omit --path); nothing was written"
+            ),
+            Self::Stale { id } => format!(
+                "publish record {id} changed after its evidence was gathered (claimed, sent or \
+                 released since); nothing was written: re-run the command to see the current \
+                 evidence"
+            ),
             Self::BadTarget { identity } => format!(
                 "--target {identity}: not a destination of the configured target \
                  (owner/repo:branch)"
@@ -199,7 +243,8 @@ impl AuditRefusal {
                 blob_sha,
             } => format!(
                 "the file at {path} at commit {commit} (blob {blob_sha}) is none of the record's \
-                 candidates, and none was found in the path's history; nothing was written"
+                 candidates, and no candidate was found in the path's history; nothing was \
+                 written"
             ),
             Self::HeldBy { path, holder_id } => format!(
                 "{path} is held by publish record {holder_id}; nothing was written (settle that \
@@ -222,10 +267,13 @@ pub struct AuditRequest<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditAction<'a> {
     Found {
+        /// A legacy record's path (default: its current path); a record
+        /// with candidates is confirmed at its recorded path only.
         path: Option<&'a str>,
         /// R8 P5: `owner/repo:branch` of another destination (legacy only).
         target: Option<&'a str>,
-        /// R8 P5: the commit to check instead of the destination's head.
+        /// R8 P5 / R9 E2: the commit to check instead of the destination's
+        /// head (and, for a record with candidates, its path's history).
         commit: Option<&'a str>,
     },
     Absent,
@@ -261,7 +309,7 @@ enum Step {
         receipt_target: String,
         path: String,
         commit: String,
-        note: Option<String>,
+        note: String,
     },
     Absent {
         record: FailedUnknownRecord,
@@ -343,7 +391,7 @@ impl PublishFlow {
     }
 
     /// R8 P6: checks `request` and gathers its evidence without writing
-    /// anything.
+    /// anything. Every argument is checked before anything is read (R9 Q2).
     pub async fn audit_prepare(
         &self,
         request: &AuditRequest<'_>,
@@ -368,8 +416,20 @@ impl PublishFlow {
                 },
             });
         }
+        if let AuditAction::Found {
+            path,
+            target,
+            commit,
+        } = request.action
+            && let Some(refusal) = found_arguments_refusal(&record, path, target, commit)
+        {
+            return Ok(AuditPlan::Refused {
+                record: unread(&record),
+                refusal,
+            });
+        }
         let head = self.pinned_head().await;
-        let mut audited = self
+        let audited = self
             .audit_record(record.clone(), path_templates, Some(&head))
             .await;
         let category_key = request.category_key.map(str::to_string);
@@ -385,30 +445,200 @@ impl PublishFlow {
                 step: Step::Absent { record },
             })));
         };
-        let refuse = |audited: AuditRecord, refusal| {
-            Ok(AuditPlan::Refused {
-                record: audited,
-                refusal,
-            })
+        let found = Found {
+            record,
+            audited,
+            category_key,
+            head,
         };
-        // The destination the report is confirmed at.
+        Ok(match found.record.is_legacy() {
+            true => self.prepare_legacy_found(found, path, other, commit).await,
+            false => self.prepare_recorded_found(found, commit).await,
+        })
+    }
+
+    /// R9 E2 / Q3: `--found` on a record with candidates, at its recorded
+    /// destination and path P only: the commit the receipt names is the
+    /// pinned head, else the first history commit showing a candidate, or
+    /// the operator's `--commit` (no history then); it passes
+    /// [`candidate_at`].
+    async fn prepare_recorded_found(&self, found: Found, commit: Option<&str>) -> AuditPlan {
+        let Found {
+            record,
+            mut audited,
+            category_key,
+            head,
+        } = found;
+        let refuse = |audited: AuditRecord, refusal| AuditPlan::Refused {
+            record: audited,
+            refusal,
+        };
+        let path = record.unverified_write_path.clone().unwrap_or_default();
+        let target = match self.destination_of(&record) {
+            Ok(target) => target,
+            Err(refusal) => return refuse(audited, refusal),
+        };
+        let identity = target.target_identity().unwrap_or_default();
+        let at = match (commit, &head) {
+            (Some(commit), _) => commit.to_string(),
+            (None, Ok(head)) => head.clone(),
+            (None, Err(reason)) => {
+                return refuse(
+                    audited,
+                    AuditRefusal::NoFile {
+                        path,
+                        commit: String::new(),
+                        reason: reason.clone(),
+                    },
+                );
+            }
+        };
+        let candidates = record.unverified_candidates();
+        let (state, hit) = match self
+            .within(candidate_at(target.as_ref(), &path, &candidates, &at))
+            .await
+        {
+            Ok(checked) => checked,
+            Err(error) => {
+                return refuse(
+                    audited,
+                    AuditRefusal::NoFile {
+                        path,
+                        commit: at,
+                        reason: error.display_user(),
+                    },
+                );
+            }
+        };
+        audited.evidence.paths.push(PathEvidence {
+            role: "confirm",
+            destination: identity.clone(),
+            path: path.clone(),
+            commit: at.clone(),
+            entry: Some(state.entry.clone()),
+            candidate: Some(hit.is_some()),
+            history: Vec::new(),
+            history_truncated: false,
+            history_since: None,
+        });
+        let not_there = |audited: AuditRecord, history: &str| {
+            refuse(
+                audited,
+                match state.file_blob() {
+                    Some(blob) => AuditRefusal::NotACandidate {
+                        path: path.clone(),
+                        commit: at.clone(),
+                        blob_sha: blob.to_string(),
+                    },
+                    None => AuditRefusal::NoFile {
+                        path: path.clone(),
+                        commit: at.clone(),
+                        reason: format!("{}{history}", entry_reason(&state.entry)),
+                    },
+                },
+            )
+        };
+        let hit = match (hit, commit) {
+            (Some(hit), _) => hit,
+            (None, Some(_)) => return not_there(audited, ""),
+            (None, None) => {
+                let since = record
+                    .unverified_write_authorized_at
+                    .map(|first| first - HISTORY_MARGIN);
+                match self
+                    .within(candidate_in_history(
+                        target.as_ref(),
+                        &path,
+                        &candidates,
+                        &at,
+                        since,
+                    ))
+                    .await
+                {
+                    Ok((Some(hit), _)) => hit,
+                    Ok((None, truncated)) => {
+                        let history = match truncated {
+                            true => format!(
+                                ", and no candidate in the {HISTORY_LIMIT} newest commits of its \
+                                 history (more touched it: name the commit with --commit)"
+                            ),
+                            false => ", and no candidate in its history".to_string(),
+                        };
+                        return not_there(audited, &history);
+                    }
+                    Err(error) => {
+                        return refuse(
+                            audited,
+                            AuditRefusal::NoFile {
+                                path: path.clone(),
+                                commit: at.clone(),
+                                reason: format!("history: {}", error.display_user()),
+                            },
+                        );
+                    }
+                }
+            }
+        };
+        let note = format!(
+            "confirmed found by publish-audit at {identity} {path} (commit {}, blob {}); {}",
+            hit.commit,
+            hit.blob_sha,
+            evidence_summary(&audited, &record)
+        );
+        AuditPlan::Ready(Box::new(PreparedAudit {
+            record: audited,
+            category_key,
+            step: Step::Found {
+                identity,
+                receipt_target: state.receipt_target,
+                path,
+                commit: hit.commit,
+                note,
+                record,
+            },
+        }))
+    }
+
+    /// `--found` on a legacy record: a regular file at `--path` (default:
+    /// the current path) at the pinned head or `--commit`, at the record's
+    /// destination or another (`--target`, R8 P5; the configured one reuses
+    /// the pinned head, R9 Q10).
+    async fn prepare_legacy_found(
+        &self,
+        found: Found,
+        path: Option<&str>,
+        other: Option<&str>,
+        commit: Option<&str>,
+    ) -> AuditPlan {
+        let Found {
+            record,
+            mut audited,
+            category_key,
+            head,
+        } = found;
+        let refuse = |audited: AuditRecord, refusal| AuditPlan::Refused {
+            record: audited,
+            refusal,
+        };
+        let id = record.id;
         let (target, own_head) = match other {
             Some(identity) => {
-                if !record.is_legacy() {
-                    return refuse(audited, AuditRefusal::TargetForLegacyOnly { id });
-                }
                 let Some(configured) = self.ctx.publish_target_remote.as_ref() else {
                     return refuse(audited, no_configured_target());
                 };
-                let Some(target) = configured.for_destination(identity) else {
-                    return refuse(
-                        audited,
-                        AuditRefusal::BadTarget {
-                            identity: identity.to_string(),
-                        },
-                    );
-                };
-                (target, None)
+                if configured.target_identity().as_deref() == Some(identity) {
+                    (Arc::clone(configured), Some(head.clone()))
+                } else {
+                    let Some(target) = configured.for_destination(identity) else {
+                        return refuse(
+                            audited,
+                            AuditRefusal::BadTarget {
+                                identity: identity.to_string(),
+                            },
+                        );
+                    };
+                    (target, None)
+                }
             }
             None => match self.destination_of(&record) {
                 Ok(target) => (target, Some(head.clone())),
@@ -418,7 +648,6 @@ impl PublishFlow {
         let identity = target.target_identity().unwrap_or_default();
         let Some(path) = path
             .map(str::to_string)
-            .or_else(|| audited.recorded_path.clone())
             .or_else(|| audited.current_path.clone())
         else {
             return refuse(
@@ -431,15 +660,7 @@ impl PublishFlow {
             );
         };
         let commit = match (commit, own_head) {
-            (Some(commit), _) if is_commit_id(commit) => commit.to_string(),
-            (Some(commit), _) => {
-                return refuse(
-                    audited,
-                    AuditRefusal::BadCommit {
-                        commit: commit.to_string(),
-                    },
-                );
-            }
+            (Some(commit), _) => commit.to_string(),
             (None, Some(Ok(head))) => head,
             (None, Some(Err(reason))) => {
                 return refuse(
@@ -481,26 +702,19 @@ impl PublishFlow {
                 );
             }
         };
-        let candidates = record.unverified_candidates();
-        let blob = state.file_blob().map(str::to_string);
         audited.evidence.paths.push(PathEvidence {
             role: "confirm",
             destination: identity.clone(),
             path: path.clone(),
             commit: commit.clone(),
-            entry: state.entry.clone(),
-            candidate: (!candidates.is_empty())
-                .then(|| blob.as_ref().is_some_and(|blob| candidates.contains(blob))),
+            entry: Some(state.entry.clone()),
+            candidate: None,
             history: Vec::new(),
             history_truncated: false,
             history_since: None,
         });
-        let Some(blob) = blob else {
-            let reason = match &state.entry {
-                RemoteEntry::Absent => "nothing there".to_string(),
-                RemoteEntry::NotAFile { kind } => format!("a {kind}, not a regular file"),
-                RemoteEntry::File { .. } => unreachable!("a file has a blob"),
-            };
+        let Some(blob) = state.file_blob().map(str::to_string) else {
+            let reason = entry_reason(&state.entry);
             return refuse(
                 audited,
                 AuditRefusal::NoFile {
@@ -510,58 +724,16 @@ impl PublishFlow {
                 },
             );
         };
-        // R8 P6 / D1: a record with candidates is confirmed only at one of
-        // them — the file itself, or a commit of the path's history.
-        let receipt_commit = if candidates.is_empty() || candidates.contains(&blob) {
-            commit.clone()
-        } else {
-            let since = record
-                .unverified_write_authorized_at
-                .map(|at| at - HISTORY_MARGIN);
-            match self
-                .within(sighting(
-                    target.as_ref(),
-                    &path,
-                    &candidates,
-                    &commit,
-                    since,
-                ))
-                .await
-            {
-                Ok(Some(seen)) => seen.commit,
-                Ok(None) => {
-                    return refuse(
-                        audited,
-                        AuditRefusal::NotACandidate {
-                            path,
-                            commit,
-                            blob_sha: blob,
-                        },
-                    );
-                }
-                Err(error) => {
-                    return refuse(
-                        audited,
-                        AuditRefusal::NoFile {
-                            path,
-                            commit,
-                            reason: format!("history: {}", error.display_user()),
-                        },
-                    );
-                }
-            }
-        };
-        let note = other.map(|_| {
-            format!(
-                "confirmed by publish-audit at {identity} {path} (commit {receipt_commit}); \
-                 initialised for {}",
-                record
-                    .remote_target
-                    .as_deref()
-                    .unwrap_or("no remote destination")
-            )
-        });
-        Ok(AuditPlan::Ready(Box::new(PreparedAudit {
+        let note = format!(
+            "confirmed found by publish-audit at {identity} {path} (commit {commit}, blob \
+             {blob}); legacy record {id} initialised for {}; {}",
+            record
+                .remote_target
+                .as_deref()
+                .unwrap_or("no remote destination"),
+            evidence_summary(&audited, &record)
+        );
+        AuditPlan::Ready(Box::new(PreparedAudit {
             record: audited,
             category_key,
             step: Step::Found {
@@ -569,10 +741,10 @@ impl PublishFlow {
                 identity,
                 receipt_target: state.receipt_target,
                 path,
-                commit: receipt_commit,
+                commit,
                 note,
             },
-        })))
+        }))
     }
 
     /// R8 P6: records a prepared confirmation (the evidence was shown).
@@ -617,7 +789,8 @@ impl PublishFlow {
                             blob_sha: "",
                         },
                         receipt: &receipt,
-                        note: note.as_deref(),
+                        note: Some(&note),
+                        row_version: Some(&record.row_version),
                         now,
                     })
                     .await?;
@@ -630,9 +803,10 @@ impl PublishFlow {
                         });
                     }
                     ConfirmFoundOutcome::NotFailedUnknown => {
+                        let refusal = self.refusal_after_miss(&record).await?;
                         return Ok(AuditConfirm::Refused {
                             record: audited,
-                            refusal: AuditRefusal::NotFailedUnknown { id: record.id },
+                            refusal,
                         });
                     }
                 }
@@ -651,15 +825,26 @@ impl PublishFlow {
                 }))
             }
             Step::Absent { record } => {
+                let note = format!(
+                    "ruled absent by publish-audit; {}",
+                    evidence_summary(&audited, &record)
+                );
                 if !self
                     .ctx
                     .publish_record_repo
-                    .settle_absent(record.id, category_key.as_deref(), now)
+                    .confirm_settle_absent(&AbsentConfirmation {
+                        id: record.id,
+                        category_key: category_key.as_deref(),
+                        row_version: Some(&record.row_version),
+                        note: Some(&note),
+                        now,
+                    })
                     .await?
                 {
+                    let refusal = self.refusal_after_miss(&record).await?;
                     return Ok(AuditConfirm::Refused {
                         record: audited,
-                        refusal: AuditRefusal::NotFailedUnknown { id: record.id },
+                        refusal,
                     });
                 }
                 self.emit_confirmed(
@@ -690,6 +875,21 @@ impl PublishFlow {
             AuditPlan::Ready(prepared) => self.audit_commit(*prepared).await,
             AuditPlan::Refused { record, refusal } => Ok(AuditConfirm::Refused { record, refusal }),
         }
+    }
+
+    /// R9 Q1: why the final guard matched nothing: the record is still an
+    /// unsettled write at another row version (stale evidence), or it is no
+    /// longer one.
+    async fn refusal_after_miss(
+        &self,
+        record: &FailedUnknownRecord,
+    ) -> Result<AuditRefusal, RuntimeError> {
+        Ok(match self.failed_unknown(record.id).await? {
+            Some(current) if current.row_version != record.row_version => {
+                AuditRefusal::Stale { id: record.id }
+            }
+            _ => AuditRefusal::NotFailedUnknown { id: record.id },
+        })
     }
 
     async fn failed_unknown(&self, id: i64) -> Result<Option<FailedUnknownRecord>, RuntimeError> {
@@ -831,9 +1031,12 @@ impl PublishFlow {
                             .await
                         {
                             Ok(seen) => evidence.candidate_seen = seen,
-                            Err(error) => evidence
-                                .errors
-                                .push(format!("candidates: {}", error.display_user())),
+                            Err(error) => {
+                                evidence.candidate_unknown = true;
+                                evidence
+                                    .errors
+                                    .push(format!("candidates: {}", error.display_user()));
+                            }
                         }
                     }
                 }
@@ -842,17 +1045,9 @@ impl PublishFlow {
             }
         }
         AuditRecord {
-            id: record.id,
-            category_key: record.category_key.clone(),
-            report_date: record.report_date.clone(),
-            state: record.state.clone(),
-            last_error: record.last_error.clone(),
-            remote_target: record.remote_target.clone(),
-            recorded_path: record.unverified_write_path.clone(),
-            candidates,
-            authorized_at: record.unverified_write_authorized_at,
             current_path,
             evidence,
+            ..unread(&record)
         }
     }
 
@@ -874,7 +1069,7 @@ impl PublishFlow {
             destination: identity.to_string(),
             path: path.to_string(),
             commit: head.to_string(),
-            entry: RemoteEntry::Absent,
+            entry: None,
             candidate: None,
             history: Vec::new(),
             history_truncated: false,
@@ -887,7 +1082,7 @@ impl PublishFlow {
                         .file_blob()
                         .is_some_and(|blob| candidates.iter().any(|candidate| candidate == blob))
                 });
-                item.entry = state.entry;
+                item.entry = Some(state.entry);
             }
             Err(error) => errors.push(format!("{role} path {path}: {}", error.display_user())),
         }
@@ -933,6 +1128,7 @@ impl PublishFlow {
                     "state": record.state,
                     "outcome": outcome,
                     "reason": reason,
+                    "row_version": record.row_version,
                     "confirmed_by": "publish-audit",
                     "initialised_for": record.remote_target,
                     "destination": confirmed_at.map(|(identity, _, _)| identity),
@@ -946,7 +1142,8 @@ impl PublishFlow {
 
 /// R8 P6 / D1: where one of `candidates` was at `path`: at `head`, or in a
 /// commit reachable from it that touched the path since `since` (at most
-/// [`HISTORY_LIMIT`] read). Read-only.
+/// [`HISTORY_LIMIT`] read), each passing the settle's check (R9 Q3).
+/// Read-only.
 async fn sighting(
     target: &dyn PublishTarget,
     path: &str,
@@ -954,38 +1151,109 @@ async fn sighting(
     head: &str,
     since: Option<OffsetDateTime>,
 ) -> Result<Option<CandidateSighting>, PublishError> {
-    if candidates.is_empty() {
-        return Ok(None);
-    }
-    if let Some(blob) = target.remote_blob_at(path, head).await?
-        && candidates.contains(&blob)
+    let (hit, _) = locate_candidate(target, path, candidates, head, since).await?;
+    Ok(hit.map(|hit| CandidateSighting {
+        path: path.to_string(),
+        at_head: hit.commit == head,
+        commit: hit.commit,
+        blob_sha: hit.blob_sha,
+    }))
+}
+
+/// The intermediate state of a `--found`: the record, its evidence so far,
+/// the category asked for and the pinned head.
+struct Found {
+    record: FailedUnknownRecord,
+    audited: AuditRecord,
+    category_key: Option<String>,
+    head: Result<String, String>,
+}
+
+/// R9 Q2: the checks of a `--found` that need nothing read: a canonical
+/// `--path`, a full `--commit` id; for a record with a recorded write, no
+/// `--target` and no other path than the recorded one.
+fn found_arguments_refusal(
+    record: &FailedUnknownRecord,
+    path: Option<&str>,
+    target: Option<&str>,
+    commit: Option<&str>,
+) -> Option<AuditRefusal> {
+    if let Some(path) = path
+        && !is_canonical_remote_path(path)
     {
-        return Ok(Some(CandidateSighting {
+        return Some(AuditRefusal::BadPath {
             path: path.to_string(),
-            commit: head.to_string(),
-            blob_sha: blob,
-            at_head: true,
-        }));
+        });
     }
-    let history = target
-        .path_history(path, head, since, HISTORY_LIMIT)
-        .await?;
-    for commit in history.commits {
-        if commit.sha == head {
-            continue;
-        }
-        if let Some(blob) = target.remote_blob_at(path, &commit.sha).await?
-            && candidates.contains(&blob)
-        {
-            return Ok(Some(CandidateSighting {
-                path: path.to_string(),
-                commit: commit.sha,
-                blob_sha: blob,
-                at_head: false,
-            }));
-        }
+    if let Some(commit) = commit
+        && !is_commit_id(commit)
+    {
+        return Some(AuditRefusal::BadCommit {
+            commit: commit.to_string(),
+        });
     }
-    Ok(None)
+    let recorded = record.unverified_write_path.as_deref()?;
+    if target.is_some() {
+        return Some(AuditRefusal::TargetForLegacyOnly { id: record.id });
+    }
+    match path {
+        Some(path) if path != recorded => Some(AuditRefusal::NotTheRecordedPath {
+            path: path.to_string(),
+            recorded: recorded.to_string(),
+        }),
+        _ => None,
+    }
+}
+
+/// Why `entry` is no regular file.
+fn entry_reason(entry: &RemoteEntry) -> String {
+    match entry {
+        RemoteEntry::Absent => "nothing there".to_string(),
+        RemoteEntry::NotAFile { kind } => format!("a {kind}, not a regular file"),
+        RemoteEntry::File { blob_sha } => format!("a regular file (blob {blob_sha})"),
+    }
+}
+
+/// R9 Q10: the evidence a decision was taken on, kept with it: the pinned
+/// head, what each path held there, the candidates and the row version.
+fn evidence_summary(audited: &AuditRecord, record: &FailedUnknownRecord) -> String {
+    let evidence = &audited.evidence;
+    let paths = evidence
+        .paths
+        .iter()
+        .filter(|item| item.role != "confirm")
+        .map(|item| {
+            let entry = match &item.entry {
+                Some(RemoteEntry::File { blob_sha }) => format!("file {blob_sha}"),
+                Some(RemoteEntry::Absent) => "absent".to_string(),
+                Some(RemoteEntry::NotAFile { kind }) => kind.clone(),
+                None => "could not check".to_string(),
+            };
+            format!("{} {} {entry}", item.role, item.path)
+        })
+        .collect::<Vec<_>>();
+    let seen = match (&evidence.candidate_seen, evidence.candidate_unknown) {
+        (Some(seen), _) => format!("candidate seen at commit {}", seen.commit),
+        (None, true) => "candidate lookup failed".to_string(),
+        (None, false) if audited.candidates.is_empty() => "no candidates (legacy)".to_string(),
+        (None, false) => "no candidate seen".to_string(),
+    };
+    format!(
+        "evidence: head {}; {}; recorded path {}; candidates {}; {seen}; row version {}",
+        evidence.head_commit.as_deref().unwrap_or("not read"),
+        if paths.is_empty() {
+            "no path read".to_string()
+        } else {
+            paths.join(", ")
+        },
+        record.unverified_write_path.as_deref().unwrap_or("none"),
+        if audited.candidates.is_empty() {
+            "none".to_string()
+        } else {
+            audited.candidates.join(",")
+        },
+        record.row_version
+    )
 }
 
 fn no_configured_target() -> AuditRefusal {
@@ -1000,6 +1268,23 @@ fn is_commit_id(commit: &str) -> bool {
         && commit
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// What the database holds for `record`, no evidence read yet.
+fn unread(record: &FailedUnknownRecord) -> AuditRecord {
+    AuditRecord {
+        id: record.id,
+        category_key: record.category_key.clone(),
+        report_date: record.report_date.clone(),
+        state: record.state.clone(),
+        last_error: record.last_error.clone(),
+        remote_target: record.remote_target.clone(),
+        recorded_path: record.unverified_write_path.clone(),
+        candidates: record.unverified_candidates(),
+        authorized_at: record.unverified_write_authorized_at,
+        current_path: None,
+        evidence: AuditEvidence::default(),
+    }
 }
 
 /// A record the confirmation could not show (unknown id, another

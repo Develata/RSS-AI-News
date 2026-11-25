@@ -477,17 +477,27 @@ async fn publish_remote_deadline_also_bounds_preparation() {
         })
         .await
         .expect("preparation must obey the same deadline as the remote request");
-        assert_eq!(outcomes.len(), if batch { 2 } else { 1 });
+        // R9 Q12: every input id returned exactly once (the order is not
+        // the contract), then each input id checked in the database on its
+        // own (a returned duplicate cannot stand in for a missing member).
+        let inputs = std::iter::once(first).chain(second).collect::<Vec<_>>();
+        let mut returned = outcomes
+            .iter()
+            .map(|item| item.publish_record_id)
+            .collect::<Vec<_>>();
+        returned.sort_unstable();
+        assert_eq!(returned, inputs);
         for item in outcomes {
             assert!(
                 matches!(item.status, PublishRemoteStatus::Failed { error_kind } if error_kind == "remote_timeout")
             );
-            assert_record_state(&pool, item.publish_record_id, "stored_local").await;
-            assert_referenced_articles_state(&pool, item.publish_record_id, "ready_for_publish")
-                .await;
+        }
+        for id in inputs {
+            assert_record_state(&pool, id, "stored_local").await;
+            assert_referenced_articles_state(&pool, id, "ready_for_publish").await;
             let owner: Option<String> =
                 sqlx::query_scalar("SELECT lease_owner FROM publish_records WHERE id = ?")
-                    .bind(item.publish_record_id)
+                    .bind(id)
                     .fetch_one(&pool)
                     .await
                     .unwrap();
@@ -1803,18 +1813,16 @@ async fn publish_remote_batch_timeout_with_an_unfinished_check_keeps_every_recor
     .expect("the check is bounded inside the lease");
 
     assert_reports_every_member(&outcome, &[first, second]);
-    for item in outcome.items {
+    // R9 Q12: each input id checked in the database on its own.
+    for (id, item) in [first, second].into_iter().zip(outcome.items) {
         assert!(
             matches!(&item.status, PublishRemoteStatus::Failed { error_kind } if error_kind == "remote_write_unverified"),
             "{:?}",
             item.status
         );
-        assert_record_state(&pool, item.publish_record_id, "stored_local").await;
-        assert_eq!(
-            record_counters(&pool, item.publish_record_id).await,
-            (0, 0, None)
-        );
-        assert_referenced_articles_state(&pool, item.publish_record_id, "ready_for_publish").await;
+        assert_record_state(&pool, id, "stored_local").await;
+        assert_eq!(record_counters(&pool, id).await, (0, 0, None));
+        assert_referenced_articles_state(&pool, id, "ready_for_publish").await;
     }
 }
 

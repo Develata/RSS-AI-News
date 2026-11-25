@@ -274,9 +274,9 @@ async fn audit_pins_one_head_and_labels_every_path_with_its_commit() {
     );
     assert_eq!(
         current.entry,
-        RemoteEntry::File {
+        Some(RemoteEntry::File {
             blob_sha: OTHER_BLOB.to_string()
-        }
+        })
     );
     assert_eq!(current.destination, "owner/repo:main");
     assert_eq!(
@@ -417,10 +417,19 @@ async fn found_is_prepared_without_writing_then_recorded_at_the_pinned_head() {
             Some(RECEIPT.to_string())
         )
     );
-    assert_eq!(
-        commit_and_note(&pool, id).await,
-        (Some(HEAD.to_string()), None)
-    );
+    // R9 Q10: the decision keeps its evidence with it.
+    let (commit, note) = commit_and_note(&pool, id).await;
+    assert_eq!(commit.as_deref(), Some(HEAD));
+    let note = note.unwrap_or_default();
+    for needle in [
+        "publish-audit",
+        HEAD,
+        CURRENT_PATH,
+        OTHER_BLOB,
+        "row version",
+    ] {
+        assert!(note.contains(needle), "{needle} in {note}");
+    }
     assert!(
         article_states(&pool, id)
             .await
@@ -848,4 +857,564 @@ async fn a_dead_stored_local_record_is_audited_and_absent_is_terminal() {
             Some("owner/repo:main".to_string())
         )
     );
+}
+// ── R9 ────────────────────────────────────────────────────────────────
+
+/// The commits `e0` … `e10`: eleven commits that touched the path with
+/// another regular file, so a commit before them is beyond the history read.
+const LONG_HISTORY: [&str; 11] = [
+    "e000000000000000000000000000000000000000",
+    "e100000000000000000000000000000000000000",
+    "e200000000000000000000000000000000000000",
+    "e300000000000000000000000000000000000000",
+    "e400000000000000000000000000000000000000",
+    "e500000000000000000000000000000000000000",
+    "e600000000000000000000000000000000000000",
+    "e700000000000000000000000000000000000000",
+    "e800000000000000000000000000000000000000",
+    "e900000000000000000000000000000000000000",
+    "ea00000000000000000000000000000000000000",
+];
+
+/// A marked `stored_local` record with no lease whose recorded write is
+/// `(CURRENT_PATH, CANDIDATE)`: an unsettled write a worker may claim again.
+async fn dead_stored_local(pool: &SqlitePool) -> i64 {
+    let id = failed_unknown(pool, Some((CURRENT_PATH, CANDIDATE))).await;
+    sqlx::query(
+        "UPDATE publish_records SET state = 'stored_local', lease_owner = NULL, \
+         lease_expires_at = NULL, stage_attempt_count = 0, attempt_count = 1 WHERE id = ?",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+async fn last_error(pool: &SqlitePool, id: i64) -> Option<String> {
+    sqlx::query_scalar("SELECT last_error FROM publish_records WHERE id = ?")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// R9 Q1, the reviewers' interleaving (review B1 = dry run #2): the
+/// operator's `--absent` is prepared while the report is not there; then a
+/// worker claims the record, is cleared to send the same blob again, sends
+/// it, loses the receipt and releases (counters refunded, lease gone). The
+/// prepared decision is stale: committing it is refused, nothing written.
+#[tokio::test]
+async fn a_confirmation_prepared_before_a_new_send_is_refused_as_stale() {
+    use rss_ai_news_storage::{
+        AuthorizeOutcome, ClaimRequest, PublishRecordRepo, PublishRecordRepository, PublishState,
+        UnverifiedWriteUpdate, WriteAuthorization,
+    };
+    // `--absent` (nothing at P) and `--found` (the candidate at P) alike.
+    for found in [false, true] {
+        let (_dir, pool) = make_test_pool().await;
+        let id = dead_stored_local(&pool).await;
+        let server = MockServer::start().await;
+        let files: &[RepoFile<'_>] = match found {
+            true => &[(CURRENT_PATH, REGULAR, CANDIDATE)],
+            false => &[],
+        };
+        mount_repo(&server, "owner/repo", "main", HEAD, None, &[(HEAD, files)]).await;
+        mount_history(&server, "owner/repo", CURRENT_PATH, &[]).await;
+        let flow = flow(&pool, Some(github(&server)));
+        let action = match found {
+            true => AuditAction::Found {
+                path: None,
+                target: None,
+                commit: None,
+            },
+            false => AuditAction::Absent,
+        };
+        let AuditPlan::Ready(prepared) = flow
+            .audit_prepare(
+                &AuditRequest {
+                    id,
+                    category_key: Some("ai"),
+                    action,
+                },
+                &HashMap::new(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("ready ({found})");
+        };
+
+        // Meanwhile a worker claims, is cleared to send the same blob, and its
+        // receipt is lost.
+        let repo = PublishRecordRepo::new(pool.clone());
+        let now = OffsetDateTime::now_utc();
+        let claimed = repo
+            .claim_local_for_remote_publish_by_ids(
+                &ClaimRequest {
+                    owner: "w2".to_string(),
+                    now,
+                    lease_expires_at: now + time::Duration::minutes(5),
+                    batch_size: 1,
+                    max_attempts: 5,
+                },
+                &[id],
+            )
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(
+            repo.authorize_remote_write(
+                "w2",
+                &[WriteAuthorization {
+                    id,
+                    category_key: "ai",
+                    target_identity: "owner/repo:main",
+                    receipt_target: RECEIPT,
+                    path: CURRENT_PATH,
+                    blob_sha: CANDIDATE,
+                }],
+                now + time::Duration::seconds(1),
+            )
+            .await
+            .unwrap(),
+            AuthorizeOutcome::Authorized
+        );
+        assert!(
+            repo.release_deferred_retry(
+                id,
+                "w2",
+                PublishState::StoredLocal,
+                "receipt not recorded",
+                MARK,
+                None,
+                UnverifiedWriteUpdate::Keep,
+                now + time::Duration::seconds(2),
+            )
+            .await
+            .unwrap()
+        );
+
+        let outcome = flow.audit_commit(*prepared).await.unwrap();
+
+        assert_eq!(
+            refusal(&outcome),
+            &AuditRefusal::Stale { id },
+            "the decision predates a new send ({found})"
+        );
+        assert_eq!(
+            row(&pool, id).await,
+            (
+                "stored_local".to_string(),
+                Some(MARK.to_string()),
+                Some("owner/repo:main".to_string())
+            ),
+            "nothing written ({found})"
+        );
+    }
+}
+
+/// R9 Q2, review B2 = dry run #6: a manual `--path` with an empty segment
+/// would read the same tree entry as the canonical spelling but lock and
+/// store another key. It is refused before anything is read.
+#[tokio::test]
+async fn found_refuses_a_manual_path_that_is_not_canonical() {
+    for bad in [
+        "reports//AI/2026/20260428.md",
+        "reports/./AI/2026/20260428.md",
+        "/reports/AI/2026/20260428.md",
+        "reports/AI/2026/20260428.md/",
+    ] {
+        let (_dir, pool) = make_test_pool().await;
+        let id = failed_unknown(&pool, None).await;
+        let server = MockServer::start().await;
+        mount_repo(
+            &server,
+            "owner/repo",
+            "main",
+            HEAD,
+            None,
+            &[(HEAD, &[(CURRENT_PATH, REGULAR, OTHER_BLOB)])],
+        )
+        .await;
+        mount_history(&server, "owner/repo", CURRENT_PATH, &[]).await;
+
+        let outcome = flow(&pool, Some(github(&server)))
+            .audit_confirm(
+                &AuditRequest {
+                    id,
+                    category_key: None,
+                    action: AuditAction::Found {
+                        path: Some(bad),
+                        target: None,
+                        commit: None,
+                    },
+                },
+                &HashMap::new(),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            matches!(&outcome, AuditConfirm::Refused { .. }),
+            "{bad}: {outcome:?}"
+        );
+        assert_eq!(row(&pool, id).await.1.as_deref(), Some(MARK), "{bad}");
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "{bad}: refused before any read"
+        );
+    }
+}
+
+/// R9 Q2: a record with candidates is confirmed only at its recorded path P;
+/// a copy of the report at another path Q does not settle P.
+#[tokio::test]
+async fn found_on_a_recorded_write_is_bound_to_its_recorded_path() {
+    let (_dir, pool) = make_test_pool().await;
+    let id = failed_unknown(&pool, Some((CURRENT_PATH, CANDIDATE))).await;
+    let server = MockServer::start().await;
+    mount_repo(
+        &server,
+        "owner/repo",
+        "main",
+        HEAD,
+        None,
+        &[(HEAD, &[("reports/archive/ai.md", REGULAR, CANDIDATE)])],
+    )
+    .await;
+    mount_history(&server, "owner/repo", CURRENT_PATH, &[]).await;
+    mount_history(&server, "owner/repo", "reports/archive/ai.md", &[HEAD]).await;
+
+    let outcome = flow(&pool, Some(github(&server)))
+        .audit_confirm(
+            &AuditRequest {
+                id,
+                category_key: None,
+                action: AuditAction::Found {
+                    path: Some("reports/archive/ai.md"),
+                    target: None,
+                    commit: None,
+                },
+            },
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(refusal(&outcome), AuditRefusal::NotTheRecordedPath { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(row(&pool, id).await.1.as_deref(), Some(MARK));
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "refused before any read"
+    );
+}
+
+/// R9 Q3, review B3: HEAD holds another regular file at P; in commit OLDER,
+/// P is a symlink whose target holds the candidate (the Contents API answers
+/// with the target's blob). The candidate never was a regular file at P:
+/// `--found` is refused.
+#[tokio::test]
+async fn found_does_not_accept_a_symlink_to_the_candidate_in_the_history() {
+    let (_dir, pool) = make_test_pool().await;
+    let id = failed_unknown(&pool, Some((CURRENT_PATH, CANDIDATE))).await;
+    let server = MockServer::start().await;
+    mount_repo(
+        &server,
+        "owner/repo",
+        "main",
+        HEAD,
+        None,
+        &[
+            (HEAD, &[(CURRENT_PATH, REGULAR, OTHER_BLOB)]),
+            (OLDER, &[(CURRENT_PATH, "120000", CANDIDATE)]),
+        ],
+    )
+    .await;
+    mount_history(&server, "owner/repo", CURRENT_PATH, &[HEAD, OLDER]).await;
+
+    let outcome = flow(&pool, Some(github(&server)))
+        .audit_confirm(&found(id), &HashMap::new())
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(&outcome, AuditConfirm::Refused { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(row(&pool, id).await.1.as_deref(), Some(MARK));
+}
+
+/// R9 Q3, the settle side of review B3: the same symlink in the history is
+/// not "found"; the record goes to the operator.
+#[tokio::test]
+async fn settle_does_not_accept_a_symlink_to_the_candidate_in_the_history() {
+    let (_dir, pool) = make_test_pool().await;
+    let id = failed_unknown(&pool, Some((CURRENT_PATH, CANDIDATE))).await;
+    let server = MockServer::start().await;
+    mount_repo(
+        &server,
+        "owner/repo",
+        "main",
+        HEAD,
+        None,
+        &[
+            (HEAD, &[(CURRENT_PATH, REGULAR, OTHER_BLOB)]),
+            (OLDER, &[(CURRENT_PATH, "120000", CANDIDATE)]),
+        ],
+    )
+    .await;
+    mount_history(&server, "owner/repo", CURRENT_PATH, &[HEAD, OLDER]).await;
+
+    flow(&pool, Some(github(&server)))
+        .freeze(rss_ai_news_runtime::PublishFreezeOptions {
+            category_key: "ai".to_string(),
+            max_items: std::num::NonZeroU32::new(50).unwrap(),
+            min_importance_score: rss_ai_news_domain::Score0To100::try_new(0).unwrap(),
+            include_unscored: true,
+            ai_enabled: true,
+            candidate_window_hours: 0,
+            excerpt_max_chars: 240,
+            path_template: None,
+        })
+        .await;
+
+    assert_eq!(
+        row(&pool, id).await,
+        (
+            "failed".to_string(),
+            Some(MARK.to_string()),
+            Some("owner/repo:main".to_string())
+        ),
+        "not found"
+    );
+}
+
+/// R9 Q4 (E2), review B4 = dry run #5: the record's P was deleted at HEAD;
+/// the history shows the candidate in commit OLDER. `--found` records OLDER
+/// instead of refusing because HEAD has no file.
+#[tokio::test]
+async fn found_when_the_recorded_path_was_deleted_at_head_uses_the_history() {
+    let (_dir, pool) = make_test_pool().await;
+    let id = failed_unknown(&pool, Some((CURRENT_PATH, CANDIDATE))).await;
+    let server = MockServer::start().await;
+    mount_repo(
+        &server,
+        "owner/repo",
+        "main",
+        HEAD,
+        None,
+        &[(HEAD, &[]), (OLDER, &[(CURRENT_PATH, REGULAR, CANDIDATE)])],
+    )
+    .await;
+    mount_history(&server, "owner/repo", CURRENT_PATH, &[HEAD, OLDER]).await;
+
+    let outcome = flow(&pool, Some(github(&server)))
+        .audit_confirm(&found(id), &HashMap::new())
+        .await
+        .unwrap();
+
+    let AuditConfirm::Confirmed(confirmation) = outcome else {
+        panic!("confirmed: {outcome:?}");
+    };
+    assert_eq!(confirmation.commit_sha.as_deref(), Some(OLDER));
+    assert_eq!(row(&pool, id).await.0, "published_remote");
+    // R9 Q10: the decision keeps its evidence with it.
+    let note = last_error(&pool, id).await.unwrap_or_default();
+    for needle in [
+        "publish-audit",
+        "found",
+        OLDER,
+        HEAD,
+        CURRENT_PATH,
+        CANDIDATE,
+        "row version",
+    ] {
+        assert!(note.contains(needle), "{needle} in {note}");
+    }
+}
+
+/// R9 Q4 (E2): the landed commit is older than the ten history commits read;
+/// the operator names it with `--commit` (no `--target`): checked on the
+/// recorded target and P, recorded with that commit.
+#[tokio::test]
+async fn found_with_a_commit_beyond_the_history_on_the_recorded_path() {
+    let (_dir, pool) = make_test_pool().await;
+    let id = failed_unknown(&pool, Some((CURRENT_PATH, CANDIDATE))).await;
+    let server = MockServer::start().await;
+    let mut commits: Vec<RepoCommit<'_>> = vec![(HEAD, &[(CURRENT_PATH, REGULAR, OTHER_BLOB)])];
+    for sha in LONG_HISTORY {
+        commits.push((sha, &[(CURRENT_PATH, REGULAR, OTHER_BLOB)]));
+    }
+    commits.push((OLDER, &[(CURRENT_PATH, REGULAR, CANDIDATE)]));
+    mount_repo(&server, "owner/repo", "main", HEAD, None, &commits).await;
+    mount_history(&server, "owner/repo", CURRENT_PATH, &LONG_HISTORY).await;
+
+    let outcome = flow(&pool, Some(github(&server)))
+        .audit_confirm(
+            &AuditRequest {
+                id,
+                category_key: Some("ai"),
+                action: AuditAction::Found {
+                    path: None,
+                    target: None,
+                    commit: Some(OLDER),
+                },
+            },
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+
+    let AuditConfirm::Confirmed(confirmation) = outcome else {
+        panic!("confirmed: {outcome:?}");
+    };
+    assert_eq!(confirmation.commit_sha.as_deref(), Some(OLDER));
+    assert_eq!(confirmation.path.as_deref(), Some(CURRENT_PATH));
+}
+
+/// R9 Q10 (a): a tree read that fails is "could not check", never "absent";
+/// a candidate lookup that fails is "unknown", not "not seen".
+#[tokio::test]
+async fn evidence_that_could_not_be_read_is_not_shown_as_absent() {
+    let (_dir, pool) = make_test_pool().await;
+    failed_unknown(&pool, Some((CURRENT_PATH, CANDIDATE))).await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/git/ref/heads/main"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"object": {"sha": HEAD}})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(503).set_body_json(serde_json::json!({"message": "x"})))
+        .mount(&server)
+        .await;
+
+    let records = flow(&pool, Some(github(&server)))
+        .audit(None, &HashMap::new())
+        .await
+        .unwrap();
+
+    let current = &records[0].evidence.paths[0];
+    assert_ne!(
+        format!("{:?}", current.entry),
+        format!("{:?}", RemoteEntry::Absent),
+        "could not check"
+    );
+    assert_eq!(current.entry, None, "could not check");
+    assert_eq!(records[0].evidence.candidate_seen, None);
+    assert!(
+        records[0].evidence.candidate_unknown,
+        "not seen is not known"
+    );
+}
+
+/// R9 Q10 (c): the decision's evidence — the pinned commit, P, C and the row
+/// version — is kept with the state change, in the same statement.
+#[tokio::test]
+async fn a_confirmation_keeps_its_evidence_with_the_state_change() {
+    let (_dir, pool) = make_test_pool().await;
+    let id = failed_unknown(&pool, Some((CURRENT_PATH, CANDIDATE))).await;
+    let server = MockServer::start().await;
+    mount_repo(&server, "owner/repo", "main", HEAD, None, &[(HEAD, &[])]).await;
+    mount_history(&server, "owner/repo", CURRENT_PATH, &[]).await;
+
+    let outcome = flow(&pool, Some(github(&server)))
+        .audit_confirm(
+            &AuditRequest {
+                id,
+                category_key: None,
+                action: AuditAction::Absent,
+            },
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+
+    assert!(matches!(outcome, AuditConfirm::Confirmed(_)), "{outcome:?}");
+    let note = last_error(&pool, id).await.unwrap_or_default();
+    for needle in ["publish-audit", "absent", HEAD, CURRENT_PATH, CANDIDATE] {
+        assert!(note.contains(needle), "{needle} in {note}");
+    }
+}
+
+/// R9 Q10 (d): `--target` naming the configured destination without
+/// `--commit` reuses the one pinned HEAD.
+#[tokio::test]
+async fn an_explicit_target_equal_to_the_configured_one_reuses_the_pinned_head() {
+    let (_dir, pool) = make_test_pool().await;
+    let id = failed_unknown(&pool, None).await;
+    let server = MockServer::start().await;
+    mount_repo(
+        &server,
+        "owner/repo",
+        "main",
+        HEAD,
+        Some(1),
+        &[(HEAD, &[(CURRENT_PATH, REGULAR, OTHER_BLOB)])],
+    )
+    .await;
+    mount_history(&server, "owner/repo", CURRENT_PATH, &[]).await;
+
+    let outcome = flow(&pool, Some(github(&server)))
+        .audit_confirm(
+            &AuditRequest {
+                id,
+                category_key: None,
+                action: AuditAction::Found {
+                    path: Some(CURRENT_PATH),
+                    target: Some("owner/repo:main"),
+                    commit: None,
+                },
+            },
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+
+    assert!(matches!(outcome, AuditConfirm::Confirmed(_)), "{outcome:?}");
+    server.verify().await;
+}
+
+/// R9 Q13 (E3): HEAD does not hold a candidate, the 2nd of eleven history
+/// commits does: found (a positive match within the first ten commits read
+/// is found; only "no match and truncated" goes to the operator).
+#[tokio::test]
+async fn settle_finds_a_match_in_the_second_of_eleven_history_commits() {
+    let (_dir, pool) = make_test_pool().await;
+    let id = failed_unknown(&pool, Some((CURRENT_PATH, CANDIDATE))).await;
+    let server = MockServer::start().await;
+    let mut commits: Vec<RepoCommit<'_>> = vec![(HEAD, &[(CURRENT_PATH, REGULAR, OTHER_BLOB)])];
+    for (n, sha) in LONG_HISTORY.iter().enumerate() {
+        let file: &[RepoFile<'_>] = if n == 1 {
+            &[(CURRENT_PATH, REGULAR, CANDIDATE)]
+        } else {
+            &[(CURRENT_PATH, REGULAR, OTHER_BLOB)]
+        };
+        commits.push((sha, file));
+    }
+    mount_repo(&server, "owner/repo", "main", HEAD, None, &commits).await;
+    mount_history(&server, "owner/repo", CURRENT_PATH, &LONG_HISTORY).await;
+
+    flow(&pool, Some(github(&server)))
+        .freeze(rss_ai_news_runtime::PublishFreezeOptions {
+            category_key: "ai".to_string(),
+            max_items: std::num::NonZeroU32::new(50).unwrap(),
+            min_importance_score: rss_ai_news_domain::Score0To100::try_new(0).unwrap(),
+            include_unscored: true,
+            ai_enabled: true,
+            candidate_window_hours: 0,
+            excerpt_max_chars: 240,
+            path_template: None,
+        })
+        .await;
+
+    let (commit, _) = commit_and_note(&pool, id).await;
+    assert_eq!(row(&pool, id).await.0, "published_remote");
+    assert_eq!(commit.as_deref(), Some(LONG_HISTORY[1]));
 }
