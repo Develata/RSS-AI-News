@@ -348,11 +348,11 @@ pub struct BackfillArgs {
     /// 本次使用的模型（仅 --target ai；默认 [ai].model）
     #[arg(long = "model")]
     pub model: Option<String>,
-    /// 同时恢复时间窗内 v0.5.2 及更早版本遗留的 `discovered` 条目（仅 --target extract；
-    /// 带守卫，只恢复可安全重抓的行）。不加时这些行原样保留、只计数
+    /// 同时恢复时间窗内 v0.5.2 及更早版本遗留的 `discovered` 条目（仅 --target extract，
+    /// 与 --target ai 同用 exit 2；带守卫，只恢复可安全重抓的行）。不加时这些行原样保留、只计数
     #[arg(long = "include-legacy-discovered")]
     pub include_legacy_discovered: bool,
-    /// 一次性修复（仅 --target ai）：把本分类、时间窗内已有保留结果（keep=true）却仍为
+    /// 一次性修复（仅 --target ai，与 --target extract 同用 exit 2）：把本分类、时间窗内已有保留结果（keep=true）却仍为
     /// publish_skipped 的文章按分类有效门槛改为 ready_for_publish / ai_done。只修复，
     /// 不建新 prompt 版本、不入队 AI 任务；已发布与 retired 的文章不动
     #[arg(long = "repair-publish-skipped")]

@@ -38,6 +38,8 @@
 ### 失败条件（failure path）
 
 - DB 写失败透传为 `RuntimeError::Storage`，exit 1
+- `--target extract --repair-publish-skipped` / `--target ai --include-legacy-discovered` → exit 2，
+  `backfill_flag_requires_target`，在读配置、打开数据库之前（数据库文件不会被创建、不迁移、不写）（DR-R8-2）
 - 无候选时仍返回成功（examined=reset=0），exit 0
 - 与 `--target ai` 同时使用错的 `--model` 不被 args 阻拦（args 仅解析；模型名不做校验，错误在后续 ai-run 调用时暴露）
 
@@ -75,6 +77,7 @@
 | `extract_backfill_with_a_category_resets_only_that_category` / `extract_backfill_without_a_category_covers_every_category` | `crates/cli/tests/backfill_cmd_tests.rs` | DR-S7b 真实 CLI：`--category`、未知分类报错、全分类 |
 | `sqlite_repair_rederives_only_provable_rows` / `pg_…` | `crates/storage/tests/article_publish_skipped_repair_tests.rs` | DR-S6b 两方言：门槛边界、分类与时间窗、不动已发布 / retired / 无保留结果、幂等 |
 | `repair_publish_skipped_uses_the_categorys_effective_threshold_and_inserts_no_task` | `crates/cli/tests/backfill_cmd_tests.rs` | DR-S6b 真实 CLI：分类有效门槛、不入队任务 |
+| `a_flag_of_the_other_target_exits_2_before_opening_the_database` / `each_flag_with_its_own_target_is_accepted` | 同上 | DR-R8-2：另一 target 的 flag → exit 2，配置与数据库都未触及；匹配的组合放行 |
 | `args_parsing_backfill_repair_publish_skipped_flag` | `crates/cli/tests/args_parsing_tests.rs` | DR-S6b flag 解析，默认关闭 |
 | `sqlite_window_bounds_legacy_rows` / `pg_…` | 同上 | DR-S4 窗口外不动 |
 | `summary_pretty_reports_legacy_discovered_rows` / `summary_pretty_points_at_the_flag_when_legacy_rows_were_left_alone` | `crates/cli/src/commands/backfill.rs` | DR-S4 summary 显示恢复 / 保留数与 flag 提示 |

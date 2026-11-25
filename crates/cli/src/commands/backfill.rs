@@ -120,7 +120,33 @@ impl CommandSummary for BackfillCommandSummary {
     }
 }
 
+/// DR-R8-2: the target-specific flags are checked first, before the
+/// configuration is loaded or the database opened (exit 2, nothing written).
+/// Before, `--target extract --repair-publish-skipped` silently ran an
+/// extract backfill and `--target ai --include-legacy-discovered` seeded AI
+/// tasks, each after migrating the database.
+pub fn validate_target_flags(args: &BackfillArgs) -> Result<(), CliError> {
+    let mismatch = match args.target {
+        BackfillTarget::Extract if args.repair_publish_skipped => {
+            Some(("--repair-publish-skipped", "ai", "extract"))
+        }
+        BackfillTarget::Ai if args.include_legacy_discovered => {
+            Some(("--include-legacy-discovered", "extract", "ai"))
+        }
+        BackfillTarget::Extract | BackfillTarget::Ai => None,
+    };
+    match mismatch {
+        Some((flag, applies_to, target)) => Err(CliError::BackfillFlagRequiresTarget {
+            flag,
+            applies_to,
+            target,
+        }),
+        None => Ok(()),
+    }
+}
+
 pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummary, CliError> {
+    validate_target_flags(args)?;
     let loaded = config::load_skip_env_checks(&cli.config_dir, None, cli.to_cli_overrides())?;
     let categories: Vec<CategoryConfig> = loaded.categories_filtered().cloned().collect();
     let date_from = parse_date_start(args.date_from.as_deref())?;

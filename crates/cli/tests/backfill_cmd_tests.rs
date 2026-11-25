@@ -6,6 +6,9 @@
 //! - DR-S6b: `--target ai --repair-publish-skipped` repairs with the
 //!   category's *effective* threshold (`cat_a` overrides it to 90; the global
 //!   one is 30) and inserts no task.
+//! - DR-R8-2: `--repair-publish-skipped` without `--target ai` and
+//!   `--include-legacy-discovered` without `--target extract` exit 2 before
+//!   the configuration is loaded or the database opened.
 
 use std::fs;
 
@@ -255,4 +258,70 @@ async fn repair_publish_skipped_uses_the_categorys_effective_threshold_and_inser
         prompts_before
     );
     pool.close().await;
+}
+
+// ── DR-R8-2: target-specific flags ────────────────────────────────────
+
+#[tokio::test]
+async fn a_flag_of_the_other_target_exits_2_before_opening_the_database() {
+    for command in [
+        &[
+            "backfill",
+            "--target",
+            "extract",
+            "--repair-publish-skipped",
+        ][..],
+        &["backfill", "--target", "ai", "--include-legacy-discovered"][..],
+    ] {
+        let temp = fixture();
+        let db_path = temp.path().join("rss.sqlite");
+        let error = run(&cli_for(&temp, &[], command))
+            .await
+            .expect_err("a flag of the other target must be refused");
+        assert_eq!(
+            error.error_kind(),
+            "backfill_flag_requires_target",
+            "{command:?}"
+        );
+        assert_eq!(error.exit_code().as_i32(), 2, "{command:?}");
+        assert_eq!(error.command_name(), "backfill");
+        assert!(
+            error.display_user().contains("nothing was run"),
+            "{}",
+            error.display_user()
+        );
+        // Not even created: the database was never opened (opening a write
+        // pool creates and migrates the file).
+        assert!(!db_path.exists(), "{command:?} opened the database");
+
+        // Before the configuration too: an unreadable config dir is not
+        // reached (that would be exit 78).
+        let mut argv = vec!["rss-ai-news", "--config-dir", "/nonexistent/rss-ai-news"];
+        argv.extend_from_slice(command);
+        let missing = Cli::try_parse_from(argv).unwrap();
+        let error = run(&missing).await.expect_err("still refused");
+        assert_eq!(
+            error.error_kind(),
+            "backfill_flag_requires_target",
+            "{command:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn each_flag_with_its_own_target_is_accepted() {
+    for command in [
+        &["backfill", "--target", "ai", "--repair-publish-skipped"][..],
+        &[
+            "backfill",
+            "--target",
+            "extract",
+            "--include-legacy-discovered",
+        ][..],
+    ] {
+        let Command::Backfill(args) = cli_for(&fixture(), &[], command).command else {
+            unreachable!()
+        };
+        backfill::validate_target_flags(&args).expect("matching target");
+    }
 }

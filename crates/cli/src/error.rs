@@ -96,6 +96,19 @@ pub enum CliError {
         "reindex upgrades global rules and cannot be restricted by --category; remove --category"
     )]
     ReindexCategoryFilterUnsupported,
+    /// DR-R8-2: a `backfill` flag given with the target it does not apply
+    /// to (`--repair-publish-skipped` is `--target ai` only,
+    /// `--include-legacy-discovered` `--target extract` only). Refused before
+    /// the configuration is loaded or the database opened, so a mistyped
+    /// command neither runs a different operation nor migrates the database.
+    #[error(
+        "backfill {flag} only applies to --target {applies_to} (got --target {target}); nothing was run"
+    )]
+    BackfillFlagRequiresTarget {
+        flag: &'static str,
+        applies_to: &'static str,
+        target: &'static str,
+    },
     #[error("replay artifact not found: {kind}/{key}")]
     ReplayArtifactNotFound { kind: String, key: String },
     #[error("publish record not found: {idempotency_key}")]
@@ -116,6 +129,7 @@ impl CliError {
             Self::ReindexAbortInvalidJobId { .. } => "reindex_abort_invalid_job_id",
             Self::ReindexTargetRequired => "reindex_target_required",
             Self::ReindexCategoryFilterUnsupported => "reindex_category_filter_unsupported",
+            Self::BackfillFlagRequiresTarget { .. } => "backfill_flag_requires_target",
             Self::MigrateBlockedByRunningReindex { .. } => "migrate_blocked_by_running_reindex",
             Self::PendingMigrationsBlockedByRunningReindex { .. } => {
                 "pending_migrations_blocked_by_running_reindex"
@@ -140,6 +154,7 @@ impl CliError {
             // 没接住的输入校验失败，归类参数错误。
             Self::ReindexTargetRequired
             | Self::ReindexCategoryFilterUnsupported
+            | Self::BackfillFlagRequiresTarget { .. }
             | Self::ReindexAbortInvalidJobId { .. }
             | Self::RecentEntriesCategoryRequired
             | Self::DryRunUnsupported { .. } => ExitCode::UserError,
@@ -177,7 +192,9 @@ impl CliError {
             Self::ReindexTargetRequired => {
                 "reindex requires --target unless --abort is given".to_string()
             }
-            Self::ReindexCategoryFilterUnsupported => self.to_string(),
+            Self::ReindexCategoryFilterUnsupported | Self::BackfillFlagRequiresTarget { .. } => {
+                self.to_string()
+            }
             Self::MigrateBlockedByRunningReindex { .. } => self.to_string(),
             Self::MigrateCheckPending {
                 pending,
@@ -226,6 +243,7 @@ impl CliError {
             Self::ReindexAbortInvalidJobId { .. }
             | Self::ReindexTargetRequired
             | Self::ReindexCategoryFilterUnsupported => "reindex",
+            Self::BackfillFlagRequiresTarget { .. } => "backfill",
             Self::MigrateBlockedByRunningReindex { .. }
             | Self::MigrateCheckPending { .. }
             | Self::MigrateCheckDrift { .. } => "migrate",

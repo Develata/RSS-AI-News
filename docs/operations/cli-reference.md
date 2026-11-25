@@ -115,6 +115,10 @@
 - 仅 `--target extract`：`--include-legacy-discovered`——同时恢复窗内 v0.5.2 及更早版本遗留的 `discovered` 条目，带守卫，
   只恢复可安全重抓的行（canonical、无文章、无 lease、同链接无文章）。不加时这些行原样保留，只计入
   `feed_entries_discovered_skipped`；summary 的 `feed_entries_discovered_reset` 为本次恢复数（DR-S4）
+- `--repair-publish-skipped` 配 `--target extract`、`--include-legacy-discovered` 配 `--target ai` → exit 2
+  （`backfill_flag_requires_target`），在读配置、打开数据库之前拒绝，什么都不做（DR-R8-2；此前前者静默跑了 extract 回填、
+  后者静默入队 AI 任务，两者都先迁移了数据库）。`--prompt-version-tag` / `--prompt-version-description` / `--model`
+  配 `--target extract` 仍按原样忽略
 
 ### `reindex`
 - `--target <link_hash\|content_hash\|categories\|all>`（与 `--abort` 互斥）
