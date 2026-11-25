@@ -336,7 +336,10 @@ workflow 发布 GHCR images 并创建 GitHub Release（自 github-release job �
 ## 镜像版本提升
 
 部署侧：完整的升级清单与回滚步骤以 [troubleshooting.md §升级 / 回滚清单](./troubleshooting.md#升级--回滚清单) 为准，
-下面只给命令骨架。**逐条执行，任何一步失败就停下**，不要整段粘贴（前一条失败后后面照样会跑）；写成脚本时以 `set -e` 开头，
+下面只给命令骨架。回滚就是恢复第 4 步的备份，跨 minor 回滚是重大事件：先从升级后的库导出升级以来发布过的记录和文章，把备份恢复到
+**新的空库**（`createdb -T template0` 后 `pg_restore --exit-on-error`）或**空目录**（SQLite 整个备份集，`PRAGMA integrity_check`
+为 `ok`），校验后再切换，启动旧版 writer 前用 [rollback/](./rollback/) 的脚本标记；不要用 `pg_restore --clean` 恢复进升级后的库，
+也不要把 SQLite 备份放回当前 `-wal` / `-shm` 旁边（DR-R8-4）。**逐条执行，任何一步失败就停下**，不要整段粘贴（前一条失败后后面照样会跑）；写成脚本时以 `set -e` 开头，
 并按清单第 6 步用 `if` 包住可能正常非零退出的 `migrate check`。
 
 ```bash
@@ -353,7 +356,7 @@ docker compose -f docker-compose.scheduler.yml pull
 #    `stop -t <秒>` 给足时间；`stop` 返回成功后再迁移
 docker compose -f docker-compose.scheduler.yml stop rss-ai-news-scheduler
 
-# 4. 备份数据库（回滚只能靠它；清单第 5 步）：SQLite 复制库文件及 -wal/-shm，PostgreSQL 用 pg_dump
+# 4. 备份数据库（回滚只能靠它；清单第 5 步）：SQLite 把库文件及 -wal/-shm 整组复制到单独目录，PostgreSQL 用 pg_dump
 
 # 5. 预检，再用同一服务一次性 migrate；entrypoint 换成 CLI，版本与随后启动的 scheduler 相同。
 #    migrate check：exit 0 = 无待应用迁移，跳过 migrate run；migrate_check_pending = 继续；其它错误停下（清单第 6 步）

@@ -171,7 +171,8 @@ WHERE target_kind = 'article' AND target_id = ?;
 3. 有活动 reindex job 时先决定：用旧版二进制把它跑完，或准备升级后用新二进制 `reindex --abort <id>` 中止
    （有待应用迁移时新二进制不能续跑它）
 4. 停 scheduler 并排空：确认没有 job 还在跑；同时停宿主 cron / systemd timer 和所有手工 writer（手工 `run`、`backfill` 等）
-5. **备份数据库**（回滚只能靠它）：SQLite 在写者全部停止后复制库文件，连同同目录的 `-wal` / `-shm`（存在时）；PostgreSQL 用
+5. **备份数据库**（回滚只能靠它）：SQLite 在写者全部停止后把库文件连同同目录的 `-wal` / `-shm`（存在时）一起复制到一个单独的
+   目录（例如 `cp -p data/rss-ai-news.db* backup-pre-<version>/`）：这几个文件是一个备份集，回滚时整组恢复；PostgreSQL 用
    `pg_dump`（例如 `pg_dump --format=custom --file=rss-ai-news-pre-<version>.dump "$DATABASE_URL"`）。确认备份文件非空再继续
 6. 预检：用新镜像跑 `migrate check`，按结果分三种：
    - exit 0：没有待应用迁移（例如本版不含新迁移），跳过第 7 步的 `migrate run`；
@@ -209,17 +210,82 @@ WHERE target_kind = 'article' AND target_id = ?;
    列表为空即可跳过这一步
 9. 启动第 1 步核对过的镜像（`docker compose ... up -d`），再恢复宿主 cron
 
-回滚（仅 minor patch 间）：**回滚就是恢复升级前的备份**（第 5 步）。CLI 没有 down 迁移（`migrate` 只有 `run` / `check`），
-而旧版二进制拒绝含有它不认识的迁移版本的库：写命令打开库时 sqlx 报版本缺失，只读命令报迁移历史不一致。所以只换回旧镜像不行。
-1. 停 scheduler、宿主 cron 和所有手工 writer，确认没有 job 在跑
-2. 恢复备份：SQLite 把备份的库文件（及 `-wal` / `-shm`）放回原路径；PostgreSQL 用
-   `pg_restore --clean --if-exists --dbname "$DATABASE_URL" rss-ai-news-pre-<version>.dump`（先删除同名对象再按备份重建）
-3. 把 `.env` / compose 改回旧版本，`docker compose -f docker-compose.scheduler.yml config --images` 确认显示的是旧镜像，再用旧镜像
-   跑 `migrate check`（应 exit 0）
-4. 启动旧镜像。升级之后写入的数据（新抓的条目、AI 结果、发布记录）随备份一起回退；已推送到 GitHub 的报告不会被撤回，
-   而恢复后的库不知道这些推送，同日报告或同一文章可能再被发布一次，恢复前先记下升级期间发布过哪些日期
+回滚：**回滚就是恢复升级前的备份**（第 5 步）。CLI 没有 down 迁移（`migrate` 只有 `run` / `check`），而旧版二进制拒绝含有
+它不认识的迁移版本的库：写命令打开库时 sqlx 报版本缺失，只读命令报迁移历史不一致。所以只换回旧镜像不行。
 
-> 当前不保证跨 minor 的向下兼容。回滚跨 minor 视为重大事件，写 handoff。
+当前不保证跨 minor 的向下兼容。**跨 minor 回滚（例如从 v0.11.x 回到 v0.10.x）是重大事件**：按下面的步骤逐条执行，任何一步失败
+就停下，事后写 handoff（DR-R8-4）。恢复备份会同时撤回升级之后的发布回执和文章状态，而已经发到 GitHub（或写进 `output/`）的报告
+还在：跳过第 3、7、8 步，旧版会把这些文章再选进别的日报，或为同一天重新生成报告并覆盖它。所用脚本在 [rollback/](./rollback/)，
+取**升级后版本**对应 tag 里的那一份。镜像里没有数据库客户端：SQLite 用宿主上的 `sqlite3`（库在挂载的 `./data`）；PostgreSQL 的
+`psql` / `createdb` / `pg_restore` 用本机的，或临时容器（例如 `docker run --rm -it -v "$PWD:/work" -w /work postgres:16 psql …`）。
+
+1. 停 scheduler、宿主 cron 和所有手工 writer，确认没有 job 在跑（同升级第 4 步）
+2. 仍用**升级后**的镜像处理结果未知的记录：先 `publish-audit` 列表，再逐条 `--found <ID>` / `--absent <ID>`（同升级第 8 步）。
+   确认不了的会在下一步以 `unresolved` 导出，它们的文章按已发布处理、日期也被关上：宁可暂不发布，也不重复发布
+3. **恢复之前**，从升级后的库导出升级以来发布过的记录，以及仍结果未知的记录：记录 id、分类、日期、远端回执
+   （`remote_target` / `commit_sha` / `remote_published_at`）、本地回执（`local_path` / `local_stored_at`）和快照文章 id。在 compose
+   目录里新建一个空目录（例如 `rollback-export/`），把 [rollback/](./rollback/) 的四个脚本复制进去，在这个目录里运行（只读）：
+   - SQLite：`sqlite3 -readonly -bail ../data/rss-ai-news.db < rollback-export.sqlite.sql`
+   - PostgreSQL：`psql "<升级后的库 URL>" -X -v ON_ERROR_STOP=1 -f rollback-export.pg.sql`（只建一个临时视图）
+
+   得到 `rollback-list.txt`（给人看：每条记录一行，`export_kind` 为 `published` 或 `unresolved`，末列是快照文章 id）和
+   `rollback-data.sql`（第 7、8 步读它）。两份文件随 handoff 一起保存。"升级以来"从 `_sqlx_migrations` 里本次升级的第一条迁移
+   （版本 ≥ 8）的 `installed_on` 往前留一天余量：SQLite 的 `installed_on` 是秒级的 `YYYY-MM-DD HH:MM:SS`（UTC），程序写的时间是
+   RFC 3339（`…T…Z`），脚本两边都经 `datetime()` 规范化后再比较；PostgreSQL 的 `installed_on` 取数据库时钟，余量也覆盖它与程序
+   主机时钟的偏差。余量多导出的、升级前就已发布的记录在第 7 步什么都不改
+4. 把备份恢复到**新的空库或空目录**，校验后再切换；不要覆盖升级后的库，它留作对照：
+   - PostgreSQL：
+     ```sh
+     createdb -T template0 rss_ai_news_restored
+     pg_restore --exit-on-error --single-transaction --dbname "<恢复库 URL>" rss-ai-news-pre-<version>.dump
+     psql "<恢复库 URL>" -c "SELECT version, success FROM _sqlx_migrations ORDER BY version"   # 只有 1–7，全为 t
+     psql "<恢复库 URL>" -c "SELECT to_regclass('ai_fresh_share_state')"                       # 空：0009 的表不在
+     psql "<恢复库 URL>" -c "SELECT id, category_key, report_date, state FROM publish_records ORDER BY id DESC LIMIT 5"
+     ```
+     最后一条应是升级前的最后几条记录。**不要**用 `pg_restore --clean` 恢复进升级后的库：`--clean` 只删除备份里有的对象，0009 新建的
+     `ai_fresh_share_state` 会留下，账本却退回 0007，下次升级在 0009 失败（PostgreSQL 16 实测：
+     `relation "ai_fresh_share_state" already exists`）
+   - SQLite：把**整个备份集**（库文件，以及备份时一并复制的 `-wal` / `-shm`）放进一个空目录，不要放到当前库的 `-wal` / `-shm`
+     旁边（库文件配上不属于它的 WAL 可能损坏库，见 [SQLite: mispaired](https://www.sqlite.org/howtocorrupt.html#mispaired)）：
+     ```sh
+     mkdir data-restored
+     cp -p backup-pre-<version>/rss-ai-news.db* data-restored/
+     sqlite3 data-restored/rss-ai-news.db "PRAGMA integrity_check"                               # 必须是 ok
+     sqlite3 data-restored/rss-ai-news.db "SELECT version, success FROM _sqlx_migrations ORDER BY version"   # 只有 1–7
+     ```
+   - 再确认恢复出的库还能重新升级：复制一份（PostgreSQL `createdb -T rss_ai_news_restored rss_ai_news_reupgrade_check`；SQLite
+     复制目录），用**升级后**的镜像对副本跑 `migrate run`（应 exit 0），然后删掉副本
+5. 切换：PostgreSQL 把 `DATABASE_URL` 改到恢复出的库；SQLite 换掉 compose 挂载的整个 `./data`：
+   `mv data data-upgraded && mv data-restored data`，升级后的库文件连同它的 `-wal` / `-shm` 一起留在 `data-upgraded`。`data/` 里
+   若还有别的文件，单独搬过去，或改 `[database].sqlite_path` 指向恢复出的目录。容器以 uid 10001 运行，复制时保留属主（`cp -p`）
+6. 把 `.env` / compose 改回旧版本，`docker compose -f docker-compose.scheduler.yml config --images` 确认显示的是旧镜像，再用旧镜像
+   跑 `migrate check`（应 exit 0）
+7. **启动任何旧版 writer 之前**，在恢复出的库上运行标记脚本（在 `rollback-data.sql` 所在目录）：
+   - SQLite：`sqlite3 -bail ../data/rss-ai-news.db < rollback-mark.sqlite.sql`
+   - PostgreSQL：`psql "<恢复库 URL>" -X -v ON_ERROR_STOP=1 -f rollback-mark.pg.sql`
+
+   脚本在一个事务里：
+   - 把导出的文章（同一 id 且同一 `content_hash`，或同一 `canonical_link`）中仍为 `persisted` / `ai_pending` / `ai_done` /
+     `ready_for_publish` / `publish_skipped` 的改为 `published`；`published` / `retired` 不动。只按 id 不行：恢复后 id 会被重新分配，
+     同一个 id 可能已是另一篇文章
+   - 把导出的报告日期"关上"：同一幂等键、尚未完成的记录改为 `failed`（`last_error_kind = rolled_back_published`）；库里没有的，
+     在其规则版本也在库里时按同一幂等键补一条 `failed` 记录。旧版对这些日期再跑 `publish --date` 报
+     `publish record is in conflicting state: failed`（exit 1），`publish-all` 跳过该分类，都不会重发或覆盖报告
+   - 输出 `articles marked published` / `records closed` / `closing records added` 的计数，以及两类遗留：
+     `article not in this database`（升级之后才首次抓到的文章，备份里没有）和 `report date not closed`（该日期的规则版本是新版本
+     建的，旧版会算出另一个幂等键）
+
+   可以重复执行，第二遍的计数都是 0
+8. 第 7 步列出 `article not in this database` 时：scheduler 仍停着，用旧镜像只跑一次 `ingest`（不要 `run` / `publish`），旧版会
+   重新抓到这些文章；然后在同一目录再运行一遍第 7 步的脚本，它按 `canonical_link` 把它们标为已发布。之后仍列出的，是源里已经
+   没有或抓取失败的文章：旧版以后若再抓到它们，可能把它们选进日报，这是回滚的剩余风险，记进 handoff。
+
+   第 7 步列出 `report date not closed` 时：旧版不得为这些日期发布。不要手工 `publish --date <日期>`（也不要 `--force`）；若其中
+   有今天（按 `target_timezone`），等这一天过去再启动 scheduler，或当天先注释掉 crontab 里的推送行
+9. 启动旧镜像（`docker compose ... up -d`），再恢复宿主 cron。`doctor --deep` 会对第 7、8 步标记的文章报 I5
+   （`articles.published => successful publish record`）：它们的发布记录在导出清单里，不在这个库里。这是回滚的预期结果，不要
+   "修复"
+10. 写 handoff：回滚原因与时间、`rollback-list.txt`、第 7、8 步的输出，以及仍未处理的遗留项
 
 ## 相关文档
 
