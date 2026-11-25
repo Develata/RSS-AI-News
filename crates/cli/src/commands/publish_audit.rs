@@ -86,7 +86,21 @@ pub struct AuditEntry {
     /// R9 Q10: the candidate lookup failed: `candidate_seen` = null is not
     /// "not seen".
     pub candidate_unknown: bool,
+    /// R10-4: `seen`, `not_seen` or `unknown` (the lookup did not complete:
+    /// it failed, or the head or the target could not be read); null for a
+    /// record without candidates.
+    pub candidate_status: Option<&'static str>,
     pub evidence_errors: Vec<String>,
+}
+
+/// R10-4: what the JSON says about a record's candidates.
+fn candidate_status(has_candidates: bool, seen: bool, unknown: bool) -> Option<&'static str> {
+    match (has_candidates, seen, unknown) {
+        (false, _, _) => None,
+        (true, true, _) => Some("seen"),
+        (true, false, true) => Some("unknown"),
+        (true, false, false) => Some("not_seen"),
+    }
 }
 
 fn rfc3339(at: Option<time::OffsetDateTime>) -> Option<String> {
@@ -101,6 +115,11 @@ impl From<AuditRecord> for AuditEntry {
             "recorded"
         };
         let evidence = record.evidence;
+        let candidate_status = candidate_status(
+            !record.candidates.is_empty(),
+            evidence.candidate_seen.is_some(),
+            evidence.candidate_unknown,
+        );
         Self {
             publish_record_id: record.id,
             category: record.category_key,
@@ -154,6 +173,7 @@ impl From<AuditRecord> for AuditEntry {
                 blob_sha: seen.blob_sha,
                 at_head: seen.at_head,
             }),
+            candidate_status,
             candidate_unknown: evidence.candidate_unknown,
             evidence_errors: evidence.errors,
         }
@@ -515,6 +535,7 @@ mod tests {
         let json = serde_json::to_value(&entry).unwrap();
         assert_eq!(json["paths"][0]["entry"], "unknown");
         assert_eq!(json["candidate_unknown"], true);
+        assert_eq!(json["candidate_status"], "unknown");
         let mut pretty = Vec::new();
         render_record(&mut pretty, &entry).unwrap();
         let pretty = String::from_utf8(pretty).unwrap();

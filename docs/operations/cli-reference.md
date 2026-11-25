@@ -84,7 +84,7 @@ migration 0011 从 v0.10.4 遗留数据隔离的记录（"legacy"，没有记录
   该提交上，每一项标出目的地、路径与提交：当前渲染路径与记录的路径各自的树条目（`file` 及其 blob、`absent`、`symlink`、`submodule`、
   `directory`；读取失败为 `unknown`，pretty 显示 `unknown (could not check)`，不显示为 `absent`）、有候选的行该文件是否属于候选、
   两条路径各自至多 10 个提交（sha、日期、提交信息首行），以及候选在何处被看到（HEAD 或某个提交；查找失败时 `candidate seen: unknown`，
-  JSON `candidate_unknown = true`）。证据错误按记录显示（例如未配置 GitHub），不影响退出码。pretty 与 JSON（`summary.records[]`）两种输出
+  JSON `candidate_unknown = true`、`candidate_status = "unknown"`；有候选的记录在查找完成之前一律为 unknown——HEAD 或目标读不到、查找从未运行时也是，R10-4；查找完成后为 `seen` / `not_seen`，无候选的记录为 null）。证据错误按记录显示（例如未配置 GitHub），不影响退出码。pretty 与 JSON（`summary.records[]`）两种输出
 - `--path <P>`：远端最终路径（含 `github_path_prefix`），必须是规范的仓库路径：没有空段、`.`、`..`，没有首尾 `/`（R9 Q2；
   `out//day.md` 这样的拼写在读取任何东西之前即被拒绝）
 - `--found <ID> [--commit <SHA>]`（有候选的记录，即有记录的写入）：只在该记录**记录的**目标与路径 P 上确认（`--path` 只能省略或

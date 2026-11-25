@@ -102,8 +102,11 @@ pub struct AuditEvidence {
     /// authorisation. `None` = not seen, not looked for, or (with
     /// `candidate_unknown`) could not be checked.
     pub candidate_seen: Option<CandidateSighting>,
-    /// R9 Q10: the candidate lookup failed (its error is in `errors`): not
-    /// seen is not known.
+    /// R9 Q10 / R10-4: a record with candidates whose candidate lookup did
+    /// not complete — it failed, or it never ran because the head or the
+    /// target could not be read (the reason is in `errors`): not seen is not
+    /// known. It starts `true` for such a record and becomes `false` only
+    /// once the lookup completed.
     pub candidate_unknown: bool,
     pub errors: Vec<String>,
 }
@@ -963,7 +966,12 @@ impl PublishFlow {
             .cloned()
             .unwrap_or_else(|| self.ctx.template.path_template.clone());
         let relative = render_relative_path(&template, &record.category_key, &record.report_date);
-        let mut evidence = AuditEvidence::default();
+        let candidates = record.unverified_candidates();
+        // R10-4: unknown until the lookup completes.
+        let mut evidence = AuditEvidence {
+            candidate_unknown: !candidates.is_empty(),
+            ..AuditEvidence::default()
+        };
         let target = match self.destination_of(&record) {
             Ok(target) => Some(target),
             Err(refusal) => {
@@ -981,7 +989,6 @@ impl PublishFlow {
                 None
             }
         };
-        let candidates = record.unverified_candidates();
         let since = match &record.unverified_write_path {
             Some(_) => record
                 .unverified_write_authorized_at
@@ -1030,9 +1037,11 @@ impl PublishFlow {
                             ))
                             .await
                         {
-                            Ok(seen) => evidence.candidate_seen = seen,
+                            Ok(seen) => {
+                                evidence.candidate_seen = seen;
+                                evidence.candidate_unknown = false;
+                            }
                             Err(error) => {
-                                evidence.candidate_unknown = true;
                                 evidence
                                     .errors
                                     .push(format!("candidates: {}", error.display_user()));
@@ -1234,7 +1243,7 @@ fn evidence_summary(audited: &AuditRecord, record: &FailedUnknownRecord) -> Stri
         .collect::<Vec<_>>();
     let seen = match (&evidence.candidate_seen, evidence.candidate_unknown) {
         (Some(seen), _) => format!("candidate seen at commit {}", seen.commit),
-        (None, true) => "candidate lookup failed".to_string(),
+        (None, true) => "candidate unknown (not checked)".to_string(),
         (None, false) if audited.candidates.is_empty() => "no candidates (legacy)".to_string(),
         (None, false) => "no candidate seen".to_string(),
     };

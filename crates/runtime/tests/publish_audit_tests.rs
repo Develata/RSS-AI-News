@@ -1418,3 +1418,64 @@ async fn settle_finds_a_match_in_the_second_of_eleven_history_commits() {
     assert_eq!(row(&pool, id).await.0, "published_remote");
     assert_eq!(commit.as_deref(), Some(LONG_HISTORY[1]));
 }
+
+/// R10-4 (F4 c): the HEAD read fails (503), so no candidate was looked for.
+/// A record with candidates shows its candidate status as unknown, not "not
+/// seen", in the evidence and in the summary its decision keeps; so does a
+/// run with no remote target at all.
+#[tokio::test]
+async fn a_candidate_not_looked_for_is_unknown() {
+    let (_dir, pool) = make_test_pool().await;
+    let id = failed_unknown(&pool, Some((CURRENT_PATH, CANDIDATE))).await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(503).set_body_json(serde_json::json!({"message": "x"})))
+        .mount(&server)
+        .await;
+    let with_target = flow(&pool, Some(github(&server)));
+
+    let records = with_target.audit(None, &HashMap::new()).await.unwrap();
+    assert_eq!(records[0].evidence.head_commit, None);
+    assert_eq!(records[0].evidence.candidate_seen, None);
+    assert!(records[0].evidence.candidate_unknown, "HEAD not read");
+
+    let outcome = with_target
+        .audit_confirm(
+            &AuditRequest {
+                id,
+                category_key: None,
+                action: AuditAction::Absent,
+            },
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, AuditConfirm::Confirmed(_)), "{outcome:?}");
+    let note = last_error(&pool, id).await.unwrap_or_default();
+    assert!(note.contains("candidate unknown"), "{note}");
+    assert!(!note.contains("no candidate seen"), "{note}");
+
+    let (_dir, pool) = make_test_pool().await;
+    failed_unknown(&pool, Some((CURRENT_PATH, CANDIDATE))).await;
+    let records = flow(&pool, None)
+        .audit(None, &HashMap::new())
+        .await
+        .unwrap();
+    assert!(records[0].evidence.candidate_unknown, "no target");
+
+    // The lookup completed and saw nothing: "not seen", known.
+    let (_dir, pool) = make_test_pool().await;
+    failed_unknown(&pool, Some((CURRENT_PATH, CANDIDATE))).await;
+    let server = MockServer::start().await;
+    mount_repo(&server, "owner/repo", "main", HEAD, None, &[(HEAD, &[])]).await;
+    mount_history(&server, "owner/repo", CURRENT_PATH, &[]).await;
+    let records = flow(&pool, Some(github(&server)))
+        .audit(None, &HashMap::new())
+        .await
+        .unwrap();
+    assert_eq!(records[0].evidence.candidate_seen, None);
+    assert!(
+        !records[0].evidence.candidate_unknown,
+        "looked for, not seen"
+    );
+}
