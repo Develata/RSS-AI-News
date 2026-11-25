@@ -3087,6 +3087,7 @@ dependencies = [
  "http",
  "http-body-util",
  "httpdate",
+ "libc",
  "octocrab",
  "rss-ai-news-domain",
  "secrecy",

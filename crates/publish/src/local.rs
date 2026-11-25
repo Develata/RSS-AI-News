@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use rss_ai_news_domain::dto::publish::RenderedReport;
 use tokio::fs;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::error::PublishError;
 use crate::github::git_blob_sha;
@@ -93,13 +93,19 @@ impl PublishTarget for LocalFsTarget {
             )));
         }
         let dest = dir.join(file_name);
-        if fs::symlink_metadata(temp).await.is_err() {
-            let outcome = in_place_or_missing(temp, &dest).await?;
-            if matches!(outcome, StagedRename::AlreadyInPlace) {
-                // An earlier rename whose directory sync failed: synced now.
-                sync_dir(dir).await?;
+        match fs::symlink_metadata(temp).await {
+            Ok(_) => {}
+            // R10-2: only "not found" means the temp file is gone; any other
+            // failure to look is an error (the caller keeps the mark).
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let outcome = in_place_or_missing(temp, &dest).await?;
+                if matches!(outcome, StagedRename::AlreadyInPlace) {
+                    // An earlier rename whose directory sync failed: synced now.
+                    sync_dir(dir).await?;
+                }
+                return Ok(outcome);
             }
-            return Ok(outcome);
+            Err(error) => return Err(error.into()),
         }
         commit_temp(temp, &dest, dir).await?;
         Ok(StagedRename::Renamed)
@@ -314,10 +320,13 @@ fn next_content_temp_name(content_sha: &str) -> String {
     )
 }
 
-/// R9 Q5: the temp file is gone. `AlreadyInPlace` only when `dest` holds the
-/// content the temp file's name names; otherwise `Missing` (the rename may
-/// not have happened: a directory entry lost to a crash, an outside
-/// deletion).
+/// R9 Q5: the temp file is gone. `AlreadyInPlace` only when `dest` is a
+/// regular file holding the content the temp file's name names; its data is
+/// then synced (R10-2: it may have been written there without a sync, e.g.
+/// by `rebuild-report --output`) before the caller syncs the directory and
+/// clears the mark. Otherwise `Missing` (the rename may not have happened:
+/// a directory entry lost to a crash, an outside deletion; or something
+/// other than a regular file is there).
 async fn in_place_or_missing(temp: &Path, dest: &Path) -> Result<StagedRename, PublishError> {
     let Some(expected) = temp
         .file_name()
@@ -326,12 +335,40 @@ async fn in_place_or_missing(temp: &Path, dest: &Path) -> Result<StagedRename, P
     else {
         return Ok(StagedRename::Missing);
     };
-    match fs::read(dest).await {
-        Ok(content) if git_blob_sha(&content) == expected => Ok(StagedRename::AlreadyInPlace),
-        Ok(_) => Ok(StagedRename::Missing),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(StagedRename::Missing),
-        Err(error) => Err(error.into()),
+    let Some(mut file) = open_regular_file(dest).await? else {
+        return Ok(StagedRename::Missing);
+    };
+    let mut content = Vec::new();
+    file.read_to_end(&mut content).await?;
+    if git_blob_sha(&content) != expected {
+        return Ok(StagedRename::Missing);
     }
+    file.sync_all().await?;
+    Ok(StagedRename::AlreadyInPlace)
+}
+
+/// R10-2: opens `path` for reading only if it is a regular file, without
+/// ever waiting on a FIFO or a device: opened with `O_NONBLOCK` (never
+/// created), then the opened descriptor's own metadata decides. `None` =
+/// nothing there, or not a regular file.
+async fn open_regular_file(path: &Path) -> Result<Option<fs::File>, PublishError> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let file = match options.open(path).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        // A socket cannot be opened at all: not a regular file either.
+        Err(error) => match fs::metadata(path).await {
+            Ok(metadata) if !metadata.is_file() => return Ok(None),
+            _ => return Err(error.into()),
+        },
+    };
+    if !file.metadata().await?.is_file() {
+        return Ok(None);
+    }
+    Ok(Some(file))
 }
 
 /// Permissions of the file `dest` currently names (following a link, as the

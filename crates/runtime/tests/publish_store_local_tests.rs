@@ -863,3 +863,143 @@ async fn pending_renames_beyond_one_pass_are_counted() {
     assert_eq!(counted.len(), 1, "{counted:?}");
     assert!(counted[0].contains("\"not_processed\":2"), "{}", counted[0]);
 }
+
+/// R10-2: a committed local store whose rename is pending, made old enough
+/// for the maintenance pass: `local_path` / `local_pending_rename` as given.
+async fn old_pending_rename(pool: &SqlitePool, local_path: &Path, temp: &Path, age_s: i64) -> i64 {
+    let id = seed_rendered_publish_record(pool, None, fixed_time()).await;
+    sqlx::query(
+        "UPDATE publish_records SET state = 'published_local', local_path = ?, \
+         local_pending_rename = ?, local_stored_at = ? WHERE id = ?",
+    )
+    .bind(local_path.to_string_lossy().into_owned())
+    .bind(temp.to_string_lossy().into_owned())
+    .bind(OffsetDateTime::now_utc() - time::Duration::seconds(age_s))
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+async fn event_count(pool: &SqlitePool, kind: &str, id: i64) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM run_events WHERE event_kind = ? AND target_id = ?")
+        .bind(kind)
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Opens the FIFO at `path` for writing on another thread when dropped, so a
+/// reader blocked on it (the behaviour under test failing) gets its EOF and
+/// the test can end; nobody reads it otherwise, and the thread is left.
+struct FifoWriterOnDrop(std::path::PathBuf);
+
+impl Drop for FifoWriterOnDrop {
+    fn drop(&mut self) {
+        let path = self.0.clone();
+        std::thread::spawn(move || drop(std::fs::OpenOptions::new().write(true).open(path)));
+    }
+}
+
+/// R10-2, review BLOCKER 4: something other than a regular file at P, the
+/// temp file gone: a FIFO nobody writes (opening it to read would wait for
+/// a writer forever, at every publish entry), a FIFO a writer holds open
+/// (reading it would wait for data), a socket. The pass returns, keeps each
+/// mark with `publish_local_file_missing`, and still renames the next
+/// record into place.
+#[cfg(unix)]
+#[tokio::test]
+async fn special_files_at_the_report_path_do_not_hang_the_maintenance() {
+    let (_dir, pool) = make_test_pool().await;
+    let output_dir = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(output_dir.path()).unwrap();
+    let mkfifo = |path: &Path| {
+        let made = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+    };
+    let alone = dir.join("alone.md");
+    mkfifo(&alone);
+    let _alone_writer = FifoWriterOnDrop(alone.clone());
+    let held = dir.join("held.md");
+    mkfifo(&held);
+    let _held_open = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&held)
+        .unwrap();
+    let socket = dir.join("socket.md");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let gone = |name: &str| {
+        dir.join(format!(
+            ".rss-ai-news.{}.{name}.0.0.tmp",
+            rss_ai_news_publish::git_blob_sha(b"committed")
+        ))
+    };
+    let mut special = Vec::new();
+    for (n, path) in [&alone, &held, &socket].into_iter().enumerate() {
+        let age = 3600 - i64::try_from(n).unwrap() * 60;
+        special.push(old_pending_rename(&pool, path, &gone(&n.to_string()), age).await);
+    }
+    let temp = dir.join(".rss-ai-news.next.0.0.0.tmp");
+    std::fs::write(&temp, "next report").unwrap();
+    let dest = dir.join("next.md");
+    let next = old_pending_rename(&pool, &dest, &temp, 1800).await;
+    let flow = short_lease_flow(
+        pool.clone(),
+        Arc::new(LocalFsTarget::new(output_dir.path().to_path_buf())),
+    );
+
+    let ran = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        flow.store_local(store_opts(fixed_time())),
+    )
+    .await;
+
+    assert!(ran.is_ok(), "the maintenance pass hung on a special file");
+    for id in special {
+        assert!(pending_rename(&pool, id).await.is_some(), "{id}: mark kept");
+        assert_eq!(
+            event_count(&pool, "publish_local_file_missing", id).await,
+            1,
+            "{id}"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "next report");
+    assert_eq!(pending_rename(&pool, next).await, None);
+}
+
+/// R10-2: a temp file whose metadata cannot be read for another reason than
+/// "not found" (here its name is too long for the file system) is not
+/// "gone": even with the committed report at P, the mark is kept and the
+/// failure reported.
+#[tokio::test]
+async fn a_temp_that_cannot_be_checked_keeps_its_mark() {
+    let (_dir, pool) = make_test_pool().await;
+    let output_dir = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(output_dir.path()).unwrap();
+    let dest = dir.join("report.md");
+    std::fs::write(&dest, "committed").unwrap();
+    let temp = dir.join(format!(
+        ".rss-ai-news.{}.{}.0.0.tmp",
+        rss_ai_news_publish::git_blob_sha(b"committed"),
+        "0".repeat(300)
+    ));
+    let id = old_pending_rename(&pool, &dest, &temp, 3600).await;
+    let flow = short_lease_flow(
+        pool.clone(),
+        Arc::new(LocalFsTarget::new(output_dir.path().to_path_buf())),
+    );
+
+    flow.store_local(store_opts(fixed_time())).await;
+
+    assert!(pending_rename(&pool, id).await.is_some(), "mark kept");
+    assert_eq!(
+        event_count(&pool, "publish_local_rename_pending", id).await,
+        1
+    );
+}

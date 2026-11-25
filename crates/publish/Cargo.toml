@@ -27,6 +27,11 @@ thiserror.workspace = true
 tracing.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util"] }
 
+[target.'cfg(unix)'.dependencies]
+# O_NONBLOCK, to open a report path that may be a FIFO without waiting for a
+# writer (R10-2); same version already in the lockfile.
+libc = "0.2"
+
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
