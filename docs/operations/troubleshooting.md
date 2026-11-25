@@ -218,11 +218,30 @@ WHERE target_kind = 'article' AND target_id = ?;
       - 报告不在：`publish-audit --absent <ID>`，记录转为 `failed` / `remote_write_absent`，文章回到选稿池；带标记的 `stored_local`
         记录也由此成为终态，不会再被发送。
 
-   `--absent` 的记录报告日期是**今天**，或是**昨天**而文章已接近选稿窗口下沿时，**确认后立即补发**：
-   `rss-ai-news --config-dir /app/configs --category <K> publish --date <D> --force`。这一天的幂等键已是终态（`failed`），普通
-   `publish` 报 conflict、`publish-all` 跳过该分类；`--force` 新建一条 render 记录，并按此刻的窗口选稿，被释放的文章才不会在等下一份
-   日报时掉出窗口。窗口是从运行时刻往前 `candidate_window_hours`（默认 48）小时：更早的文章不会被选中，确有需要时临时调大
-   `candidate_window_hours` 再补发。补发后核对报告里实际收入的文章。
+   `--absent` 的记录报告日期是**今天**，或是**昨天**而文章已接近选稿窗口下沿时，先查这个分类、这一天还有没有已发布、已确认
+   找到或仍未决的记录（DR-R9-6）：
+   ```sql
+   SELECT id, state, idempotency_key FROM publish_records
+   WHERE category_key = '<K>' AND report_date = '<D>'
+     AND (state IN ('published_local', 'published_remote') OR last_error_kind = 'remote_write_unverified')
+   ORDER BY id;
+   ```
+   - 查得到：**不要** `--force` 这一天。`--force` 按此刻的候选池重建这一天的报告、写到同一路径，覆盖已发布（或可能已落地）的
+     那份：被 `--found` 确认的文章已是已发布，不会再入选，于是从当天的报告里消失（dry run #3，证明里实测复现）。被释放的文章留给
+     之后的日报；若它们会在那之前掉出窗口，临时调大 `candidate_window_hours`，那次运行之后核对它们确实入报。
+   - 查不到：**确认后立即补发**：`rss-ai-news --config-dir /app/configs --category <K> publish --date <D> --force`。这一天的幂等键
+     已是终态（`failed`），普通 `publish` 报 conflict、`publish-all` 跳过该分类；`--force` 新建一条 render 记录，并按此刻的窗口选稿，
+     被释放的文章才不会在等下一份日报时掉出窗口。窗口是从运行时刻往前 `candidate_window_hours`（默认 48）小时：更早的文章不会被
+     选中，确有需要时临时调大 `candidate_window_hours` 再补发。
+
+   两种情况都比较完整的文章 id 集合：`--absent` 释放的文章（`<ID>` 是那条记录）与之后收入它们的记录：
+   ```sql
+   SELECT article_id FROM publish_items WHERE publish_record_id = <ID>;
+   SELECT i.article_id FROM publish_items i JOIN publish_records p ON p.id = i.publish_record_id
+   WHERE p.category_key = '<K>' AND p.report_date = '<D 或之后的日期>' AND p.id > <ID>
+     AND p.state IN ('published_local', 'published_remote');
+   ```
+   第一条里当时仍为 `ready_for_publish` 的每一篇，都应出现在第二条里（掉出窗口的除外，记进 handoff）。
 
    优先处理两类记录：文章仍在选稿窗口内的；**或**与待发快照重叠的——即使文章已出窗，它也挡着那份快照（以及快照里的新稿）。
    后者用这条只读查询列出（两方言通用）：

@@ -178,8 +178,10 @@ docker run --rm --env-file .env \
    该路径的历史中；legacy 记录的报告在另一仓库或分支时用 `--found <ID> --target <owner/repo:branch> --path <P> [--commit <SHA>]`
    （`--target` 需 `--found` 与 `--path`，`--commit` 为 40 位十六进制、需 `--target`）。自动核对从不释放文章，未确认的记录
    （failed-unknown，以及带标记、lease 已过期的 `stored_local`）会一直占住其文章，与之重叠的快照也停在发送前等待；
-   `--absent` 让它们成为终态。优先处理文章仍在窗口内或与待发快照重叠的记录。对今天（或接近窗口下沿的昨天）的记录 `--absent` 后，立即
-   `rss-ai-news --config-dir /app/configs --category <K> publish --date <D> --force` 补发（按此刻的 `candidate_window_hours` 选稿）。
+   `--absent` 让它们成为终态。优先处理文章仍在窗口内或与待发快照重叠的记录。对今天（或接近窗口下沿的昨天）的记录 `--absent` 后，
+   先按第 8 步的查询确认这个分类、这一天没有已发布、已确认找到或仍未决的记录，才立即
+   `rss-ai-news --config-dir /app/configs --category <K> publish --date <D> --force` 补发（按此刻的 `candidate_window_hours` 选稿）；
+   查得到时不要 `--force`（会覆盖当天已发布的报告），释放的文章留给之后的日报，并按第 8 步比较文章 id 集合（DR-R9-6）。
    之后按第 8 步的查询决定是否跑 `backfill --target ai --repair-publish-skipped`（按分类）与
    `backfill --target extract --include-legacy-discovered`（它同时重置窗内 `failed` 条目，用 `--category` / `--date-from` 限定）。
 7. **启动第 1 步核对过的镜像**：`docker compose -f docker-compose.scheduler.yml up -d`，再按需恢复宿主 cron。
