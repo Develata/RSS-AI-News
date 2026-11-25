@@ -273,16 +273,24 @@ WHERE target_kind = 'article' AND target_id = ?;
 2. 仍用**升级后**的镜像处理结果未知的记录：先 `publish-audit` 列表，再逐条 `--found <ID>` / `--absent <ID>`（同升级第 8 步）。
    确认不了的会在下一步以 `unresolved` 导出，它们的文章按已发布处理、日期也被关上：宁可暂不发布，也不重复发布
 3. **恢复之前**，从升级后的库导出升级以来发布过的记录，以及仍结果未知的记录：记录 id、分类、日期、远端回执
-   （`remote_target` / `commit_sha` / `remote_published_at`）、本地回执（`local_path` / `local_stored_at`）和快照文章 id。在 compose
-   目录里新建一个空目录（例如 `rollback-export/`），把 [rollback/](./rollback/) 的四个脚本复制进去，在这个目录里运行（只读）：
+   （`remote_target` / `commit_sha` / `remote_published_at`）、本地回执（`local_path` / `local_stored_at`）、未决写入的证据
+   （`unverified_write_path` / `unverified_write_blob_shas` / `unverified_write_authorized_at`）和快照文章 id。在 compose
+   目录里新建一个空目录（例如 `rollback-export/`），把 [rollback/](./rollback/) 的四个 SQL 脚本复制进去，在这个目录里运行（只读）：
    - SQLite：`sqlite3 -readonly -bail ../data/rss-ai-news.db < rollback-export.sqlite.sql`
-   - PostgreSQL：`psql "<升级后的库 URL>" -X -v ON_ERROR_STOP=1 -f rollback-export.pg.sql`（只建一个临时视图）
+   - PostgreSQL：`psql "<升级后的库 URL>" -X -v ON_ERROR_STOP=1 -f rollback-export.pg.sql`（只建临时视图）
 
    得到 `rollback-list.txt`（给人看：每条记录一行，`export_kind` 为 `published` 或 `unresolved`，末列是快照文章 id）和
-   `rollback-data.sql`（第 7、8 步读它）。两份文件随 handoff 一起保存。`local_pending_rename` 非空的本地记录已经提交、报告却还在
-   那个临时文件里，没有改名到 `local_path`（新版本下一次 publish 的维护步骤才会改名）：清单里没有更晚的记录写过同一 `local_path`
-   时，现在手工 `mv <local_pending_rename> <local_path>`，否则删掉临时文件。恢复出的 v0.10.x 库没有 0008–0011 加的列
-   （`local_pending_rename`、`unverified_write_*` 等），这些信息此后只在导出清单里。"升级以来"从 `_sqlx_migrations` 里本次升级的第一条迁移
+   `rollback-data.sql`（第 7、8 步读它），以及本地文件的处置清单 `rollback-files.txt` 与脚本 `rollback-files.sh`（DR-R9-4）。
+   处置清单列出**每一条** `local_pending_rename` 非空的记录，不论状态——本地已经提交、报告却还在临时文件里，没有改名到
+   `local_path`（新版本下一次 publish 的维护步骤才会改名）——并按升级后库里**全部**记录判断同一 `local_path` 上有没有更晚的
+   本地提交：最新的那份改名到位，被取代的临时文件删除，与新版本维护的规则相同；不要凭 `rollback-list.txt` 手工 `mv`，那份清单不含
+   未发布的本地提交。脚本里是容器内的路径（临时文件是 `/app/output/...` 的绝对路径，`local_path` 按配置可能是相对 `/app` 的
+   `output/...`），所以在同一容器挂载里执行，不要在宿主上原样执行（仍用升级后的镜像，scheduler 停着）：
+   ```sh
+   docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T --entrypoint /bin/sh rss-ai-news-scheduler -s < rollback-files.sh
+   ```
+   清单为空时跳过。所有文件随 handoff 一起保存。恢复出的 v0.10.x 库没有 0008–0011 加的列（`local_pending_rename`、
+   `unverified_write_*` 等），这些信息此后只在导出清单里。"升级以来"从 `_sqlx_migrations` 里本次升级的第一条迁移
    （版本 ≥ 8）的 `installed_on` 往前留一天余量：SQLite 的 `installed_on` 是秒级的 `YYYY-MM-DD HH:MM:SS`（UTC），程序写的时间是
    RFC 3339（`…T…Z`），脚本两边都经 `datetime()` 规范化后再比较；PostgreSQL 的 `installed_on` 取数据库时钟，余量也覆盖它与程序
    主机时钟的偏差。余量多导出的、升级前就已发布的记录在第 7 步什么都不改
