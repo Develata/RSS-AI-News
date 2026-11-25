@@ -147,6 +147,8 @@ pub enum Command {
     PublishAll(PublishArgs),
     /// 列出结果未知（failed-unknown）的发布记录及远端只读证据；--found / --absent 由运维确认其结果
     PublishAudit(PublishAuditArgs),
+    /// 只运行发布 maintenance：回收过期 lease、终结耗尽的记录、完成待改名的本地报告；之后仍有待改名记录（不论多久之前提交）即 exit 1 并逐条列出
+    PublishMaintenance,
     /// 健康检查：配置、数据库、外部依赖；--deep 额外校验数据不变量
     Doctor(DoctorArgs),
     /// 离线重放已留档的 feed / HTML / AI 原始输入
@@ -178,6 +180,7 @@ impl Command {
             Self::Publish(_) => "publish",
             Self::PublishAll(_) => "publish-all",
             Self::PublishAudit(_) => "publish-audit",
+            Self::PublishMaintenance => "publish-maintenance",
             Self::Doctor(_) => "doctor",
             Self::Replay(_) => "replay",
             Self::Backfill(_) => "backfill",
@@ -212,6 +215,7 @@ impl Command {
             | Self::Publish(_)
             | Self::PublishAll(_)
             | Self::PublishAudit(_)
+            | Self::PublishMaintenance
             | Self::Backfill(_)
             | Self::Run(_)
             | Self::DecisionRun(_) => false,

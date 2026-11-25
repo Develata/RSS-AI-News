@@ -22,7 +22,7 @@
 > **`--max-batches`** 不是全局 flag。仅 `ingest` / `ai-run` / `run` 三个子命令本地暴露
 > （F7-1 修复，详见 args.rs 注释）。
 
-## 子命令一览（15 个）
+## 子命令一览（16 个）
 
 | 子命令 | 一句话 | 详见 |
 |---|---|---|
@@ -31,6 +31,7 @@
 | `publish [flags]` | 单分类发布（5 阶段） | [../acceptance-cases/pipelines/04-publish-local-and-github.md](../acceptance-cases/pipelines/04-publish-local-and-github.md) |
 | `publish-all [flags]` | 全分类发布 | 同上 |
 | `publish-audit [--found <ID> [--path <P>] [--target <O/R:B>] [--commit <SHA>] \| --absent <ID>]` | 列出结果未知的发布记录及远端证据；运维确认其结果 | 同上；[ADR 0012 §3](../adr/0012-per-stage-publish-budget-and-snapshot-ownership.md) |
+| `publish-maintenance` | 只运行发布 maintenance（回收 lease、终结耗尽的记录、完成待改名的本地报告）；仍有待改名记录即 exit 1 | 同上 |
 | `run [flags]` | ingest + ai-run + publish-all 一次跑完 | 同各能力章 |
 | `decision-run [flags]` | typed-decision 影子运行（不在 `run` 中，另配调度） | [../acceptance-cases/commands/decision-run.md](../acceptance-cases/commands/decision-run.md) |
 | `doctor [--deep]` | 健康检查（含 deep 跨表不变量） | [../acceptance-cases/commands/doctor.md](../acceptance-cases/commands/doctor.md) |
@@ -111,6 +112,24 @@ migration 0011 从 v0.10.4 遗留数据隔离的记录（"legacy"，没有记录
   （否则 exit 2）。拒绝时什么都不写，exit 1，JSON `errors[]` 的 kind 为 `publish_audit_refused`；列出与确认成功 exit 0。每次确认写
   一个 `publish_settle` 事件（`confirmed_by = publish-audit`，带 `row_version`；找到时另带 `initialised_for` / `destination` / `path` /
   `commit_sha`）
+
+### `publish-maintenance`
+只运行发布 maintenance（R10-3，ADR 0012 §3 B2）：回收过期的发布 lease、把预算耗尽的记录终结、完成待改名的本地报告——与每个发布阶段
+入口的 maintenance 同一套改名、最终权限、fsync 与内容核对。没有自己的 flag，只接受全局 flag；不支持 `--dry-run`（exit 2）。按正常写入
+路径打开数据库（执行待应用的迁移、登记配置版本）；只处理本地文件，不访问 GitHub。
+- 只处理提交已超过一个发布 lease（`[lease].publish_duration_seconds`，默认 600 s）的待改名记录；更晚提交的留给它自己的运行。回滚时
+  先停掉所有写入者、等满一个 lease 再运行
+- 之后列出**所有**仍有 `local_pending_rename` 的记录（不论多久之前提交）：有任何一条即 exit 1，否则 exit 0；配置、迁移或存储错误
+  按常规退出码（78 / 1）。每条带 `reason`：
+  - `within_lease`：提交不到一个 lease，未处理（等一个 lease 后重跑）；
+  - `not_taken`：一次至多处理 500 条，本次未轮到（重跑）；
+  - `report_missing`：临时文件已不在、P 上不是提交的内容（或不是普通文件），附 `hint: rss-ai-news rebuild-report --publish-id <id>
+    --output <P>`（重建后重跑）；
+  - `failed`：改名、核对或清标记失败，附错误
+- pretty 输出：`Publish maintenance done: no pending local renames left.`，或 `Publish maintenance done: <n> pending local rename(s)
+  left:` 之后每条一行 `  record <id> <P> (<reason>): <说明>`，`report_missing` 另有一行 `    hint: rss-ai-news rebuild-report
+  --publish-id <id> --output <P>`。JSON：`summary.pending_renames_left[]`（`publish_record_id`、`local_path`、`temp_path`、`reason`、
+  `detail`、`hint`），每条另有一个 `errors[]` 项（kind `publish_local_rename_pending`）
 
 ### `doctor`
 - `--deep`：启用跨表不变量扫描（I1–I6 / I8 过期 running lease / I9 预算耗尽的可领取行）

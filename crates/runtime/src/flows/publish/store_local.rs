@@ -13,6 +13,7 @@ use time::{Duration, OffsetDateTime};
 
 use super::dto::{PublishStoreLocalOptions, PublishStoreLocalOutcome, PublishStoreLocalStatus};
 use super::{OwnershipGuard, PublishFlow, render_templates_from_ctx, rendered_timestamp};
+use crate::RuntimeError;
 use crate::events::RunEventEmitter;
 
 const PHASE: &str = "store_local";
@@ -21,6 +22,82 @@ const LOCAL_PATH_CONFLICT: &str = "local_path_conflict";
 /// R8 D2 / R9 Q8: most pending renames one maintenance pass takes; a
 /// failing one never stops the pass, and the rest are counted in an event.
 const PENDING_RENAME_LIMIT: u32 = 500;
+
+/// R10-3: why a pending local rename is still there after a maintenance
+/// pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenameLeftReason {
+    /// Committed less than one publish lease ago: its own run may still
+    /// rename it; the pass does not touch it.
+    WithinLease { lease_seconds: u64 },
+    /// Due, but not taken by this pass (at most 500 per pass).
+    NotTaken,
+    /// The temp file is gone and the path does not hold the committed report
+    /// (or is not a regular file).
+    ReportMissing,
+    /// The rename, its check, or clearing the mark failed (or the pass could
+    /// not list the pending renames).
+    Failed(String),
+}
+
+/// R10-3: one pending local rename left after
+/// [`PublishFlow::publish_maintenance`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRenameLeft {
+    pub publish_record_id: i64,
+    pub local_path: String,
+    pub temp_path: String,
+    pub reason: RenameLeftReason,
+}
+
+impl PendingRenameLeft {
+    /// `within_lease`, `not_taken`, `report_missing` or `failed`.
+    pub fn kind(&self) -> &'static str {
+        match self.reason {
+            RenameLeftReason::WithinLease { .. } => "within_lease",
+            RenameLeftReason::NotTaken => "not_taken",
+            RenameLeftReason::ReportMissing => "report_missing",
+            RenameLeftReason::Failed(_) => "failed",
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        match &self.reason {
+            RenameLeftReason::WithinLease { lease_seconds } => format!(
+                "committed less than one publish lease ({lease_seconds} s) ago; its own run may \
+                 still rename it: stop the writers, wait one lease and run again"
+            ),
+            RenameLeftReason::NotTaken => format!(
+                "not taken by this pass (at most {PENDING_RENAME_LIMIT} per pass): run again"
+            ),
+            RenameLeftReason::ReportMissing => format!(
+                "the temp file {} is gone and the path does not hold the committed report",
+                self.temp_path
+            ),
+            RenameLeftReason::Failed(error) => format!("not completed: {error}"),
+        }
+    }
+
+    /// The command that regenerates the report, where that is the remedy.
+    pub fn rebuild_hint(&self) -> Option<String> {
+        matches!(self.reason, RenameLeftReason::ReportMissing).then(|| {
+            format!(
+                "rss-ai-news rebuild-report --publish-id {} --output {}",
+                self.publish_record_id, self.local_path
+            )
+        })
+    }
+}
+
+/// R10-3: what one maintenance pass did with the pending local renames.
+pub(super) struct RenamePass {
+    /// Stores committed at or before it were due.
+    cutoff: OffsetDateTime,
+    /// The due records the pass left, and why.
+    left: std::collections::HashMap<i64, RenameLeftReason>,
+    /// The pass could not list the due records.
+    listing_error: Option<String>,
+}
 
 impl PublishFlow {
     pub async fn store_local(&self, opts: PublishStoreLocalOptions) -> PublishStoreLocalOutcome {
@@ -363,7 +440,7 @@ impl PublishFlow {
         temp: &str,
         local_path: &str,
         emitter: &RunEventEmitter<'_>,
-    ) {
+    ) -> Option<RenameLeftReason> {
         match self
             .ctx
             .publish_target_local
@@ -391,19 +468,27 @@ impl PublishFlow {
                         })),
                     )
                     .await;
+                Some(RenameLeftReason::ReportMissing)
             }
             Ok(StagedRename::Renamed | StagedRename::AlreadyInPlace) => {
-                if let Err(error) = self
+                match self
                     .ctx
                     .publish_record_repo
                     .clear_pending_rename(publish_record_id, temp)
                     .await
                 {
-                    tracing::warn!(
-                        publish_record_id,
-                        ?error,
-                        "pending rename done but not cleared; the next run clears it"
-                    );
+                    Ok(_) => None,
+                    Err(error) => {
+                        tracing::warn!(
+                            publish_record_id,
+                            ?error,
+                            "pending rename done but not cleared; the next run clears it"
+                        );
+                        Some(RenameLeftReason::Failed(format!(
+                            "renamed, but the mark was not cleared: {}",
+                            error.display_user()
+                        )))
+                    }
                 }
             }
             Err(error) => {
@@ -426,6 +511,7 @@ impl PublishFlow {
                         })),
                     )
                     .await;
+                Some(RenameLeftReason::Failed(error.display_user()))
             }
         }
     }
@@ -438,11 +524,19 @@ impl PublishFlow {
     /// reported (R9 Q5): `rebuild-report --publish-id <id>` regenerates it.
     /// R9 Q8: one failing rename never stops the pass; at most
     /// [`PENDING_RENAME_LIMIT`] are taken, the rest counted in an event.
-    pub(super) async fn complete_pending_renames(&self, emitter: &RunEventEmitter<'_>) {
+    pub(super) async fn complete_pending_renames(
+        &self,
+        emitter: &RunEventEmitter<'_>,
+    ) -> RenamePass {
         let cutoff = OffsetDateTime::now_utc()
             - Duration::seconds(
                 i64::try_from(self.ctx.lease.publish_duration_seconds).unwrap_or(i64::MAX),
             );
+        let mut pass = RenamePass {
+            cutoff,
+            left: std::collections::HashMap::new(),
+            listing_error: None,
+        };
         let pending = match self
             .ctx
             .publish_record_repo
@@ -452,7 +546,8 @@ impl PublishFlow {
             Ok(pending) => pending,
             Err(error) => {
                 tracing::warn!(?error, "listing pending local renames failed");
-                return;
+                pass.listing_error = Some(error.display_user());
+                return pass;
             }
         };
         if pending.len() >= PENDING_RENAME_LIMIT as usize {
@@ -476,12 +571,76 @@ impl PublishFlow {
                         ?error,
                         "pending rename not cleared"
                     );
+                    pass.left.insert(
+                        rename.id,
+                        RenameLeftReason::Failed(format!(
+                            "superseded, but the mark was not cleared: {}",
+                            error.display_user()
+                        )),
+                    );
                 }
                 continue;
             }
-            self.finish_pending_rename(rename.id, &rename.temp_path, &rename.local_path, emitter)
-                .await;
+            if let Some(reason) = self
+                .finish_pending_rename(rename.id, &rename.temp_path, &rename.local_path, emitter)
+                .await
+            {
+                pass.left.insert(rename.id, reason);
+            }
         }
+        pass
+    }
+
+    /// R10-3 (`rss-ai-news publish-maintenance`): the publish maintenance
+    /// alone — lease reclaim, exhausted sweep, the pending local renames
+    /// (the same rename, final mode, fsync and content check as every stage
+    /// entry) — then every pending local rename still recorded, at any age,
+    /// with the reason it is left. Empty = none left.
+    pub async fn publish_maintenance(&self) -> Result<Vec<PendingRenameLeft>, RuntimeError> {
+        let emitter = RunEventEmitter {
+            run_id: &self.ctx.run.run_id,
+            stage: "publish",
+            repo: self.ctx.event_repo.as_ref(),
+        };
+        let pass = self.run_publish_maintenance(&emitter).await;
+        let repo = &self.ctx.publish_record_repo;
+        let due: std::collections::HashSet<i64> = repo
+            .list_pending_renames(pass.cutoff, u32::MAX)
+            .await?
+            .into_iter()
+            .map(|rename| rename.id)
+            .collect();
+        let any_age = OffsetDateTime::new_utc(
+            time::Date::from_calendar_date(9999, time::Month::December, 31)
+                .map_err(|error| RuntimeError::Config(error.to_string()))?,
+            time::Time::MIDNIGHT,
+        );
+        let left = repo
+            .list_pending_renames(any_age, u32::MAX)
+            .await?
+            .into_iter()
+            .map(|rename| {
+                let reason = match pass.left.get(&rename.id) {
+                    Some(reason) => reason.clone(),
+                    None if !due.contains(&rename.id) => RenameLeftReason::WithinLease {
+                        lease_seconds: self.ctx.lease.publish_duration_seconds,
+                    },
+                    None => match &pass.listing_error {
+                        Some(error) => RenameLeftReason::Failed(format!(
+                            "the pending renames could not be listed: {error}"
+                        )),
+                        None => RenameLeftReason::NotTaken,
+                    },
+                };
+                PendingRenameLeft {
+                    publish_record_id: rename.id,
+                    local_path: rename.local_path,
+                    temp_path: rename.temp_path,
+                    reason,
+                }
+            })
+            .collect();
+        Ok(left)
     }
 
     /// R9 Q8: how many pending renames one pass did not take (counted, or

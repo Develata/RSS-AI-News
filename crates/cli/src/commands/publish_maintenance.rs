@@ -1,0 +1,113 @@
+//! `publish-maintenance` (R10-3, Develata's F2): the publish maintenance
+//! alone — reclaim expired publish leases, sweep exhausted records, and
+//! complete the pending local renames with the same rename, final mode,
+//! fsync and content check as every publish stage entry — on write storage.
+//! It then lists every `local_pending_rename` still recorded, at any age;
+//! any left makes it exit 1. The rollback runbook runs it, with every
+//! writer stopped and one publish lease waited, before the export.
+
+use std::io::{self, Write};
+
+use rss_ai_news_config as config;
+use rss_ai_news_runtime::{PendingRenameLeft, PublishFlow};
+use serde::Serialize;
+
+use crate::{
+    args::Cli,
+    context_factory::{build_publish_deps, open_write_storage},
+    error::CliError,
+    exit_code::ExitCode,
+    output::{CommandSummary, RenderedError},
+};
+
+/// One pending local rename left after the maintenance.
+#[derive(Debug, Clone, Serialize)]
+pub struct PendingRenameEntry {
+    pub publish_record_id: i64,
+    /// The report's path P.
+    pub local_path: String,
+    pub temp_path: String,
+    /// `within_lease`, `not_taken`, `report_missing` or `failed`.
+    pub reason: &'static str,
+    pub detail: String,
+    /// `rss-ai-news rebuild-report --publish-id <id> --output <P>` when the
+    /// report must be regenerated (`report_missing`).
+    pub hint: Option<String>,
+}
+
+impl From<PendingRenameLeft> for PendingRenameEntry {
+    fn from(left: PendingRenameLeft) -> Self {
+        Self {
+            reason: left.kind(),
+            detail: left.describe(),
+            hint: left.rebuild_hint(),
+            publish_record_id: left.publish_record_id,
+            local_path: left.local_path,
+            temp_path: left.temp_path,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PublishMaintenanceCommandSummary {
+    pub pending_renames_left: Vec<PendingRenameEntry>,
+}
+
+impl CommandSummary for PublishMaintenanceCommandSummary {
+    fn exit_code(&self) -> ExitCode {
+        if self.pending_renames_left.is_empty() {
+            ExitCode::Success
+        } else {
+            ExitCode::RuntimeError
+        }
+    }
+
+    fn errors(&self) -> Vec<RenderedError> {
+        self.pending_renames_left
+            .iter()
+            .map(|left| RenderedError {
+                kind: "publish_local_rename_pending".to_string(),
+                message: format!(
+                    "publish record {}: {}: {}",
+                    left.publish_record_id, left.local_path, left.detail
+                ),
+            })
+            .collect()
+    }
+
+    fn render_pretty(&self, writer: &mut dyn Write) -> io::Result<()> {
+        if self.pending_renames_left.is_empty() {
+            return writeln!(
+                writer,
+                "Publish maintenance done: no pending local renames left."
+            );
+        }
+        writeln!(
+            writer,
+            "Publish maintenance done: {} pending local rename(s) left:",
+            self.pending_renames_left.len()
+        )?;
+        for left in &self.pending_renames_left {
+            writeln!(
+                writer,
+                "  record {} {} ({}): {}",
+                left.publish_record_id, left.local_path, left.reason, left.detail
+            )?;
+            if let Some(hint) = &left.hint {
+                writeln!(writer, "    hint: {hint}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub async fn run(cli: &Cli) -> Result<PublishMaintenanceCommandSummary, CliError> {
+    let loaded = config::load_skip_env_checks(&cli.config_dir, None, cli.to_cli_overrides())?;
+    let pool = open_write_storage(&loaded).await?;
+    // Local renames only: no remote target is needed or contacted.
+    let ctx = build_publish_deps(&loaded, &pool, true)?;
+    let left = PublishFlow::new(ctx).publish_maintenance().await?;
+    Ok(PublishMaintenanceCommandSummary {
+        pending_renames_left: left.into_iter().map(PendingRenameEntry::from).collect(),
+    })
+}

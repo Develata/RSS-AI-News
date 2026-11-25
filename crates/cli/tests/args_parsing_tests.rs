@@ -782,6 +782,8 @@ fn runbook_commands_parse() {
         ],
         &["--config-dir", "/app/configs", "migrate", "run"],
         &["--config-dir", "/app/configs", "publish-audit"],
+        // R10-3: the rollback's maintenance step.
+        &["--config-dir", "/app/configs", "publish-maintenance"],
         &[
             "--config-dir",
             "/app/configs",

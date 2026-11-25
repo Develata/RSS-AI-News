@@ -12,7 +12,7 @@ use rss_ai_news_cli::{
     commands::{
         ai_run,
         publish::{self, StageVerdict},
-        publish_all, publish_audit, rebuild_report, run,
+        publish_all, publish_audit, publish_maintenance, rebuild_report, run,
     },
     error::CliError,
     exit_code::ExitCode,
@@ -1093,6 +1093,186 @@ async fn a_missing_report_rebuilt_in_place_clears_its_pending_rename() {
         (None, 1),
         "mark cleared, nothing new missing"
     );
+}
+
+/// R10-3: a local publish committed, and the state a crash between its
+/// commit and its rename leaves (the committed report in its temp file, an
+/// older report at P, the commit older than a publish lease).
+struct CrashedRename {
+    _temp: TempDir,
+    cli: Cli,
+    db_path: std::path::PathBuf,
+    publish_record_id: i64,
+    local_path: String,
+    committed: Vec<u8>,
+    temp_file: std::path::PathBuf,
+}
+
+async fn crashed_rename(temp_kept: bool) -> CrashedRename {
+    let temp = TempDir::new().expect("temp dir");
+    let db_path = temp.path().join("rss.sqlite");
+    write_config(temp.path(), &db_path, &temp.path().join("output"));
+    let pool = migrated_pool(&db_path).await;
+    seed_persisted_article(&pool, "ai").await;
+    pool.close().await;
+    let mut cli = cli_for(temp.path(), "ai");
+    let first = publish::run(&cli, publish_args(&cli))
+        .await
+        .expect("publish runs");
+    let local_path = first.local_path.clone().expect("local path");
+    let committed = fs::read(&local_path).expect("report");
+    let dir = fs::canonicalize(Path::new(&local_path).parent().unwrap()).unwrap();
+    let temp_file = dir.join(format!(
+        ".rss-ai-news.{}.0.0.0.tmp",
+        rss_ai_news_publish::git_blob_sha(&committed)
+    ));
+    if temp_kept {
+        fs::write(&temp_file, &committed).unwrap();
+    }
+    fs::write(&local_path, b"old report").unwrap();
+    let pool = build_sqlite_pool(&db_path, 1, 5_000).await.expect("pool");
+    sqlx::query(
+        "UPDATE publish_records SET local_pending_rename = ?, local_stored_at = ? WHERE id = ?",
+    )
+    .bind(temp_file.to_string_lossy().into_owned())
+    .bind(OffsetDateTime::now_utc() - Duration::hours(1))
+    .bind(first.publish_record_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    cli.command = Command::PublishMaintenance;
+    CrashedRename {
+        _temp: temp,
+        cli,
+        db_path,
+        publish_record_id: first.publish_record_id,
+        local_path,
+        committed,
+        temp_file,
+    }
+}
+
+async fn pending_rename_of(db_path: &Path, id: i64) -> Option<String> {
+    let pool = build_sqlite_pool(db_path, 1, 5_000).await.expect("pool");
+    let pending =
+        sqlx::query_scalar("SELECT local_pending_rename FROM publish_records WHERE id = ?")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    pool.close().await;
+    pending
+}
+
+/// R10-3 (F2) through the real CLI: `publish-maintenance` completes a
+/// rename the crash left (after one lease): exit 0, P holds the committed
+/// bytes, and P keeps the mode of the file it replaced (0644).
+#[cfg(unix)]
+#[tokio::test]
+async fn publish_maintenance_completes_a_rename_keeping_the_replaced_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let crashed = crashed_rename(true).await;
+    fs::set_permissions(&crashed.local_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let summary = publish_maintenance::run(&crashed.cli)
+        .await
+        .expect("publish-maintenance runs");
+
+    assert_eq!(summary.exit_code(), ExitCode::Success, "{summary:?}");
+    assert!(summary.pending_renames_left.is_empty());
+    assert_eq!(fs::read(&crashed.local_path).unwrap(), crashed.committed);
+    assert_eq!(
+        fs::metadata(&crashed.local_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+    assert!(!crashed.temp_file.exists());
+    assert_eq!(
+        pending_rename_of(&crashed.db_path, crashed.publish_record_id).await,
+        None
+    );
+}
+
+/// R10-3 (F2) through the real CLI: the temp file is gone and P still holds
+/// the old report. `publish-maintenance` exits 1, keeps the mark, and names
+/// the record, P, the reason and the `rebuild-report` command.
+#[tokio::test]
+async fn publish_maintenance_exits_1_while_a_report_is_not_in_place() {
+    let crashed = crashed_rename(false).await;
+
+    let summary = publish_maintenance::run(&crashed.cli)
+        .await
+        .expect("publish-maintenance runs");
+
+    assert_eq!(summary.exit_code(), ExitCode::RuntimeError, "{summary:?}");
+    assert_eq!(summary.pending_renames_left.len(), 1);
+    let left = &summary.pending_renames_left[0];
+    assert_eq!(left.publish_record_id, crashed.publish_record_id);
+    assert_eq!(left.local_path, crashed.local_path);
+    assert_eq!(left.reason, "report_missing");
+    assert_eq!(
+        left.hint.as_deref(),
+        Some(
+            format!(
+                "rss-ai-news rebuild-report --publish-id {} --output {}",
+                crashed.publish_record_id, crashed.local_path
+            )
+            .as_str()
+        )
+    );
+    let mut pretty = Vec::new();
+    summary.render_pretty(&mut pretty).unwrap();
+    let pretty = String::from_utf8(pretty).unwrap();
+    assert!(
+        pretty.contains(&format!(
+            "record {} {} (report_missing)",
+            crashed.publish_record_id, crashed.local_path
+        )),
+        "{pretty}"
+    );
+    assert_eq!(fs::read(&crashed.local_path).unwrap(), b"old report");
+    assert!(
+        pending_rename_of(&crashed.db_path, crashed.publish_record_id)
+            .await
+            .is_some(),
+        "mark kept"
+    );
+}
+
+/// R10-3: a store committed less than one publish lease ago is left to its
+/// own run: listed `within_lease` (exit 1), untouched.
+#[tokio::test]
+async fn publish_maintenance_lists_a_store_within_its_lease() {
+    let crashed = crashed_rename(true).await;
+    let pool = build_sqlite_pool(&crashed.db_path, 1, 5_000)
+        .await
+        .expect("pool");
+    sqlx::query("UPDATE publish_records SET local_stored_at = ? WHERE id = ?")
+        .bind(OffsetDateTime::now_utc())
+        .bind(crashed.publish_record_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let summary = publish_maintenance::run(&crashed.cli)
+        .await
+        .expect("publish-maintenance runs");
+
+    assert_eq!(summary.exit_code(), ExitCode::RuntimeError);
+    assert_eq!(
+        summary
+            .pending_renames_left
+            .iter()
+            .map(|left| (left.publish_record_id, left.reason))
+            .collect::<Vec<_>>(),
+        vec![(crashed.publish_record_id, "within_lease")]
+    );
+    assert!(crashed.temp_file.exists(), "untouched");
 }
 
 /// R9 Q10 (b): the `publish-audit` listing opens storage read-only: no

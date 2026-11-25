@@ -14,6 +14,7 @@ pub mod migrate;
 pub mod publish;
 pub mod publish_all;
 pub mod publish_audit;
+pub mod publish_maintenance;
 pub mod rebuild_report;
 pub mod recent_entries;
 pub mod reindex;
@@ -55,6 +56,10 @@ pub async fn dispatch(cli: Cli, writer: &mut OutputWriter) -> Result<ExitCode, C
         Command::PublishAudit(args) => {
             writer.emit_summary("publish-audit", &publish_audit::run(&cli, args).await?)
         }
+        Command::PublishMaintenance => writer.emit_summary(
+            "publish-maintenance",
+            &publish_maintenance::run(&cli).await?,
+        ),
         Command::Doctor(args) => writer.emit_summary("doctor", &doctor::run(&cli, args).await?),
         Command::Replay(args) => writer.emit_summary("replay", &replay::run(&cli, args).await?),
         Command::Backfill(args) => {

@@ -40,6 +40,7 @@ pub use dto::*;
 pub use paths::{ReportPathSpec, check_report_path_collisions};
 pub use report_date::default_report_date;
 pub use rule_versions::{ForceRenderTrace, PublishRuleVersions, bootstrap_publish_rule_versions};
+pub use store_local::{PendingRenameLeft, RenameLeftReason};
 
 pub struct PublishFlow {
     ctx: Arc<PublishDeps>,
@@ -176,7 +177,10 @@ impl PublishFlow {
     /// store_local / publish_remote（单条与 batch）任一阶段都可能是本次 run
     /// 对 publish_records 的首次 claim，故每个阶段入口各执行一次（codex
     /// W15-P4 复审）。幂等、count=0 静默，同 run 内重复无害。
-    async fn run_publish_maintenance(&self, emitter: &RunEventEmitter<'_>) {
+    async fn run_publish_maintenance(
+        &self,
+        emitter: &RunEventEmitter<'_>,
+    ) -> store_local::RenamePass {
         let now = OffsetDateTime::now_utc();
         let reclaimed = self
             .ctx
@@ -190,7 +194,7 @@ impl PublishFlow {
             .await;
         emit_maintenance_outcome(emitter, "publish_records", reclaimed, Some(swept)).await;
         // R8 D2: local stores whose rename was cut off.
-        self.complete_pending_renames(emitter).await;
+        self.complete_pending_renames(emitter).await
     }
 
     /// Releases a claimed record after a stage failure, by classification:

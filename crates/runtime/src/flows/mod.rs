@@ -31,12 +31,13 @@ pub use ingest::{
 };
 pub use publish::{
     AuditAction, AuditConfirm, AuditConfirmation, AuditEvidence, AuditPlan, AuditRecord,
-    AuditRefusal, AuditRequest, CandidateSighting, PathEvidence, PreparedAudit, PublishFlow,
-    PublishFreezeOptions, PublishFreezeOutcome, PublishFreezeStatus, PublishInitOptions,
-    PublishInitOutcome, PublishRemoteBatchItemOptions, PublishRemoteBatchOptions,
-    PublishRemoteBatchOutcome, PublishRemoteOptions, PublishRemoteOutcome, PublishRemoteStatus,
-    PublishRenderOptions, PublishRenderOutcome, PublishRenderStatus, PublishStoreLocalOptions,
-    PublishStoreLocalOutcome, PublishStoreLocalStatus,
+    AuditRefusal, AuditRequest, CandidateSighting, PathEvidence, PendingRenameLeft, PreparedAudit,
+    PublishFlow, PublishFreezeOptions, PublishFreezeOutcome, PublishFreezeStatus,
+    PublishInitOptions, PublishInitOutcome, PublishRemoteBatchItemOptions,
+    PublishRemoteBatchOptions, PublishRemoteBatchOutcome, PublishRemoteOptions,
+    PublishRemoteOutcome, PublishRemoteStatus, PublishRenderOptions, PublishRenderOutcome,
+    PublishRenderStatus, PublishStoreLocalOptions, PublishStoreLocalOutcome,
+    PublishStoreLocalStatus, RenameLeftReason,
 };
 pub use rebuild_report::{RebuildReportFlow, RebuildReportOptions};
 pub use recent_entries::{
