@@ -393,8 +393,11 @@ docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
   rss-ai-news-scheduler --config-dir /app/configs publish-audit
 # 6a. 对今天（或接近窗口下沿的昨天）的记录 --absent 后：先按清单第 8 步查这个分类、这一天有没有已发布、已确认找到
 #     或仍未决的记录。查不到才立即补发；查得到时不要 --force（会覆盖当天已发布的报告），释放的文章留给之后的日报
-#     （必要时调大 candidate_window_hours），并按第 8 步比较文章 id 集合（DR-R9-6）：
+#     （必要时调大 candidate_window_hours），并按第 8 步比较文章 id 集合（DR-R9-6；按文章 id 关联，不按记录 id 先后）：
 #     ... rss-ai-news-scheduler --config-dir /app/configs --category <K> publish --date <D> --force
+#     两种情况下，以及当天任何 --found 确认过的记录：第 7 步之前按第 8 步查这一天的 active 键记录；没有终态
+#     （published_local / published_remote / failed）记录时，这个分类的普通发布（scheduler、宿主 cron、手工 publish /
+#     publish-all / run）停到这一天在 target_timezone 里过去，否则普通发布会新建记录、覆盖确认过或补发的报告（DR-R10-2）
 # 6b. 按清单第 8 步的查询决定：--category <K> backfill --target ai --repair-publish-skipped；
 #     backfill --target extract --include-legacy-discovered（同时重置窗内 failed 条目，用 --category / --date-from 限定）
 

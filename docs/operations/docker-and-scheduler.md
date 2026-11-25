@@ -186,7 +186,10 @@ docker run --rm --env-file .env \
    `--absent` 让它们成为终态。优先处理文章仍在窗口内或与待发快照重叠的记录。对今天（或接近窗口下沿的昨天）的记录 `--absent` 后，
    先按第 8 步的查询确认这个分类、这一天没有已发布、已确认找到或仍未决的记录，才立即
    `rss-ai-news --config-dir /app/configs --category <K> publish --date <D> --force` 补发（按此刻的 `candidate_window_hours` 选稿）；
-   查得到时不要 `--force`（会覆盖当天已发布的报告），释放的文章留给之后的日报，并按第 8 步比较文章 id 集合（DR-R9-6）。
+   查得到时不要 `--force`（会覆盖当天已发布的报告），释放的文章留给之后的日报，并按第 8 步比较文章 id 集合（DR-R9-6；按文章 id
+   关联，不按记录 id 的先后）。两种情况下，以及当天任何 `--found` 确认过的记录，第 7 步启动之前按第 8 步查这一天的 active 键记录：
+   没有终态（`published_local` / `published_remote` / `failed`）记录时，这个分类的普通发布（scheduler、宿主 cron、手工 `publish` /
+   `publish-all` / `run`）一直停到这一天在 `target_timezone` 里过去，否则普通发布会新建记录、覆盖确认过或补发的报告（DR-R10-2）。
    之后按第 8 步的查询决定是否跑 `backfill --target ai --repair-publish-skipped`（按分类）与
    `backfill --target extract --include-legacy-discovered`（它同时重置窗内 `failed` 条目，用 `--category` / `--date-from` 限定）。
 7. **启动第 1 步核对过的镜像**：`docker compose -f docker-compose.scheduler.yml up -d`，再按需恢复宿主 cron。

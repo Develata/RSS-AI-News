@@ -255,20 +255,49 @@ WHERE target_kind = 'article' AND target_id = ?;
    ```
    - 查得到：**不要** `--force` 这一天。`--force` 按此刻的候选池重建这一天的报告、写到同一路径，覆盖已发布（或可能已落地）的
      那份：被 `--found` 确认的文章已是已发布，不会再入选，于是从当天的报告里消失（dry run #3，证明里实测复现）。被释放的文章留给
-     之后的日报；若它们会在那之前掉出窗口，临时调大 `candidate_window_hours`，那次运行之后核对它们确实入报。
-   - 查不到：**确认后立即补发**：`rss-ai-news --config-dir /app/configs --category <K> publish --date <D> --force`。这一天的幂等键
-     已是终态（`failed`），普通 `publish` 报 conflict、`publish-all` 跳过该分类；`--force` 新建一条 render 记录，并按此刻的窗口选稿，
-     被释放的文章才不会在等下一份日报时掉出窗口。窗口是从运行时刻往前 `candidate_window_hours`（默认 48）小时：更早的文章不会被
-     选中，确有需要时临时调大 `candidate_window_hours` 再补发。
+     之后的日报；若它们会在那之前掉出窗口，临时调大 `candidate_window_hours`，那次运行之后按下面的比较核对它们确实入报。
+   - 查不到：**确认后立即补发**：`rss-ai-news --config-dir /app/configs --category <K> publish --date <D> --force`。释放的记录若正是
+     D 的 active 键记录，这个键已是终态（`failed`），普通 `publish` 只报 conflict；`--force` 新建一条 render 记录，并按此刻的窗口选稿，
+     被释放的文章才不会在等下一份日报时掉出窗口。窗口是从运行时刻往前
+     `candidate_window_hours`（默认 48）小时：更早的文章不会被选中，确有需要时临时调大 `candidate_window_hours` 再补发。
 
-   两种情况都比较完整的文章 id 集合：`--absent` 释放的文章（`<ID>` 是那条记录）与之后收入它们的记录：
+   两种情况下——以及本步任何 `--found` 确认过、日期在 `target_timezone` 里还没过去的记录——**普通发布也不能碰这一天**，直到下面的
+   核实通过（DR-R10-2）：scheduler（crontab 的推送行与 `run` 行）、宿主 cron 和
+   手工的 `publish` / `publish-all` / `run` 不带 `--date` 时按 `target_timezone` 取当天，只要当天还是 D 就发布 D，用的是 D 的
+   active 键（`<K>-<D>-v<当前 active render 规则的 id>`）。这个键下还没有记录时——例如 A、B 都是旧版 `--force` 建的，或 D 的报告
+   刚由上面的 `--force` 补发——普通发布为 D 新建记录、按此刻的候选池选稿（`--found` 确认的、刚补发的文章都已发布，不会再入选，
+   入选的是之后抓到的文章）、写到同一路径，覆盖那份报告（证明里两种都实测复现）。所以第 9 步启动之前查 D 的 active 键记录：
    ```sql
-   SELECT article_id FROM publish_items WHERE publish_record_id = <ID>;
-   SELECT i.article_id FROM publish_items i JOIN publish_records p ON p.id = i.publish_record_id
-   WHERE p.category_key = '<K>' AND p.report_date = '<D 或之后的日期>' AND p.id > <ID>
-     AND p.state IN ('published_local', 'published_remote');
+   SELECT p.id, p.state FROM publish_records p
+   WHERE p.category_key = '<K>' AND p.report_date = '<D>'
+     AND p.idempotency_key = '<K>-<D>-v' || (SELECT r.id FROM rule_versions r WHERE r.kind = 'render' AND r.status = 'active');
    ```
-   第一条里当时仍为 `ready_for_publish` 的每一篇，都应出现在第二条里（掉出窗口的除外，记进 handoff）。
+   恰好一行且 `state` 为 `published_local`、`published_remote` 或 `failed`，才算核实为终态：普通发布对它什么都不做，或报 conflict
+   （`publish-all` 记 `record_failed`、跳过这个分类），可以照常启动。查不到，或是 `pending` / `snapshot_frozen` / `rendered` /
+   `stored_local`：这个分类的普通发布一直停着，直到 D 在 `target_timezone` 里已经过去——scheduler 不启动，或先注释掉 crontab 里的
+   推送行和 `run` 行、只留 `ingest` / `ai-run`（`publish-all` 与 `run` 覆盖所有分类，不能只关一个分类；只发这个分类的
+   `--category <K> publish` 行可以单独注释），也不要手工 `publish` / `publish-all` / `run`。
+
+   两种情况都比较完整的文章 id 集合：`--absent` 释放的文章（`<ID>` 是那条记录）与之后收入它们的已发布记录。按文章 id 关联，不按记录
+   创建的先后：之后那天的记录可能在 `--absent` 之前就已建好（id 比 `<ID>` 小），在释放之后才选稿（DR-R10-2，证明里实测复现）：
+   ```sql
+   SELECT r.article_id, p.id AS published_in, p.report_date, p.state,
+          COALESCE(p.remote_published_at, p.local_stored_at) AS landed_at
+   FROM publish_items r
+   LEFT JOIN publish_items i ON i.article_id = r.article_id AND i.publish_record_id <> r.publish_record_id
+   LEFT JOIN publish_records p ON p.id = i.publish_record_id AND p.state IN ('published_local', 'published_remote')
+   WHERE r.publish_record_id = <ID>
+   ORDER BY r.article_id, p.id;
+   ```
+   释放时仍为 `ready_for_publish` 的每一篇，都要至少有一行 `published_in` 非空（收入它的已发布记录，`landed_at` 是它的回执时刻）；
+   掉出窗口的除外，记进 handoff。D 过去之后再核对 D 的报告没有被换掉：
+   ```sql
+   SELECT id, state, idempotency_key FROM publish_records
+   WHERE category_key = '<K>' AND report_date = '<D>' AND state IN ('published_local', 'published_remote')
+   ORDER BY id;
+   ```
+   只应是守卫查到的已发布记录（`--found` 确认的那条），或上面补发的那条 `--force` 记录；多出一条已发布记录，说明它写过同一路径、
+   换掉了那份报告，记进 handoff。
 
    优先处理两类记录：文章仍在选稿窗口内的；**或**与待发快照重叠的——即使文章已出窗，它也挡着那份快照（以及快照里的新稿）。
    后者用这条只读查询列出（两方言通用）：
@@ -304,7 +333,9 @@ WHERE target_kind = 'article' AND target_id = ?;
      重抓的行（canonical、无文章、无 lease、同链接无文章），其余照旧计入 `feed_entries_discovered_skipped`。注意这条命令同时是一次
      普通的 extract 回填：窗内的 `failed` 条目也会重置为待抓取，不给 `--date-from` / `--date-to` 时是全部；用 `--category` 与时间窗
      限定范围
-9. 启动第 1 步核对过的镜像（`docker compose ... up -d`），再恢复宿主 cron
+9. 第 8 步处理过（`--found`、`--absent` 或补发）、在 `target_timezone` 里还没过去的每个（分类，日期）都按第 8 步核实过 active 键
+   之后（DR-R10-2），启动第 1 步核对过的镜像
+   （`docker compose ... up -d`），再恢复宿主 cron
 
 回滚：**回滚就是恢复升级前的备份**（第 5 步）。CLI 没有 down 迁移（`migrate` 只有 `run` / `check`），而旧版二进制拒绝含有
 它不认识的迁移版本的库：写命令打开库时 sqlx 报版本缺失，只读命令报迁移历史不一致。所以只换回旧镜像不行。
