@@ -335,10 +335,15 @@ R5-6 写回规则、R5-7 原子登记与 R5-9 发送前复核（演变过程见 
    `local_output_dir` 与相对路径的拼接，不规范化），有则回滚；否则以 owner 与 `rendered` 为守卫推进记录（本地发布 → `published_local`
    并晋升文章；远端模式 → `stored_local`），写入 `local_path` 与 `local_pending_rename`（临时文件的路径）。SQLite 先执行推进 UPDATE 取得
    写锁；PostgreSQL 先 `READ COMMITTED`、`SET LOCAL synchronous_commit = on`、取该路径的事务级 advisory lock，两个分类并发提交同一路径
-   因此串行。`local_stored_at` 在这个事务里赋值（R9 Q7，审查 B7）：max(提交时刻, 同一路径其它记录最晚的 `local_stored_at` + 1 ms)
-   （提交时刻在 claim 之后才取，不是 claim 之前的时刻；1 ms 是两方言比较时最粗的精度，SQLite 的 `julianday`，所以一毫秒内的两次提交
-   也不会落到同一时刻、退回按 id 判定）；读取发生在上述写锁 / advisory lock 之下，所以同一路径上 `local_stored_at` 的顺序就是提交的
-   顺序，`superseded` 与 maintenance 的"超过一个 lease"都从提交时刻起算；
+   因此串行。`local_stored_at` 在这个事务里、上述写锁 / advisory lock 取得之后取时赋值（R9 Q7，审查 B7；R10-1：提交时刻在锁之后才取，
+   不取调用方 claim 之前的时钟）：PostgreSQL 为 max(提交时刻, 同一路径其它记录最晚的 `local_stored_at` + 1 ms)（`timestamptz` 保留
+   微秒）。SQLite 按它自己比较时的量化取值（R10-1，第 5 轮审查 BLOCKER 1）：`julianday` 只保留整毫秒——小数部分四舍五入到毫秒、
+   且上限为 .999，所以 R9 的 max(提交时刻, 最晚 + 1 ms) 在秒末会与上一次存储同值（例如 .998800 + 1 ms = .999800，二者都读作 .999），
+   列表随之按 id 判定、把最后提交者标为 `superseded`，maintenance 删掉它的临时文件。现在在同一事务里以 `julianday` 读出同一路径其它
+   记录最晚的时刻（整数儒略日毫秒），存 max(提交时刻截到整毫秒, 最晚 + 1 ms)，且只存整毫秒的值（`julianday` 原样读回），因此新提交
+   在 SQLite 的量化下严格晚于该路径之前的任何存储，不论旧值带几位小数（覆盖秒、分、时、日、年末、.xxx5–.xxx9、≥ .9995、R9 之前的
+   微秒值与时钟早于旧值的情形：`the_last_local_commit_wins_whatever_the_stored_digits`，PostgreSQL 同名 `pg_…`）。所以同一路径上
+   `local_stored_at` 的顺序就是提交的顺序，`superseded` 与 maintenance 的"超过一个 lease"都从提交时刻起算；
 3. 提交之后把临时文件改为最终权限（已有文件的权限，否则按目录的默认创建权限）、改名到目标路径、fsync 目录，再清空
    `local_pending_rename`；改名或目录 fsync 失败 → 保留 `local_pending_rename`（R9 Q5）。
 提交之前崩溃：目标路径上没有本次的报告、文章未发布，不会重复（审查 #2 / #3、DR3 #3 的反例因此不再可能）；路径也没有被持有（没有写下
@@ -415,8 +420,9 @@ maintenance 随之清标记（`a_missing_report_rebuilt_in_place_clears_its_pend
   逐条处理每一行 "article not in this database"：等待抓取后重跑标记，或在交接中明确接受该风险（runbook 由实现者 B 维护）。分类：
   回滚流程的残留（旧版代码不改，旧版一侧无法关闭）。
 - **同分类两个进程写同一本地路径**（**PRE_EXISTING**）：同一分类的两个进程在同一路径上先后提交时，较早的 claim 者可能在较晚者之后
-  才改名，旧报告覆盖新报告（直到下一次该路径的写入）。R9 Q7 让 `superseded` 按提交顺序判定，maintenance 不再丢弃最后提交的报告；
-  但两个进程各自的即时改名之间没有围栏。v0.10.4 有同样的竞争（直接写文件）；正常调度不会并发同一分类的同一日期。分类：既有问题。
+  才改名，旧报告覆盖新报告（直到下一次该路径的写入）。`superseded` 按提交顺序判定，maintenance 不丢弃最后提交的报告——这一点
+  到 R10-1 才成立：e32581d 上 SQLite 的毫秒量化仍会在秒末让两次提交同值、按 id 判定，可能丢弃最后提交者的临时文件；
+  两个进程各自的即时改名之间仍没有围栏。v0.10.4 有同样的竞争（直接写文件）；正常调度不会并发同一分类的同一日期。分类：既有问题。
 - **宿主停机期间滚出 feed 的文章无法回填**（**PRE_EXISTING**）：RSS / Atom 只提供当前窗口内的条目，宿主停机期间被推出 feed 的
   文章之后抓不到。v0.10.4 相同。分类：既有问题，与本 ADR 的发布机制无关，列于此供 D3 一并签认。
 - **授权之后的窗口**：授权通过之后、请求到达 GitHub 之前被接手的，lease 本身无法排除。GitHub 只检查请求自身的条件——单文件 PUT 的

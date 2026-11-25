@@ -626,6 +626,16 @@ async fn pending_renames_are_listed_until_cleared_and_marked_superseded() {
         base + Duration::milliseconds(500),
     )
     .await;
+    // R10-1: a commit is timed by itself; the listing's cutoff is checked
+    // against these commit times.
+    for (id, at) in [(old, base), (other, base + Duration::milliseconds(500))] {
+        sqlx::query("UPDATE publish_records SET local_stored_at = ? WHERE id = ?")
+            .bind(at)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
     let pending = |cutoff: OffsetDateTime| {
         let repo = repo.clone();
         async move { repo.list_pending_renames(cutoff, 10).await.unwrap() }
@@ -661,7 +671,7 @@ async fn pending_renames_are_listed_until_cleared_and_marked_superseded() {
     )
     .await;
     assert_eq!(
-        pending(base + Duration::seconds(3)).await,
+        pending(now() + Duration::seconds(3)).await,
         vec![
             row(old, "/out/a.md", "/out/.tmp-old", true),
             row(other, "/out/b.md", "/out/.tmp-b", false)
@@ -679,7 +689,7 @@ async fn pending_renames_are_listed_until_cleared_and_marked_superseded() {
             .unwrap()
     );
     assert_eq!(
-        pending(base + Duration::seconds(3)).await,
+        pending(now() + Duration::seconds(3)).await,
         vec![row(other, "/out/b.md", "/out/.tmp-b", false)]
     );
 }
@@ -790,5 +800,154 @@ async fn superseded_follows_the_commit_order_within_one_millisecond() {
             .unwrap(),
         0,
         "committed after the cutoff"
+    );
+}
+
+/// R10-1: a copy of record `template` (another idempotency key), with
+/// `assignments` applied.
+async fn clone_record(pool: &SqlitePool, template: i64, assignments: &str) -> i64 {
+    let columns: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM pragma_table_info('publish_records') \
+         WHERE name NOT IN ('id', 'idempotency_key')",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let columns = columns.join(", ");
+    let id: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO publish_records (idempotency_key, {columns}) \
+         SELECT 'clone-' || ? , {columns} FROM publish_records WHERE id = ? RETURNING id"
+    )))
+    .bind(unique().to_string())
+    .bind(template)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE publish_records SET {assignments} WHERE id = ?"
+    )))
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+/// R10-1, round 5: SQLite compares `julianday`, which keeps whole
+/// milliseconds (it rounds the sub-millisecond digits and caps the fraction
+/// at .999). For every stored time of an earlier commit B of a path in the
+/// sweep, a later commit A of that path (the lower id, its clock earlier)
+/// must be the newer store: in the pending-renames listing
+/// (`LIST_PENDING_RENAMES_SQLITE_SQL`, through the repository) A is not
+/// superseded and B is.
+#[tokio::test]
+async fn the_last_local_commit_wins_whatever_the_stored_digits() {
+    use rss_ai_news_storage::{LocalStoreCommit, LocalStoreOutcome};
+    let (_dir, pool) = make_test_pool().await;
+    let repo = PublishRecordRepo::new(pool.clone());
+    let (template, owner) = claimed_rendered_record(&pool).await;
+    let cases = common::commit_order_sweep();
+    let mut pairs = Vec::new();
+    for (n, (label, earlier)) in cases.iter().enumerate() {
+        let path = format!("/out/sweep-{n}.md");
+        let a = clone_record(&pool, template, "category_key = 'ai'").await;
+        let b = clone_record(
+            &pool,
+            template,
+            &format!(
+                "state = 'published_local', lease_owner = NULL, lease_expires_at = NULL, \
+                 local_path = '{path}', local_pending_rename = '/out/.b-{n}.tmp', \
+                 local_stored_at = '{earlier}'"
+            ),
+        )
+        .await;
+        assert!(a < b);
+        let temp = format!("/out/.a-{n}.tmp");
+        assert_eq!(
+            repo.commit_local_store(&LocalStoreCommit {
+                id: a,
+                owner: &owner,
+                category_key: "ai",
+                local_path: &path,
+                pending_rename: Some(&temp),
+                to: PublishState::PublishedLocal,
+                promote_article_ids: Vec::new(),
+                extras: PublishAdvanceExtras::default(),
+                now: now(),
+            })
+            .await
+            .unwrap(),
+            LocalStoreOutcome::Committed,
+            "{label}"
+        );
+        pairs.push((label.clone(), a, b));
+    }
+
+    let listed: std::collections::HashMap<i64, bool> = repo
+        .list_pending_renames(
+            OffsetDateTime::from_unix_timestamp(32_503_680_000).unwrap(),
+            100_000,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|rename| (rename.id, rename.superseded))
+        .collect();
+    let mut lost = Vec::new();
+    for (label, a, b) in &pairs {
+        if listed.get(a) != Some(&false) || listed.get(b) != Some(&true) {
+            lost.push(label.clone());
+        }
+    }
+    assert!(
+        lost.is_empty(),
+        "the last commit lost in {} of {} cases: {lost:?}",
+        lost.len(),
+        pairs.len()
+    );
+}
+
+/// R10-1: the commit time is taken inside the commit transaction (SQLite:
+/// once the write lock is held), not from the caller's clock sampled
+/// before the claim; the maintenance cutoff counts from it.
+#[tokio::test]
+async fn a_local_store_is_timed_at_its_commit_not_by_its_caller() {
+    use rss_ai_news_storage::{LocalStoreCommit, LocalStoreOutcome};
+    let (_dir, pool) = make_test_pool().await;
+    let repo = PublishRecordRepo::new(pool.clone());
+    let (id, owner) = rendered_of(&pool, "ai").await;
+    let before = now();
+    assert_eq!(
+        repo.commit_local_store(&LocalStoreCommit {
+            id,
+            owner: &owner,
+            category_key: "ai",
+            local_path: "/out/timed.md",
+            pending_rename: Some("/out/.rss-ai-news.timed.tmp"),
+            to: PublishState::PublishedLocal,
+            promote_article_ids: Vec::new(),
+            extras: PublishAdvanceExtras::default(),
+            now: before - Duration::hours(1),
+        })
+        .await
+        .unwrap(),
+        LocalStoreOutcome::Committed
+    );
+    let stored: OffsetDateTime =
+        sqlx::query_scalar("SELECT local_stored_at FROM publish_records WHERE id = ?")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        stored >= before - Duration::milliseconds(1) && stored <= now(),
+        "{stored} vs {before}"
+    );
+    assert_eq!(
+        repo.count_pending_renames(before - Duration::minutes(1))
+            .await
+            .unwrap(),
+        0,
+        "not committed an hour ago"
     );
 }

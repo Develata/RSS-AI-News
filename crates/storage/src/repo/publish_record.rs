@@ -100,10 +100,13 @@ pub struct LocalPathHolder {
 /// (`PublishedLocal`, promoting `promote_article_ids`, or `StoredLocal`)
 /// with `local_path` and the receipt in `extras`, and `pending_rename` =
 /// the temp file that holds the report and is renamed to `local_path` after
-/// the commit (`None` = the file is already in place). `now` is sampled
-/// after the claim; the record's `local_stored_at` is max(`now`, the path's
-/// latest other store + 1 ms) (R9 Q7: the order of the commits, which the
-/// pending renames' `superseded` follows).
+/// the commit (`None` = the file is already in place). `now` is the
+/// caller's clock (`updated_at`, the promoted articles). The record's
+/// `local_stored_at` is not taken from it: the commit samples its own time
+/// once the path's lock is held and stores max(that time, the path's latest
+/// other store + 1 ms) — on SQLite in whole milliseconds, as `julianday`
+/// compares them (R9 Q7 / R10-1: the order of the commits, which the
+/// pending renames' `superseded` and the maintenance cutoff follow).
 #[derive(Debug, Clone)]
 pub struct LocalStoreCommit<'a> {
     pub id: i64,

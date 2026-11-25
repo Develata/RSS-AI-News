@@ -250,7 +250,8 @@ store_local 的顺序是**临时文件 → 一个事务 → 改名**：报告先
 `local_path` 相同（任何状态，按存储的拼写：`local_output_dir` 与相对路径的拼接）的记录，没有则推进记录（本地发布连同文章晋升）并
 写入 `local_path` 与待改名的临时文件（`local_pending_rename`；SQLite 写先行，PostgreSQL 先取该路径的 advisory lock 并要求同步提交）；
 提交之后才把临时文件改名就位、清标记。提交之前崩溃：目标路径上没有本次的报告，文章未发布，不会两个日期各有一份（不再需要写前预约）。
-`local_stored_at` 在提交事务内、同一把锁之下赋值：max(提交时刻, 同一路径其它记录最晚的 `local_stored_at` + 1 ms)（R9 Q7），因此同一路径
+`local_stored_at` 在提交事务内、同一把锁之下取时并赋值：max(提交时刻, 同一路径其它记录最晚的 `local_stored_at` + 1 ms)（R9 Q7；
+SQLite 按 `julianday` 的整毫秒量化计算并只存整毫秒，R10-1），因此同一路径
 的提交顺序就是 `local_stored_at` 的顺序。提交之后改名或目录 fsync 失败或崩溃：保留待改名标记；之后每次运行的 maintenance（每个阶段
 入口，以及 `publish` / `publish-all` 在 init 与终态短路之前，R9 Q6）在提交一个发布 lease 之后把临时文件改名就位；若已有更晚提交的记录
 登记了同一路径则丢弃临时文件；临时文件已不在时，目标文件的 git blob id 等于临时文件名里的 id 才清标记，否则保留标记并报告

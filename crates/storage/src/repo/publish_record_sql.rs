@@ -416,14 +416,17 @@ pub(super) const LOCK_LOCAL_PATH_PG_SQL: &str =
 /// already in place); `$2` = `$6` = now, guarded by owner `$8` and
 /// `rendered` (`$7` = id).
 pub(super) const COMMIT_LOCAL_STORE_SQL: &str = "UPDATE publish_records SET state = $1, local_stored_at = $2, local_path = $3, remote_target = COALESCE($4, remote_target), commit_sha = COALESCE($5, commit_sha), local_pending_rename = $9, lease_owner = NULL, lease_expires_at = NULL, stage_attempt_count = 0, next_attempt_at = NULL, unverified_write_path = NULL, unverified_write_blob_shas = NULL, unverified_write_authorized_at = NULL, last_error = NULL, last_error_kind = NULL, updated_at = $6 WHERE id = $7 AND lease_owner = $8 AND state = 'rendered'";
-/// R9 Q7: the latest local store of path `$1` other than record `$2` (its
-/// commit time): a new commit of the path is ordered after it. SQLite
-/// orders by instant.
-pub(super) const LATEST_LOCAL_STORE_SQLITE_SQL: &str = "SELECT local_stored_at FROM publish_records WHERE local_path = $1 AND id <> $2 AND local_stored_at IS NOT NULL ORDER BY julianday(local_stored_at) DESC, id DESC LIMIT 1";
-/// PostgreSQL variant of [`LATEST_LOCAL_STORE_SQLITE_SQL`].
+/// R9 Q7 / R10-1: the latest local store of path `$1` other than record
+/// `$2`, as SQLite itself compares it: `julianday` keeps whole milliseconds
+/// (the sub-millisecond digits are rounded and the fraction is capped at
+/// .999), here as integer julian-day milliseconds (NULL = none). A new
+/// commit of the path is stored after it in that quantisation.
+pub(super) const LATEST_LOCAL_STORE_SQLITE_SQL: &str = "SELECT MAX(CAST(round(julianday(local_stored_at) * 86400000.0) AS INTEGER)) FROM publish_records WHERE local_path = $1 AND id <> $2 AND local_stored_at IS NOT NULL";
+/// PostgreSQL variant of [`LATEST_LOCAL_STORE_SQLITE_SQL`]: the stored
+/// time itself (`timestamptz` keeps microseconds).
 pub(super) const LATEST_LOCAL_STORE_PG_SQL: &str = "SELECT local_stored_at FROM publish_records WHERE local_path = $1 AND id <> $2 AND local_stored_at IS NOT NULL ORDER BY local_stored_at DESC, id DESC LIMIT 1";
-/// R9 Q7: record `$2`'s commit time becomes `$1` (assigned in its commit
-/// transaction, after the path's other stores).
+/// R9 Q7 / R10-1: record `$2`'s commit time becomes `$1` (assigned in its
+/// commit transaction, after the path's other stores).
 pub(super) const SET_LOCAL_STORED_AT_SQL: &str =
     "UPDATE publish_records SET local_stored_at = $1 WHERE id = $2";
 /// R9 Q8: how many local stores committed at or before `$1` still wait for

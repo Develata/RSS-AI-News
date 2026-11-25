@@ -3443,3 +3443,169 @@ async fn pg_superseded_follows_the_commit_order_not_the_claim_time() {
     );
     ctx.cleanup().await;
 }
+
+/// R10-1 (PG): a copy of record `template` (another idempotency key), with
+/// `assignments` applied.
+async fn pg_clone_record(ctx: &PgTestContext, template: i64, assignments: &str) -> i64 {
+    let columns: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name::TEXT FROM information_schema.columns \
+         WHERE table_schema = current_schema() AND table_name = 'publish_records' \
+         AND column_name NOT IN ('id', 'idempotency_key') ORDER BY ordinal_position",
+    )
+    .fetch_all(ctx.pg_pool())
+    .await
+    .unwrap();
+    let columns = columns.join(", ");
+    let id: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO publish_records (idempotency_key, {columns}) \
+         SELECT 'clone-' || $1, {columns} FROM publish_records WHERE id = $2 RETURNING id"
+    )))
+    .bind(OffsetDateTime::now_utc().unix_timestamp_nanos().to_string())
+    .bind(template)
+    .fetch_one(ctx.pg_pool())
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE publish_records SET {assignments} WHERE id = $1"
+    )))
+    .bind(id)
+    .execute(ctx.pg_pool())
+    .await
+    .unwrap();
+    id
+}
+
+/// R10-1 (PG), the SQLite sweep's ordering test on `timestamptz`: for every
+/// stored time of an earlier commit B of a path, a later commit A (the
+/// lower id, its clock earlier) is the newer store in the pending-renames
+/// listing (`LIST_PENDING_RENAMES_PG_SQL`).
+#[tokio::test]
+#[ignore = "需要 docker daemon"]
+async fn pg_the_last_local_commit_wins_whatever_the_stored_digits() {
+    use rss_ai_news_storage::{LocalStoreCommit, LocalStoreOutcome};
+    let ctx = make_pg_test_pool().await;
+    let (repo, ids) = pg_destination_records(&ctx, "sweep").await;
+    let template = ids[0];
+    sqlx::query(
+        "UPDATE publish_records SET state = 'rendered', lease_owner = 'sw', \
+         lease_expires_at = now() + interval '1 hour', local_path = NULL, \
+         local_pending_rename = NULL, local_stored_at = NULL WHERE id = $1",
+    )
+    .bind(template)
+    .execute(ctx.pg_pool())
+    .await
+    .unwrap();
+    let mut pairs = Vec::new();
+    for (n, (label, earlier)) in common::commit_order_sweep().iter().enumerate() {
+        let path = format!("/out/sweep-{n}.md");
+        let a = pg_clone_record(&ctx, template, "category_key = 'ai'").await;
+        let b = pg_clone_record(
+            &ctx,
+            template,
+            &format!(
+                "state = 'published_local', lease_owner = NULL, lease_expires_at = NULL, \
+                 local_path = '{path}', local_pending_rename = '/out/.b-{n}.tmp', \
+                 local_stored_at = '{earlier}'::timestamptz"
+            ),
+        )
+        .await;
+        assert!(a < b);
+        let temp = format!("/out/.a-{n}.tmp");
+        assert_eq!(
+            repo.commit_local_store(&LocalStoreCommit {
+                id: a,
+                owner: "sw",
+                category_key: "ai",
+                local_path: &path,
+                pending_rename: Some(&temp),
+                to: PublishState::PublishedLocal,
+                promote_article_ids: Vec::new(),
+                extras: PublishAdvanceExtras::default(),
+                now: OffsetDateTime::now_utc(),
+            })
+            .await
+            .unwrap(),
+            LocalStoreOutcome::Committed,
+            "{label}"
+        );
+        pairs.push((label.clone(), a, b));
+    }
+
+    let listed: std::collections::HashMap<i64, bool> = repo
+        .list_pending_renames(
+            OffsetDateTime::from_unix_timestamp(32_503_680_000).unwrap(),
+            100_000,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|rename| (rename.id, rename.superseded))
+        .collect();
+    let mut lost = Vec::new();
+    for (label, a, b) in &pairs {
+        if listed.get(a) != Some(&false) || listed.get(b) != Some(&true) {
+            lost.push(label.clone());
+        }
+    }
+    assert!(
+        lost.is_empty(),
+        "the last commit lost in {} of {} cases: {lost:?}",
+        lost.len(),
+        pairs.len()
+    );
+    ctx.cleanup().await;
+}
+
+/// R10-1 (PG): the commit time is taken under the path's lock, not from
+/// the caller's clock; the maintenance cutoff counts from it.
+#[tokio::test]
+#[ignore = "需要 docker daemon"]
+async fn pg_a_local_store_is_timed_at_its_commit_not_by_its_caller() {
+    use rss_ai_news_storage::{LocalStoreCommit, LocalStoreOutcome};
+    let ctx = make_pg_test_pool().await;
+    let (repo, ids) = pg_destination_records(&ctx, "timed").await;
+    let id = ids[0];
+    sqlx::query(
+        "UPDATE publish_records SET state = 'rendered', lease_owner = 'tm', \
+         lease_expires_at = now() + interval '1 hour' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(ctx.pg_pool())
+    .await
+    .unwrap();
+    let before = OffsetDateTime::now_utc();
+    assert_eq!(
+        repo.commit_local_store(&LocalStoreCommit {
+            id,
+            owner: "tm",
+            category_key: "ai",
+            local_path: "/out/timed.md",
+            pending_rename: Some("/out/.rss-ai-news.timed.tmp"),
+            to: PublishState::PublishedLocal,
+            promote_article_ids: Vec::new(),
+            extras: PublishAdvanceExtras::default(),
+            now: before - time::Duration::hours(1),
+        })
+        .await
+        .unwrap(),
+        LocalStoreOutcome::Committed
+    );
+    let stored: OffsetDateTime =
+        sqlx::query_scalar("SELECT local_stored_at FROM publish_records WHERE id = $1")
+            .bind(id)
+            .fetch_one(ctx.pg_pool())
+            .await
+            .unwrap();
+    assert!(
+        stored >= before - time::Duration::milliseconds(1),
+        "{stored} vs {before}"
+    );
+    assert_eq!(
+        repo.count_pending_renames(before - time::Duration::minutes(1))
+            .await
+            .unwrap(),
+        0,
+        "not committed an hour ago"
+    );
+    ctx.cleanup().await;
+}

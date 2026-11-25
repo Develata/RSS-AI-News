@@ -1175,12 +1175,11 @@ struct FoundSettle<'a> {
     destination: Option<&'a FoldedMember<'a>>,
 }
 
-/// R9 Q7: the commit time of a local store of a path: max(`now`, the latest
-/// other store of the path + 1 ms). The stores of one path are serialised
-/// by the caller's lock, so the commit order is the order of these times,
-/// at least 1 ms apart: 1 ms is the coarsest precision either dialect
-/// compares (SQLite's `julianday`), so two commits within one millisecond
-/// still order by commit, never by id.
+/// R9 Q7 (PostgreSQL): the commit time of a local store of a path, `now`
+/// sampled under the path's lock: max(`now`, the latest other store of the
+/// path + 1 ms). The stores of one path are serialised by that lock, so the
+/// commit order is the order of these times (`timestamptz` keeps
+/// microseconds).
 fn ordered_commit_time(
     now: OffsetDateTime,
     latest_other: Option<OffsetDateTime>,
@@ -1189,6 +1188,33 @@ fn ordered_commit_time(
         Some(latest) => now.max(latest + time::Duration::milliseconds(1)),
         None => now,
     }
+}
+
+/// The Unix epoch in julian-day milliseconds (julian day 2440587.5).
+const UNIX_EPOCH_JULIAN_MS: i64 = 210_866_760_000_000;
+
+/// R10-1 (SQLite): the commit time of a local store of a path, `now`
+/// sampled once the write lock is held: max(`now` truncated to whole
+/// milliseconds, the latest other store of the path + 1 ms), in integer
+/// julian-day milliseconds — the quantisation SQLite's `julianday` compares
+/// (`latest_julian_ms`, from [`LATEST_LOCAL_STORE_SQLITE_SQL`]). A time with
+/// whole milliseconds is read back by `julianday` exactly, so it is strictly
+/// after the latest store whatever digits that one was stored with (a
+/// sub-millisecond fraction rounded up, a fraction above .999 capped).
+fn sqlite_commit_time(
+    now: OffsetDateTime,
+    latest_julian_ms: Option<i64>,
+) -> Result<OffsetDateTime, StorageError> {
+    let out_of_range = || StorageError::Corruption("local_stored_at out of range".to_string());
+    let now_ms = i64::try_from(now.unix_timestamp_nanos().div_euclid(1_000_000))
+        .map_err(|_| out_of_range())?;
+    let julian = now_ms + UNIX_EPOCH_JULIAN_MS;
+    let julian = match latest_julian_ms {
+        Some(latest) => julian.max(latest.checked_add(1).ok_or_else(out_of_range)?),
+        None => julian,
+    };
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(julian - UNIX_EPOCH_JULIAN_MS) * 1_000_000)
+        .map_err(|_| out_of_range())
 }
 
 /// SQLite: the guarded record UPDATE first (it takes the write lock), then,
@@ -1264,21 +1290,21 @@ async fn sqlite_commit_local_store(
         tx.rollback().await.map_err(StorageError::from)?;
         return Ok(LocalStoreOutcome::PublishRecordConflict);
     }
-    let latest_other: Option<OffsetDateTime> = sqlx::query_scalar(LATEST_LOCAL_STORE_SQLITE_SQL)
+    // R10-1: timed here, with the write lock held, in SQLite's own
+    // millisecond quantisation.
+    let latest_julian_ms: Option<i64> = sqlx::query_scalar(LATEST_LOCAL_STORE_SQLITE_SQL)
         .bind(commit.local_path)
         .bind(commit.id)
-        .fetch_optional(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
         .map_err(StorageError::from)?;
-    let stored_at = ordered_commit_time(commit.now, latest_other);
-    if stored_at != commit.now {
-        sqlx::query(SET_LOCAL_STORED_AT_SQL)
-            .bind(stored_at)
-            .bind(commit.id)
-            .execute(&mut *tx)
-            .await
-            .map_err(StorageError::from)?;
-    }
+    let stored_at = sqlite_commit_time(OffsetDateTime::now_utc(), latest_julian_ms)?;
+    sqlx::query(SET_LOCAL_STORED_AT_SQL)
+        .bind(stored_at)
+        .bind(commit.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(StorageError::from)?;
     let holder = sqlx::query_as::<_, LocalPathHolder>(FIND_LOCAL_PATH_HOLDER_SQL)
         .bind(commit.local_path)
         .bind(commit.category_key)
@@ -1766,7 +1792,8 @@ async fn pg_commit_local_store(
         .fetch_optional(&mut *tx)
         .await
         .map_err(StorageError::from)?;
-    let stored_at = ordered_commit_time(commit.now, latest_other);
+    // R10-1: timed here, under the path's lock.
+    let stored_at = ordered_commit_time(OffsetDateTime::now_utc(), latest_other);
     let advanced = sqlx::query(COMMIT_LOCAL_STORE_SQL)
         .bind(commit.to.as_str())
         .bind(stored_at)

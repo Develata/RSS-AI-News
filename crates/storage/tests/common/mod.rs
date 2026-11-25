@@ -163,3 +163,70 @@ pub async fn seed_article(pool: &SqlitePool) -> (i64, i64, i64) {
         .expect("article should insert");
     (rule_id, entry_id, article_id)
 }
+
+/// R10-1: the stored times of an earlier local commit of a path that the
+/// commit-order sweep runs against (`(label, text)`, RFC 3339 as sqlx
+/// writes it, or with an explicit `+00:00`): every millisecond of one second
+/// with every sub-millisecond digit in turn, then the end of a second,
+/// minute, hour, day and year with sub-millisecond digits .xxx0 to .xxx9,
+/// at and above .9995, microsecond digits as stores before R9 wrote them,
+/// nine digits, and one in the past (the new commit's clock then wins). All
+/// but the last lie in the future: the new commit's clock is earlier.
+pub fn commit_order_sweep() -> Vec<(String, String)> {
+    let mut cases = Vec::new();
+    for ms in 0..1000 {
+        let fraction = format!(".{ms:03}{}", ms % 10);
+        cases.push((
+            format!("ms {ms}{fraction}"),
+            format!("2099-06-15T10:20:30{fraction}Z"),
+        ));
+    }
+    let ends = [
+        ("second", "2099-06-15T10:20:30"),
+        ("minute", "2099-06-15T10:20:59"),
+        ("hour", "2099-06-15T10:59:59"),
+        ("day", "2099-06-15T23:59:59"),
+        ("year", "2099-12-31T23:59:59"),
+    ];
+    let mut fractions = Vec::new();
+    for ms in [0, 1, 499, 500, 997, 998, 999] {
+        for digit in 0..10 {
+            fractions.push(format!(".{ms:03}{digit}"));
+        }
+    }
+    fractions.extend(
+        [
+            ".9995",
+            ".99951",
+            ".9996",
+            ".99999",
+            ".999999",
+            ".999999999",
+            ".9985",
+            ".998800",
+            ".999800",
+            ".998500",
+            ".123456",
+            ".000001",
+            ".0005",
+            "",
+            ".5",
+        ]
+        .iter()
+        .map(|fraction| fraction.to_string()),
+    );
+    for (end, at) in ends {
+        for fraction in &fractions {
+            cases.push((format!("{end} end {fraction}"), format!("{at}{fraction}Z")));
+            cases.push((
+                format!("{end} end {fraction} +00:00"),
+                format!("{at}{fraction}+00:00"),
+            ));
+        }
+    }
+    cases.push((
+        "in the past".to_string(),
+        "2020-01-01T00:00:00.9999Z".to_string(),
+    ));
+    cases
+}
