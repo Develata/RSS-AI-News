@@ -175,7 +175,8 @@ docker run --rm --env-file .env \
 6. **从 v0.10.x 升级时，确认被隔离的旧发布记录**：按 [./troubleshooting.md](./troubleshooting.md) §升级 / 回滚清单第 8 步，
    用同一服务一次性运行，分两次调用：先 `rss-ai-news --config-dir /app/configs publish-audit` 只读列表（第 5 步 `migrate run`
    之后、`migrate check` exit 0 之后；迁移未完成时列表直接 exit 1，不会替你迁移），再逐条
-   `--found <ID>` / `--absent <ID>`。`--found` 要求该路径在固定的 HEAD 上是普通文件，有候选的记录还要求文件是候选或候选出现在
+   `--found <ID>` / `--absent <ID>`。确认只在所有写者停着时做（第 4 步），每条确认之前重新列一次、在新列表上判断；写者运行时取的
+   列表只供观察（DR-R10-3；跨机器墙钟回拨的残留见第 8 步）。`--found` 要求该路径在固定的 HEAD 上是普通文件，有候选的记录还要求文件是候选或候选出现在
    该路径的历史中，且只确认记录的路径；已知落地提交 H 不在最近的历史里时用 `--found <ID> --commit <H>`；记录了路径却没有候选的行
    `--found` 一律被拒绝；legacy 记录的报告在另一仓库或分支时用 `--found <ID> --target <owner/repo:branch> --path <P> [--commit <SHA>]`
    （`--target` 只用于 legacy 行，需 `--found` 与 `--path`）。`unknown` 证据项不是"不在"；"changed after its evidence was gathered"

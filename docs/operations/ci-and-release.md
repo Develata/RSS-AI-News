@@ -383,7 +383,8 @@ docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
 
 # 6. 从 v0.10.x 升级时（清单第 8 步）：先只读列出结果未知的发布记录（failed-unknown 与带标记、lease 已过期的
 #    stored_local；自动核对从不释放文章）。列表只读打开数据库，必须在 5/5a 之后跑：迁移未完成时它 exit 1、不迁移。
-#    在列表上决定后再逐条 --found <ID> / --absent <ID>，每条一次调用。--found 要求普通文件、有候选时文件属于候选
+#    确认只在 scheduler 与所有写者停着时做（第 3 步），每条确认之前重新列一次、在新列表上决定，再 --found <ID> /
+#    --absent <ID>，每条一次调用；写者运行时的列表只供观察（DR-R10-3）。--found 要求普通文件、有候选时文件属于候选
 #    （或候选在该路径的历史中）且只确认记录的路径；已知落地提交 H 不在最近历史里时 --found <ID> --commit <H>；记录了
 #    路径却没有候选的行 --found 一律被拒绝；legacy 报告在另一仓库或分支时
 #    --found <ID> --target <owner/repo:branch> --path <P> [--commit <40 位 SHA>]。unknown 证据项不是"不在"；

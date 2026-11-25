@@ -211,10 +211,15 @@ WHERE target_kind = 'article' AND target_id = ?;
       `migrate run` 和其后 `migrate check` exit 0 **之后**跑。每次调用只读一次 HEAD，所有证据固定在该提交上；每条记录列出 id、分类、
       状态、报告日期、`last_error`、记录的路径与候选（或 `none (legacy)`），证据按项列出，每项标明目的地、路径与提交：当前渲染路径与
       记录路径各自的树条目（`file` 及其 blob、`absent`、`symlink`、`submodule`、`directory`；读取失败为 `unknown (could not check)`）、
-      近期触及它的至多 10 个提交，有候选的记录还给出候选在何处出现（`candidate seen`；查找失败时 `candidate seen: unknown`）。
-      在这份列表上逐条做决定
-   2. 再逐条确认，每条一次调用（确认按正常写入路径打开数据库）。确认命令先取证、不写，pretty 输出在写入前打印证据与
-      `about to record: …`，但决定应在第一次的列表上做。标为 `unknown` 的证据项（读取超时、限流、截断）**不是**"不在"：不要据此
+      近期触及它的至多 10 个提交，有候选的记录还给出候选在何处出现（`candidate seen`；查找失败、或 HEAD 与目标都没读到时
+      `candidate seen: unknown`）。只有**所有 writer 都停着**（第 4 步：scheduler、宿主 cron、手工 writer）时取的列表才能作为确认的
+      依据；writer 运行时也能列，但那份列表只供观察，不要据它确认（DR-R10-3）
+   2. 再逐条确认，每条一次调用（确认按正常写入路径打开数据库），所有 writer 仍停着。**每条确认之前重新列一次**，在这份新列表上
+      判断这一条：上一条确认、或者两次调用之间的任何写入都可能改变它的证据。确认命令先取证、不写，pretty 输出在写入前打印证据与
+      `about to record: …`。确认只比较它自己这次调用里取证与写入之间的行版本，看不到你读列表之后、它开始取证之前发生的再次 claim、
+      授权或释放——这一点只能靠 writer 停着、每条之前重新列表来保证；即使如此，跨机器的墙钟回拨加上 claim 计数的退还仍可能让行版本
+      重复，见 [ADR 0012 §3](../adr/0012-per-stage-publish-budget-and-snapshot-ownership.md#3-多报告重试幂等) 末尾残留清单的
+      "B1 的行版本可能重复"一条（待 Develata 签认）。标为 `unknown` 的证据项（读取超时、限流、截断）**不是**"不在"：不要据此
       `--absent`，稍后重新列出。确认被拒绝、说记录 "changed after its evidence was gathered"（取证之后被 claim、再次授权发送或释放过）
       时什么都没写：回到第 1 步重新列出、重新判断。确认把证据摘要（固定的 HEAD 或回执提交、各路径条目、候选、行版本）一并记入
       `last_error`：
@@ -347,7 +352,8 @@ WHERE target_kind = 'article' AND target_id = ?;
 `psql` / `createdb` / `pg_restore` 用本机的，或临时容器（例如 `docker run --rm -it -v "$PWD:/work" -w /work postgres:16 psql …`）。
 
 1. 停 scheduler、宿主 cron 和所有手工 writer，确认没有 job 在跑（同升级第 4 步）
-2. 仍用**升级后**的镜像处理结果未知的记录：先 `publish-audit` 列表，再逐条 `--found <ID>` / `--absent <ID>`（同升级第 8 步）。
+2. 仍用**升级后**的镜像处理结果未知的记录：writer 已在第 1 步停下，先 `publish-audit` 列表，再逐条 `--found <ID>` /
+   `--absent <ID>`，每条之前重新列一次（同升级第 8 步）。
    确认不了的会在下一步以 `unresolved` 导出，它们的文章按已发布处理、日期也被关上：宁可暂不发布，也不重复发布
 3. **恢复之前**，先让本地报告全部就位，再导出（DR-R10-1）。恢复出的 v0.10.x 库没有 `local_pending_rename` 列：本地已经提交、
    报告却还在临时文件里（没有改名到 `local_path`）的记录，回滚之后再没有任何东西会把它改名到位。
