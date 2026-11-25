@@ -308,9 +308,11 @@ WHERE target_kind = 'article' AND target_id = ?;
    - 把导出的文章（同一 id 且同一 `content_hash`，或同一 `canonical_link`）中仍为 `persisted` / `ai_pending` / `ai_done` /
      `ready_for_publish` / `publish_skipped` 的改为 `published`；`published` / `retired` 不动。只按 id 不行：恢复后 id 会被重新分配，
      同一个 id 可能已是另一篇文章
-   - 把导出的报告日期"关上"：同一幂等键、尚未完成的记录改为 `failed`（`last_error_kind = rolled_back_published`）；库里没有的，
-     在其规则版本也在库里时按同一幂等键补一条 `failed` 记录。旧版对这些日期再跑 `publish --date` 报
-     `publish record is in conflicting state: failed`（exit 1），`publish-all` 跳过该分类，都不会重发或覆盖报告
+   - 把导出的报告日期"关上"：尚未完成的记录，只要幂等键在导出里，或它的快照含有导出的文章（例如升级后被 `--absent` 释放、
+     文章又进了别的日报的记录；旧版续发它会把文章再发一次），就改为 `failed`（`last_error_kind = rolled_back_published`）；库里
+     没有的记录，在其规则版本也在库里时按同一幂等键补一条 `failed` 记录。旧版对这些日期再跑 `publish --date` 报
+     `publish record is in conflicting state: failed`（exit 1），`publish-all` 记 `record_failed` 跳过该分类（这一天 exit 1），
+     都不会重发或覆盖报告
    - 输出 `articles marked published` / `records closed` / `closing records added` 的计数，以及两类遗留：
      `article not in this database`（升级之后才首次抓到的文章，备份里没有）和 `report date not closed`（该日期的规则版本是新版本
      建的，旧版会算出另一个幂等键）

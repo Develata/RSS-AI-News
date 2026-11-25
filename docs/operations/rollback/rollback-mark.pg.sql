@@ -29,10 +29,12 @@ WITH marked AS (
     RETURNING 1)
 SELECT 'articles marked published: ' || COUNT(*) FROM marked;
 -- 2. The exported report dates are closed, so the old version neither
---    resends them nor builds a new report for them: (a) a record under the
---    same key that is still unfinished becomes `failed`; (b) a record the
---    backup does not have is added as `failed` under the same key, when its
---    rule versions exist here (the old version then computes that key too).
+--    resends them nor builds a new report for them: (a) a record that is
+--    still unfinished becomes `failed` when it has an exported key, or when
+--    its snapshot holds an exported article (resending it would publish that
+--    article twice); (b) a record the backup does not have is added as
+--    `failed` under the same key, when its rule versions exist here (the old
+--    version then computes that key too).
 WITH closed AS (
     UPDATE publish_records
     SET state = 'failed', lease_owner = NULL, lease_expires_at = NULL,
@@ -40,8 +42,13 @@ WITH closed AS (
         last_error_kind = 'rolled_back_published',
         updated_at = now()
     WHERE state IN ('pending', 'snapshot_frozen', 'rendered', 'stored_local')
-      AND EXISTS (SELECT 1 FROM rollback_records r
-                  WHERE r.idempotency_key = publish_records.idempotency_key)
+      AND (EXISTS (SELECT 1 FROM rollback_records r
+                   WHERE r.idempotency_key = publish_records.idempotency_key)
+           OR EXISTS (SELECT 1 FROM publish_items i
+                      JOIN articles a ON a.id = i.article_id
+                      JOIN rollback_articles r
+                        ON r.article_id = a.id AND r.content_hash = a.content_hash
+                      WHERE i.publish_record_id = publish_records.id))
     RETURNING 1)
 SELECT 'records closed: ' || COUNT(*) FROM closed;
 WITH added AS (

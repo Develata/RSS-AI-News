@@ -25,18 +25,25 @@ WHERE state IN ('persisted', 'ai_pending', 'ai_done', 'ready_for_publish', 'publ
        OR canonical_link IN (SELECT canonical_link FROM temp.rollback_articles));
 SELECT 'articles marked published: ' || changes();
 -- 2. The exported report dates are closed, so the old version neither
---    resends them nor builds a new report for them: (a) a record under the
---    same key that is still unfinished becomes `failed`; (b) a record the
---    backup does not have is added as `failed` under the same key, when its
---    rule versions exist here (the old version then computes that key too).
+--    resends them nor builds a new report for them: (a) a record that is
+--    still unfinished becomes `failed` when it has an exported key, or when
+--    its snapshot holds an exported article (resending it would publish that
+--    article twice); (b) a record the backup does not have is added as
+--    `failed` under the same key, when its rule versions exist here (the old
+--    version then computes that key too).
 UPDATE publish_records
 SET state = 'failed', lease_owner = NULL, lease_expires_at = NULL,
     last_error = 'rollback: published or possibly published by the newer version before the restore',
     last_error_kind = 'rolled_back_published',
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
 WHERE state IN ('pending', 'snapshot_frozen', 'rendered', 'stored_local')
-  AND EXISTS (SELECT 1 FROM temp.rollback_records r
-              WHERE r.idempotency_key = publish_records.idempotency_key);
+  AND (EXISTS (SELECT 1 FROM temp.rollback_records r
+               WHERE r.idempotency_key = publish_records.idempotency_key)
+       OR EXISTS (SELECT 1 FROM publish_items i
+                  JOIN articles a ON a.id = i.article_id
+                  JOIN temp.rollback_articles r
+                    ON r.article_id = a.id AND r.content_hash = a.content_hash
+                  WHERE i.publish_record_id = publish_records.id));
 SELECT 'records closed: ' || changes();
 INSERT INTO publish_records (idempotency_key, category_key, report_date, target_timezone,
                              render_version, selection_policy_version, state, last_error,
