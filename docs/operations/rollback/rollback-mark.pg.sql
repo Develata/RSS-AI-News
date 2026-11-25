@@ -32,25 +32,32 @@ SELECT r.category_key || '-' || r.report_date || '-v' || ar.id, r.category_key, 
 FROM rollback_records r
 JOIN rule_versions ar ON ar.kind = 'render' AND ar.status = 'active'
 JOIN rule_versions asp ON asp.kind = 'selection_policy' AND asp.status = 'active';
--- 1. The exported articles: the same row (same id and content) or the same
---    canonical link (an article the old version ingests again). Only states
---    that are not final are changed.
+-- R2 (DR-R9-2): the exported articles resolved ONCE to this database's
+-- article ids: the same row (same id and content) or the same canonical link
+-- (an article reindexed after the backup, or one the old version ingests
+-- again). Marking (1) and closing snapshots (2a) use the same set.
+CREATE TEMP TABLE rollback_resolved ON COMMIT DROP AS
+SELECT a.id AS article_id
+FROM articles a
+WHERE EXISTS (SELECT 1 FROM rollback_articles r
+              WHERE (r.article_id = a.id AND r.content_hash = a.content_hash)
+                 OR r.canonical_link = a.canonical_link);
+-- 1. The resolved articles become `published`. Only states that are not
+--    final are changed.
 WITH marked AS (
     UPDATE articles
     SET state = 'published', updated_at = now()
     WHERE state IN ('persisted', 'ai_pending', 'ai_done', 'ready_for_publish', 'publish_skipped')
-      AND (EXISTS (SELECT 1 FROM rollback_articles r
-                   WHERE r.article_id = articles.id AND r.content_hash = articles.content_hash)
-           OR canonical_link IN (SELECT canonical_link FROM rollback_articles))
+      AND id IN (SELECT article_id FROM rollback_resolved)
     RETURNING 1)
 SELECT 'articles marked published: ' || COUNT(*) FROM marked;
 -- 2. The exported report dates are closed, so the old version neither
 --    resends them nor builds a new report for them: (a) a record that is
---    still unfinished becomes `failed` when it has an exported key, or when
---    its snapshot holds an exported article (resending it would publish that
---    article twice); (b) a record the backup does not have is added as
---    `failed` under the same key, when its rule versions exist here (the old
---    version then computes that key too).
+--    still unfinished becomes `failed` when its key is one of
+--    `rollback_keys`, or when its snapshot holds a resolved article
+--    (resending it would publish that article twice); (b) a key the
+--    database does not have gets a `failed` record, when its rule versions
+--    exist here.
 WITH closed AS (
     UPDATE publish_records
     SET state = 'failed', lease_owner = NULL, lease_expires_at = NULL,
@@ -60,10 +67,8 @@ WITH closed AS (
     WHERE state IN ('pending', 'snapshot_frozen', 'rendered', 'stored_local')
       AND (idempotency_key IN (SELECT idempotency_key FROM rollback_keys)
            OR EXISTS (SELECT 1 FROM publish_items i
-                      JOIN articles a ON a.id = i.article_id
-                      JOIN rollback_articles r
-                        ON r.article_id = a.id AND r.content_hash = a.content_hash
-                      WHERE i.publish_record_id = publish_records.id))
+                      WHERE i.publish_record_id = publish_records.id
+                        AND i.article_id IN (SELECT article_id FROM rollback_resolved)))
     RETURNING 1)
 SELECT 'records closed: ' || COUNT(*) FROM closed;
 WITH added AS (

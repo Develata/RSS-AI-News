@@ -318,15 +318,16 @@ WHERE target_kind = 'article' AND target_id = ?;
    - PostgreSQL：`psql "<恢复库 URL>" -X -v ON_ERROR_STOP=1 -f rollback-mark.pg.sql`
 
    脚本在一个事务里：
-   - 把导出的文章（同一 id 且同一 `content_hash`，或同一 `canonical_link`）中仍为 `persisted` / `ai_pending` / `ai_done` /
-     `ready_for_publish` / `publish_skipped` 的改为 `published`；`published` / `retired` 不动。只按 id 不行：恢复后 id 会被重新分配，
-     同一个 id 可能已是另一篇文章
+   - 先把导出的文章**一次性**解析成恢复库里的文章 id：同一 id 且同一 `content_hash`，或同一 `canonical_link`（升级后被 reindex
+     改了 `content_hash` 的文章、旧版重新抓到的文章都靠后者认出）。只按 id 不行：恢复后 id 会被重新分配，同一个 id 可能已是另一篇
+     文章。这个集合里仍为 `persisted` / `ai_pending` / `ai_done` / `ready_for_publish` / `publish_skipped` 的改为 `published`；
+     `published` / `retired` 不动。下一条关闭快照也用**同一个**集合（DR-R9-2）
    - 把导出的报告日期"关上"。每个导出的（分类，日期）关两个幂等键：导出记录自己的键，以及旧版普通 `publish` / `publish-all`
      会用的键——v0.10.x 的键是 `<分类>-<日期>-v<render 规则 id>`，普通发布取恢复库里**当前 active** 的 render 规则（v0.10.4
      `PublishFlow::build_idempotency_key`、`active_rule_or_register`），与导出记录用的 render 无关（例如旧版 `--force` 留下的记录
      用的是它自己的 pending 规则，DR-R9-1）。尚未完成的记录，只要幂等键是这两类之一，或它的快照含有导出的文章（例如升级后被
      `--absent` 释放、文章又进了别的日报的记录；旧版续发它会把文章再发一次），就改为 `failed`
-     （`last_error_kind = rolled_back_published`）；库里没有的键，在其规则版本也在库里时补一条 `failed` 记录。旧版对这些日期再跑
+     （`last_error_kind = rolled_back_published`）；快照是否含导出的文章按上一条解析出的 id 集合判断；库里没有的键，在其规则版本也在库里时补一条 `failed` 记录。旧版对这些日期再跑
      `publish --date` 报 `publish record is in conflicting state: failed`（exit 1），`publish-all` 记 `record_failed` 跳过该分类
      （这一天 exit 1），都不会重发或覆盖报告
    - 输出 `articles marked published` / `records closed` / `closing records added` 的计数，以及两类遗留：
