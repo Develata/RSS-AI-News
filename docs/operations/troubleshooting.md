@@ -199,17 +199,24 @@ WHERE target_kind = 'article' AND target_id = ?;
    之后 `migrate check` 应 exit 0；若仍报活动 reindex job，只能用新二进制 `reindex --abort <id>` 中止后再迁移
 8. **处理被隔离的旧记录**（从 v0.10.x 升级时必做；ADR 0012 §3）。迁移 0011 会把旧版进入过远端阶段、却没有回执的发布记录
    一律标成"结果未知"：旧版既不记录写到哪里，也不记录写了什么，这类记录的报告可能已经发到 GitHub。它们会一直占住快照里的文章，
-   与它们重叠的、升级前已冻结的新快照也会停在发送前等待。自动核对只确认找到了报告的记录，从不释放文章：其余结果未知的记录
-   （不论新旧）都由 `publish-audit` 列出，只能由运维用 `--found` / `--absent` 处理。**分两次调用**（DR-R8-5）：
-   1. 先只列表：用同一服务跑 `rss-ai-news --config-dir /app/configs publish-audit`（只读），它列出每条记录、当前配置下的报告路径，
-      以及只读取回的 GitHub 证据（该路径在 HEAD 上是否存在、最近触及该路径的提交）。在这份列表上逐条做决定
-   2. 再逐条确认，每条一次调用：
-      - 报告已在 GitHub 上：`publish-audit --found <ID>`（路径不是当前配置算出的那个时加 `--path <P>`），记录转为
-        `published_remote`，仍待发布的文章记为已发布；
-      - 旧记录的报告在**另一个仓库或分支**（旧版当时配置的目标不同）：
-        `publish-audit --found <ID> --target <owner/repo:branch> --path <P> [--commit <SHA>]`（只用于 legacy 行：在该目标的 HEAD 或
-        给定提交上只读核对，该路径须是普通文件；回执记为该目标的）；
-      - 报告不在：`publish-audit --absent <ID>`，文章回到选稿池。
+   与它们重叠的、升级前已冻结的新快照也会停在发送前等待。自动核对（settle）只在 GitHub 上找到报告时确认记录，从不释放文章：
+   其余结果未知的记录——failed-unknown，以及带标记、lease 已过期的 `stored_local`，不论新旧——都由 `publish-audit` 列出，只能由
+   运维用 `--found` / `--absent` 处理（R8 D1）。**分两次调用**（DR-R8-5）：
+   1. 先只列表：用同一服务跑 `rss-ai-news --config-dir /app/configs publish-audit`（只读）。每次调用只读一次 HEAD，所有证据固定在
+      该提交上；每条记录列出 id、分类、状态、报告日期、`last_error`、记录的路径与候选（或 `none (legacy)`），证据按项列出，每项标明
+      目的地、路径与提交：当前渲染路径与记录路径各自的树条目（`file` 及其 blob、`absent`、`symlink`、`submodule`、`directory`）、
+      近期触及它的至多 10 个提交，有候选的记录还给出候选在何处出现（`candidate_seen`）。在这份列表上逐条做决定
+   2. 再逐条确认，每条一次调用。确认命令先取证、不写，pretty 输出在写入前打印证据，但决定应在第一次的列表上做：
+      - 报告已在 GitHub 上：`publish-audit --found <ID>`（路径默认取记录的路径，否则取按当前配置渲染的路径；都不是时加
+        `--path <P>`）。该路径在固定的 HEAD 上必须是**普通文件**（symlink、submodule 一律拒绝）；有候选的记录，文件必须是候选之一，
+        或该路径的历史中出现过候选，否则拒绝（`publish_audit_refused`，exit 1，什么都不写）。确认后记录转为 `published_remote`，
+        仍待发布的文章记为已发布；
+      - legacy 记录（没有记录的写入）的报告在**另一个仓库或分支**（旧版当时配置的目标不同）：
+        `publish-audit --found <ID> --target <owner/repo:branch> --path <P> [--commit <SHA>]`。`--target` 必须与 `--found`、`--path`
+        同用，`--commit`（40 位十六进制）必须与 `--target` 同用（否则 exit 2）；用配置的 token 在该目的地的 HEAD（或给定提交）上只读
+        核对，`P` 须是普通文件，回执记为该目的地的；
+      - 报告不在：`publish-audit --absent <ID>`，记录转为 `failed` / `remote_write_absent`，文章回到选稿池；带标记的 `stored_local`
+        记录也由此成为终态，不会再被发送。
 
    `--absent` 的记录报告日期是**今天**，或是**昨天**而文章已接近选稿窗口下沿时，**确认后立即补发**：
    `rss-ai-news --config-dir /app/configs --category <K> publish --date <D> --force`。这一天的幂等键已是终态（`failed`），普通
@@ -225,8 +232,9 @@ WHERE target_kind = 'article' AND target_id = ?;
    JOIN publish_items ui ON ui.publish_record_id = u.id
    JOIN publish_items pi ON pi.article_id = ui.article_id AND pi.publish_record_id <> u.id
    JOIN publish_records p ON p.id = pi.publish_record_id
-   WHERE u.state = 'failed' AND u.last_error_kind = 'remote_write_unverified'
+   WHERE u.last_error_kind = 'remote_write_unverified' AND u.state IN ('failed', 'stored_local')
      AND p.state IN ('snapshot_frozen', 'rendered', 'stored_local')
+     AND COALESCE(p.last_error_kind, '') <> 'remote_write_unverified'
    ORDER BY u.id, p.id;
    ```
    拿不准时先不确认，代价只是这些文章暂缓发布，不会重复发布。列表为空即可跳过这一步。
@@ -271,7 +279,10 @@ WHERE target_kind = 'article' AND target_id = ?;
    - PostgreSQL：`psql "<升级后的库 URL>" -X -v ON_ERROR_STOP=1 -f rollback-export.pg.sql`（只建一个临时视图）
 
    得到 `rollback-list.txt`（给人看：每条记录一行，`export_kind` 为 `published` 或 `unresolved`，末列是快照文章 id）和
-   `rollback-data.sql`（第 7、8 步读它）。两份文件随 handoff 一起保存。"升级以来"从 `_sqlx_migrations` 里本次升级的第一条迁移
+   `rollback-data.sql`（第 7、8 步读它）。两份文件随 handoff 一起保存。`local_pending_rename` 非空的本地记录已经提交、报告却还在
+   那个临时文件里，没有改名到 `local_path`（新版本下一次 publish 的维护步骤才会改名）：清单里没有更晚的记录写过同一 `local_path`
+   时，现在手工 `mv <local_pending_rename> <local_path>`，否则删掉临时文件。恢复出的 v0.10.x 库没有 0008–0011 加的列
+   （`local_pending_rename`、`unverified_write_*` 等），这些信息此后只在导出清单里。"升级以来"从 `_sqlx_migrations` 里本次升级的第一条迁移
    （版本 ≥ 8）的 `installed_on` 往前留一天余量：SQLite 的 `installed_on` 是秒级的 `YYYY-MM-DD HH:MM:SS`（UTC），程序写的时间是
    RFC 3339（`…T…Z`），脚本两边都经 `datetime()` 规范化后再比较；PostgreSQL 的 `installed_on` 取数据库时钟，余量也覆盖它与程序
    主机时钟的偏差。余量多导出的、升级前就已发布的记录在第 7 步什么都不改

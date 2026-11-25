@@ -367,9 +367,10 @@ docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
   --entrypoint /usr/local/bin/rss-ai-news \
   rss-ai-news-scheduler --config-dir /app/configs migrate run
 
-# 6. 从 v0.10.x 升级时（清单第 8 步）：先只读列出结果未知的发布记录（自动核对从不释放文章），在列表上决定后
-#    再逐条 --found <ID> / --absent <ID>，每条一次调用；旧报告在另一仓库或分支时
-#    --found <ID> --target <owner/repo:branch> --path <P> [--commit <SHA>]。优先处理文章仍在窗口内或与待发快照重叠的记录
+# 6. 从 v0.10.x 升级时（清单第 8 步）：先只读列出结果未知的发布记录（failed-unknown 与带标记、lease 已过期的
+#    stored_local；自动核对从不释放文章），在列表上决定后再逐条 --found <ID> / --absent <ID>，每条一次调用。
+#    --found 要求普通文件、有候选时文件属于候选（或候选在该路径的历史中）；legacy 报告在另一仓库或分支时
+#    --found <ID> --target <owner/repo:branch> --path <P> [--commit <40 位 SHA>]。优先处理文章仍在窗口内或与待发快照重叠的记录
 docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
   --entrypoint /usr/local/bin/rss-ai-news \
   rss-ai-news-scheduler --config-dir /app/configs publish-audit

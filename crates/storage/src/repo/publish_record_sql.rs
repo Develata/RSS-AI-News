@@ -366,7 +366,8 @@ pub(super) const RECORD_AUTHORIZED_WRITE_SQL: &str = "UPDATE publish_records SET
 /// built-in `lower()` folds ASCII only; the PostgreSQL variant uses
 /// `translate` for the same result on non-ASCII text. A marked row without
 /// a recorded path holds nothing: migration 0011 made every such row
-/// failed-unknown, and the settle resolves it.
+/// failed-unknown (legacy), and the operator resolves it with
+/// `publish-audit --found` / `--absent`; the settle never decides one.
 pub(super) const FIND_REMOTE_DESTINATION_HOLDER_SQLITE_SQL: &str = r#"
 SELECT id FROM publish_records
 WHERE id <> $1

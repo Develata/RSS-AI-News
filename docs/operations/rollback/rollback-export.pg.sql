@@ -24,6 +24,7 @@ WHERE (r.state IN ('published_local', 'published_remote') AND r.updated_at >= u.
 \o rollback-list.txt
 SELECT e.id, e.export_kind, e.category_key, e.report_date, e.state,
        e.remote_target, e.commit_sha, e.remote_published_at, e.local_path, e.local_stored_at,
+       e.local_pending_rename,
        (SELECT string_agg(i.article_id::text, ' ' ORDER BY i.position)
         FROM publish_items i WHERE i.publish_record_id = e.id) AS article_ids
 FROM rollback_exported e

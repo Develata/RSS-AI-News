@@ -26,6 +26,7 @@ WHERE (r.state IN ('published_local', 'published_remote')
 .mode list
 SELECT e.id, e.export_kind, e.category_key, e.report_date, e.state,
        e.remote_target, e.commit_sha, e.remote_published_at, e.local_path, e.local_stored_at,
+       e.local_pending_rename,
        (SELECT group_concat(i.article_id, ' ')
         FROM (SELECT article_id FROM publish_items
               WHERE publish_record_id = e.id ORDER BY position) i) AS article_ids

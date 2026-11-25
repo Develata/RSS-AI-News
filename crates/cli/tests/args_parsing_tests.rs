@@ -755,3 +755,134 @@ async fn args_parsing_parses_publish_audit() {
         );
     }
 }
+
+/// DR-R8-6: every command the upgrade and rollback checklists give
+/// (troubleshooting.md §升级 / 回滚清单 steps 6-8 and the rollback steps;
+/// docker-and-scheduler.md step 6; ci-and-release.md §镜像版本提升 step 6),
+/// with the placeholders filled in, parses against this CLI.
+#[test]
+fn runbook_commands_parse() {
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+    let runbook: &[&[&str]] = &[
+        &[
+            "--config-dir",
+            "/app/configs",
+            "--output-format",
+            "json",
+            "migrate",
+            "check",
+        ],
+        &["--config-dir", "/app/configs", "migrate", "run"],
+        &["--config-dir", "/app/configs", "publish-audit"],
+        &[
+            "--config-dir",
+            "/app/configs",
+            "publish-audit",
+            "--found",
+            "7",
+        ],
+        &[
+            "--config-dir",
+            "/app/configs",
+            "publish-audit",
+            "--found",
+            "7",
+            "--path",
+            "archive/ai/2026/20261125.md",
+        ],
+        &[
+            "--config-dir",
+            "/app/configs",
+            "publish-audit",
+            "--found",
+            "7",
+            "--target",
+            "owner/repo:branch",
+            "--path",
+            "archive/ai/2026/20261125.md",
+        ],
+        &[
+            "--config-dir",
+            "/app/configs",
+            "publish-audit",
+            "--found",
+            "7",
+            "--target",
+            "owner/repo:branch",
+            "--path",
+            "archive/ai/2026/20261125.md",
+            "--commit",
+            SHA,
+        ],
+        &[
+            "--config-dir",
+            "/app/configs",
+            "publish-audit",
+            "--absent",
+            "7",
+        ],
+        &[
+            "--config-dir",
+            "/app/configs",
+            "--category",
+            "ai",
+            "publish",
+            "--date",
+            "2026-11-25",
+            "--force",
+        ],
+        &[
+            "--config-dir",
+            "/app/configs",
+            "--category",
+            "ai",
+            "backfill",
+            "--target",
+            "ai",
+            "--repair-publish-skipped",
+        ],
+        &[
+            "--config-dir",
+            "/app/configs",
+            "--category",
+            "ai",
+            "backfill",
+            "--target",
+            "ai",
+            "--repair-publish-skipped",
+            "--date-from",
+            "2026-11-01",
+            "--date-to",
+            "2026-11-25",
+        ],
+        &[
+            "--config-dir",
+            "/app/configs",
+            "backfill",
+            "--target",
+            "extract",
+            "--include-legacy-discovered",
+        ],
+        &[
+            "--config-dir",
+            "/app/configs",
+            "--category",
+            "ai",
+            "backfill",
+            "--target",
+            "extract",
+            "--include-legacy-discovered",
+            "--date-from",
+            "2026-11-01",
+        ],
+        &["--config-dir", "/app/configs", "ingest"],
+        &["--config-dir", "/app/configs", "publish-all"],
+        &["--config-dir", "/app/configs", "doctor", "--deep"],
+    ];
+    for args in runbook {
+        let argv: Vec<&str> = std::iter::once("rss-ai-news")
+            .chain(args.iter().copied())
+            .collect();
+        Cli::try_parse_from(&argv).unwrap_or_else(|error| panic!("{argv:?}: {error}"));
+    }
+}

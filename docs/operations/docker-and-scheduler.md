@@ -174,9 +174,11 @@ docker run --rm --env-file .env \
    写者已停、新二进制又不能续跑它，只能用新二进制 `reindex --abort <id>` 中止后再 `migrate run`。
 6. **从 v0.10.x 升级时，确认被隔离的旧发布记录**：按 [./troubleshooting.md](./troubleshooting.md) §升级 / 回滚清单第 8 步，
    用同一服务一次性运行，分两次调用：先 `rss-ai-news --config-dir /app/configs publish-audit` 只读列表，再逐条
-   `--found <ID>` / `--absent <ID>`（旧报告在另一仓库或分支：`--found <ID> --target <owner/repo:branch> --path <P> [--commit <SHA>]`）。
-   自动核对从不释放文章，未确认的记录会一直占住其文章，与之重叠的快照也停在发送前等待；优先处理文章仍在窗口内或与待发快照
-   重叠的记录。对今天（或接近窗口下沿的昨天）的记录 `--absent` 后，立即
+   `--found <ID>` / `--absent <ID>`。`--found` 要求该路径在固定的 HEAD 上是普通文件，有候选的记录还要求文件是候选或候选出现在
+   该路径的历史中；legacy 记录的报告在另一仓库或分支时用 `--found <ID> --target <owner/repo:branch> --path <P> [--commit <SHA>]`
+   （`--target` 需 `--found` 与 `--path`，`--commit` 为 40 位十六进制、需 `--target`）。自动核对从不释放文章，未确认的记录
+   （failed-unknown，以及带标记、lease 已过期的 `stored_local`）会一直占住其文章，与之重叠的快照也停在发送前等待；
+   `--absent` 让它们成为终态。优先处理文章仍在窗口内或与待发快照重叠的记录。对今天（或接近窗口下沿的昨天）的记录 `--absent` 后，立即
    `rss-ai-news --config-dir /app/configs --category <K> publish --date <D> --force` 补发（按此刻的 `candidate_window_hours` 选稿）。
    之后按第 8 步的查询决定是否跑 `backfill --target ai --repair-publish-skipped`（按分类）与
    `backfill --target extract --include-legacy-discovered`（它同时重置窗内 `failed` 条目，用 `--category` / `--date-from` 限定）。
