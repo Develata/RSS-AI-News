@@ -299,7 +299,8 @@ R5-6 写回规则、R5-7 原子登记与 R5-9 发送前复核（演变过程见 
 **B2 本地路径跨日期冲突（2026-11-24；Develata 批准；R8 D2 修订，取代 R7 N3 的写前预约）**：validate-config 与 publish-all 的碰撞
 检查只按一个日期渲染（plan/04 §4.1.1），`{MM}/{DD}` 与 `{DD}/{MM}` 这样的模板会在不同日期把两个分类映射到同一文件。store_local 的
 顺序（R8 D2，Develata 批准）：**临时文件 → 一个数据库事务 → 改名**。
-1. 报告写入目标目录内的新临时文件（`LocalFsTarget::stage_local`：与目标同一目录、0600 创建、写入并 fsync、改成最终权限），目标路径不动；
+1. 报告写入目标目录内的新临时文件（`LocalFsTarget::stage_local`：与目标同一目录、0600 创建、写入并 fsync、改成最终权限，再 fsync
+   该目录，使提交之后的崩溃不会丢掉这个临时文件），目标路径不动；
 2. 一个事务（`commit_local_store`）：查询另一个分类、`local_path` 相同的记录（任何状态，取 id 最小者；按存储的拼写比较，即
    `local_output_dir` 与相对路径的拼接，不规范化），有则回滚；否则以 owner 与 `rendered` 为守卫推进记录（本地发布 → `published_local`
    并晋升文章；远端模式 → `stored_local`），写入 `local_path` 与 `local_pending_rename`（临时文件的路径）。SQLite 先执行推进 UPDATE 取得
@@ -312,7 +313,10 @@ R5-6 写回规则、R5-7 原子登记与 R5-9 发送前复核（演变过程见 
 报告改名失败。之后每次运行的 maintenance（`run_publish_maintenance`）处理提交已超过一个发布 lease 的待改名记录：临时文件仍在 → 改名
 就位（就是那次提交的内容，不需重渲染）；已有更晚的记录登记了同一路径（`superseded`）→ 丢弃临时文件、不覆盖更新的报告；临时文件
 已不在（先前的改名已完成）→ 清标记，目标文件若也不在则报告 `publish_local_file_missing`，以 `rebuild-report --publish-id <id>` 重建。
-存在持有者则不改名：丢弃临时文件，记录以 `local_path_conflict` 终态 `failed`，`last_error` 写明路径、两个分类与持有记录的 id，并建议
+**与决定的差异（待 Develata 签认）**：D2 写的是"下一次运行从快照重新生成缺失或过期的文件"。实现改为把提交时已持久的临时文件
+改名就位：它就是该记录提交时的那次渲染（重渲染需要分类显示名与标题，maintenance 拿不到；配置若已改，重渲染的字节也不同），提交
+之后的崩溃或改名失败都由它覆盖；只有临时文件与报告都被外部删除时才退回报告 `publish_local_file_missing` 与 `rebuild-report`，不自动
+重新生成。存在持有者则不改名：丢弃临时文件，记录以 `local_path_conflict` 终态 `failed`，`last_error` 写明路径、两个分类与持有记录的 id，并建议
 在路径模板中加入 `{category_key}`；`publish_failed` 事件带 `local_path` / `holder_publish_record_id` / `holder_category_key`。
 租约已失 → `Conflicted`，文章已不 ready → `ArticleConflict`，两者都丢弃临时文件；提交本身的存储错误（PostgreSQL 上结果可能未知）保留
 临时文件，留给 maintenance。同一分类不在此列（它覆盖自己的文件）。不能分步写入的目标（只有测试替身）仍按旧顺序先写后提交。

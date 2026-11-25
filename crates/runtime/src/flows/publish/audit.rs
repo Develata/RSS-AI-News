@@ -104,7 +104,7 @@ pub struct PathEvidence {
     /// A record with candidates: whether the file there is one of them.
     pub candidate: Option<bool>,
     /// Commits reachable from `commit` that touched `path` since
-    /// `history_since`, at most [`HISTORY_LIMIT`]; `history_truncated` =
+    /// `history_since`, at most ten (`HISTORY_LIMIT`); `history_truncated` =
     /// more did.
     pub history: Vec<RemoteCommit>,
     pub history_truncated: bool,

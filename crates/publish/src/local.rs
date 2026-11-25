@@ -161,6 +161,12 @@ impl LocalFsTarget {
             remove_temp(&temp).await;
             return Err(error.into());
         }
+        // R8 D2: the temp file's directory entry is made durable too, before
+        // the record that names it is committed: after a crash between the
+        // commit and the rename, the committed report must still be there
+        // for the next run to rename into place (its content was fsynced by
+        // `write_temp`).
+        sync_dir(&dir).await;
         // Reported path keeps the configured (non-canonical) spelling.
         let local_path = self.base_dir.join(relative).to_string_lossy().into_owned();
         Ok(Staged {
