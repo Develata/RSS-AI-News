@@ -382,8 +382,10 @@ docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
 
 # 6. 从 v0.10.x 升级时（清单第 8 步）：先只读列出结果未知的发布记录（failed-unknown 与带标记、lease 已过期的
 #    stored_local；自动核对从不释放文章），在列表上决定后再逐条 --found <ID> / --absent <ID>，每条一次调用。
-#    --found 要求普通文件、有候选时文件属于候选（或候选在该路径的历史中）；legacy 报告在另一仓库或分支时
-#    --found <ID> --target <owner/repo:branch> --path <P> [--commit <40 位 SHA>]。优先处理文章仍在窗口内或与待发快照重叠的记录
+#    --found 要求普通文件、有候选时文件属于候选（或候选在该路径的历史中）且只确认记录的路径；已知落地提交 H 不在
+#    最近历史里时 --found <ID> --commit <H>；legacy 报告在另一仓库或分支时
+#    --found <ID> --target <owner/repo:branch> --path <P> [--commit <40 位 SHA>]。unknown 证据项不是"不在"；
+#    "证据已过期"要重新列出（这几条随实现者 A 的 R9 改动生效）。优先处理文章仍在窗口内或与待发快照重叠的记录
 docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
   --entrypoint /usr/local/bin/rss-ai-news \
   rss-ai-news-scheduler --config-dir /app/configs publish-audit

@@ -210,17 +210,24 @@ WHERE target_kind = 'article' AND target_id = ?;
       该提交上；每条记录列出 id、分类、状态、报告日期、`last_error`、记录的路径与候选（或 `none (legacy)`），证据按项列出，每项标明
       目的地、路径与提交：当前渲染路径与记录路径各自的树条目（`file` 及其 blob、`absent`、`symlink`、`submodule`、`directory`）、
       近期触及它的至多 10 个提交，有候选的记录还给出候选在何处出现（`candidate_seen`）。在这份列表上逐条做决定
-   2. 再逐条确认，每条一次调用。确认命令先取证、不写，pretty 输出在写入前打印证据，但决定应在第一次的列表上做：
-      - 报告已在 GitHub 上：`publish-audit --found <ID>`（路径默认取记录的路径，否则取按当前配置渲染的路径；都不是时加
-        `--path <P>`）。该路径在固定的 HEAD 上必须是**普通文件**（symlink、submodule 一律拒绝）；有候选的记录，文件必须是候选之一，
-        或该路径的历史中出现过候选，否则拒绝（`publish_audit_refused`，exit 1，什么都不写）。确认后记录转为 `published_remote`，
-        仍待发布的文章记为已发布；
+   2. 再逐条确认，每条一次调用。确认命令先取证、不写，pretty 输出在写入前打印证据，但决定应在第一次的列表上做。列表里标为
+      `unknown` / 未能核验的证据项（读取超时、限流、截断）**不是**"不在"：不要据此 `--absent`，稍后重新列出。确认时若报告"证据已过期、
+      请重新运行"（记录在取证之后被重新领取或授权），回到第 1 步重新列出、重新判断：
+      - 报告已在 GitHub 上：`publish-audit --found <ID>`。该路径在固定的 HEAD 上必须是**普通文件**（mode 100644 / 100755；symlink、
+        submodule 一律拒绝）；有候选的记录，文件必须是候选之一，或该路径的历史中出现过候选，否则拒绝（`publish_audit_refused`，
+        exit 1，什么都不写）。确认后记录转为 `published_remote`，仍待发布的文章记为已发布。有候选的记录只能确认**它记录的路径**：
+        `--path` 要么省略，要么与记录的路径完全相同；手写的路径含空段、`.`、`..` 或首尾 `/` 一律拒绝；
+      - 有候选的记录，你已知报告落地在某个提交 H，但它不在 HEAD 与最近 10 个提交里（之后同一路径又改了很多次，或 HEAD 上已删除）：
+        `publish-audit --found <ID> --commit <H>`，在记录的目标与路径上核对 H 的树条目是普通文件、blob 属于候选，回执记为 H；
       - legacy 记录（没有记录的写入）的报告在**另一个仓库或分支**（旧版当时配置的目标不同）：
-        `publish-audit --found <ID> --target <owner/repo:branch> --path <P> [--commit <SHA>]`。`--target` 必须与 `--found`、`--path`
-        同用，`--commit`（40 位十六进制）必须与 `--target` 同用（否则 exit 2）；用配置的 token 在该目的地的 HEAD（或给定提交）上只读
-        核对，`P` 须是普通文件，回执记为该目的地的；
+        `publish-audit --found <ID> --target <owner/repo:branch> --path <P> [--commit <SHA>]`。`--target` 只用于 legacy 行，必须与
+        `--found`、`--path` 同用；用配置的 token 在该目的地的 HEAD（或给定提交，40 位十六进制）上只读核对，`P` 须是普通文件，回执记为
+        该目的地的；
       - 报告不在：`publish-audit --absent <ID>`，记录转为 `failed` / `remote_write_absent`，文章回到选稿池；带标记的 `stored_local`
         记录也由此成为终态，不会再被发送。
+
+      以上按 r9-spec Q1–Q4、Q10 的行为写（DR-R9-6）：`--commit` 不带 `--target`、`--path` 的拒绝规则、`unknown` 证据项和"证据已过期"
+      拒绝要等实现者 A 的 R9 发布侧改动合入后才生效；在那之前的二进制上，`--commit` 仍须与 `--target` 同用。
 
    `--absent` 的记录报告日期是**今天**，或是**昨天**而文章已接近选稿窗口下沿时，先查这个分类、这一天还有没有已发布、已确认
    找到或仍未决的记录（DR-R9-6）：

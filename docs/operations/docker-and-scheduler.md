@@ -175,8 +175,9 @@ docker run --rm --env-file .env \
 6. **从 v0.10.x 升级时，确认被隔离的旧发布记录**：按 [./troubleshooting.md](./troubleshooting.md) §升级 / 回滚清单第 8 步，
    用同一服务一次性运行，分两次调用：先 `rss-ai-news --config-dir /app/configs publish-audit` 只读列表，再逐条
    `--found <ID>` / `--absent <ID>`。`--found` 要求该路径在固定的 HEAD 上是普通文件，有候选的记录还要求文件是候选或候选出现在
-   该路径的历史中；legacy 记录的报告在另一仓库或分支时用 `--found <ID> --target <owner/repo:branch> --path <P> [--commit <SHA>]`
-   （`--target` 需 `--found` 与 `--path`，`--commit` 为 40 位十六进制、需 `--target`）。自动核对从不释放文章，未确认的记录
+   该路径的历史中，且只确认记录的路径；已知落地提交 H 不在最近的历史里时用 `--found <ID> --commit <H>`；legacy 记录的报告在另一
+   仓库或分支时用 `--found <ID> --target <owner/repo:branch> --path <P> [--commit <SHA>]`（`--target` 只用于 legacy 行，需 `--found`
+   与 `--path`）。`unknown` 证据项不是"不在"；"证据已过期"的拒绝要重新列出。（后几条按 r9-spec Q1–Q4、Q10，随实现者 A 的 R9 改动生效。）自动核对从不释放文章，未确认的记录
    （failed-unknown，以及带标记、lease 已过期的 `stored_local`）会一直占住其文章，与之重叠的快照也停在发送前等待；
    `--absent` 让它们成为终态。优先处理文章仍在窗口内或与待发快照重叠的记录。对今天（或接近窗口下沿的昨天）的记录 `--absent` 后，
    先按第 8 步的查询确认这个分类、这一天没有已发布、已确认找到或仍未决的记录，才立即
