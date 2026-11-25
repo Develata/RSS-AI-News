@@ -878,6 +878,20 @@ fn runbook_commands_parse() {
         &["--config-dir", "/app/configs", "ingest"],
         &["--config-dir", "/app/configs", "publish-all"],
         &["--config-dir", "/app/configs", "doctor", "--deep"],
+        // DR-R9-5: the rollback's write probe (run with the old image; also parses here).
+        &[
+            "--config-dir",
+            "/app/configs",
+            "--db-path",
+            "/app/data-restored/rss-ai-news.db",
+            "backfill",
+            "--target",
+            "extract",
+            "--date-from",
+            "2099-01-01",
+            "--date-to",
+            "2099-01-01",
+        ],
     ];
     for args in runbook {
         let argv: Vec<&str> = std::iter::once("rss-ai-news")

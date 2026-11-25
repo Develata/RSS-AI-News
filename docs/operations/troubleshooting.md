@@ -176,27 +176,31 @@ WHERE target_kind = 'article' AND target_id = ?;
    `pg_dump`（例如 `pg_dump --format=custom --file=rss-ai-news-pre-<version>.dump "$DATABASE_URL"`）。确认备份文件非空再继续
 6. 预检：用新镜像跑 `migrate check`，按结果分三种：
    - exit 0：没有待应用迁移（例如本版不含新迁移），跳过第 7 步的 `migrate run`；
-   - exit 1 且错误种类为 `migrate_check_pending`：消息列出本次要应用的版本，与发布说明核对一致后继续；
+   - exit 1 且错误种类为 `migrate_check_pending`：消息列出本次要应用的版本和已应用的个数，与发布说明核对**完全一致**才继续。
+     从 v0.10.x 升到 v0.11.0 必须是 `pending: [8, 9, 10, 11], applied: 7`：已应用的历史先经校验、是合法前缀，7 个即 1–7。
+     其它集合（例如指错 SQLite 路径时写池新建的空库是 `pending: [1, …, 11], applied: 0`）都停下（DR-R9-7）；
    - 其它（`migrate_check_drift`：checksum 不同、有未成功的行、有缺口或有本镜像不认识的版本——同时缺新版本时也是它；
      或连不上库、权限不足等）：停下排查，不要 `migrate run`。
 
-   这一步可能正常地非零退出，所以脚本里要用 `if` 包住，并加全局 flag `--output-format json`（写在 `migrate` 之前）读
-   `errors[0].kind`，例如：
+   这一步可能正常地非零退出，所以脚本里要用 `if` 包住，并加全局 flag `--output-format json`（写在 `migrate` 之前），按错误种类
+   **和**完整的待应用集合放行，例如：
 
    ```sh
+   expected='pending: [8, 9, 10, 11], applied: 7'   # 本次升级：已应用 1–7，待应用恰为 8–11
    if out=$(docker compose -f docker-compose.scheduler.yml run --rm --no-deps --entrypoint /usr/local/bin/rss-ai-news \
        rss-ai-news-scheduler --config-dir /app/configs --output-format json migrate check); then
        echo "no pending migration"
    else
        case "$out" in
-           *'"kind":"migrate_check_pending"'*) echo "pending: continue with migrate run" ;;
+           *'"kind":"migrate_check_pending"'*"$expected"*) echo "pending 8-11 on 1-7: continue with migrate run" ;;
            *) echo "$out" >&2; exit 1 ;;
        esac
    fi
    ```
 7. 只跑**一次**显式 `migrate run`（单进程）。SQLite 上 sqlx 0.9.1 的迁移锁是空操作，两个新版进程同时从旧 schema 启动会重做
    同一迁移（从 0007 升级时报 `duplicate column name: stage_attempt_count`）；旧版进程遇到新迁移则因未知版本失败。
-   之后 `migrate check` 应 exit 0；若仍报活动 reindex job，只能用新二进制 `reindex --abort <id>` 中止后再迁移
+   之后再跑一次 `migrate check`，必须 exit 0，否则停下（脚本里不用 `if` 包它，让 `set -e` 生效）；若仍报活动 reindex job，只能用
+   新二进制 `reindex --abort <id>` 中止后再迁移
 8. **处理被隔离的旧记录**（从 v0.10.x 升级时必做；ADR 0012 §3）。迁移 0011 会把旧版进入过远端阶段、却没有回执的发布记录
    一律标成"结果未知"：旧版既不记录写到哪里，也不记录写了什么，这类记录的报告可能已经发到 GitHub。它们会一直占住快照里的文章，
    与它们重叠的、升级前已冻结的新快照也会停在发送前等待。自动核对（settle）只在 GitHub 上找到报告时确认记录，从不释放文章：

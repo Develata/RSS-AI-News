@@ -359,13 +359,26 @@ docker compose -f docker-compose.scheduler.yml stop rss-ai-news-scheduler
 # 4. 备份数据库（回滚只能靠它；清单第 5 步）：SQLite 把库文件及 -wal/-shm 整组复制到单独目录，PostgreSQL 用 pg_dump
 
 # 5. 预检，再用同一服务一次性 migrate；entrypoint 换成 CLI，版本与随后启动的 scheduler 相同。
-#    migrate check：exit 0 = 无待应用迁移，跳过 migrate run；migrate_check_pending = 继续；其它错误停下（清单第 6 步）
+#    migrate check：exit 0 = 无待应用迁移，跳过 migrate run；migrate_check_pending 且待应用集合恰为本次的
+#    （v0.10.x → v0.11.0：pending: [8, 9, 10, 11], applied: 7）= 继续；其它一律停下（清单第 6 步，DR-R9-7）
+expected='pending: [8, 9, 10, 11], applied: 7'
+if out=$(docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
+  --entrypoint /usr/local/bin/rss-ai-news \
+  rss-ai-news-scheduler --config-dir /app/configs --output-format json migrate check); then
+  echo "no pending migration"
+else
+  case "$out" in
+    *'"kind":"migrate_check_pending"'*"$expected"*)
+      docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
+        --entrypoint /usr/local/bin/rss-ai-news \
+        rss-ai-news-scheduler --config-dir /app/configs migrate run ;;
+    *) echo "$out" >&2; exit 1 ;;
+  esac
+fi
+# 5a. 迁移之后 migrate check 必须 exit 0（不包 if，set -e 下失败即停）
 docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
   --entrypoint /usr/local/bin/rss-ai-news \
   rss-ai-news-scheduler --config-dir /app/configs migrate check
-docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
-  --entrypoint /usr/local/bin/rss-ai-news \
-  rss-ai-news-scheduler --config-dir /app/configs migrate run
 
 # 6. 从 v0.10.x 升级时（清单第 8 步）：先只读列出结果未知的发布记录（failed-unknown 与带标记、lease 已过期的
 #    stored_local；自动核对从不释放文章），在列表上决定后再逐条 --found <ID> / --absent <ID>，每条一次调用。
