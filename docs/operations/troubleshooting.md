@@ -318,25 +318,42 @@ WHERE target_kind = 'article' AND target_id = ?;
 1. 停 scheduler、宿主 cron 和所有手工 writer，确认没有 job 在跑（同升级第 4 步）
 2. 仍用**升级后**的镜像处理结果未知的记录：先 `publish-audit` 列表，再逐条 `--found <ID>` / `--absent <ID>`（同升级第 8 步）。
    确认不了的会在下一步以 `unresolved` 导出，它们的文章按已发布处理、日期也被关上：宁可暂不发布，也不重复发布
-3. **恢复之前**，从升级后的库导出升级以来发布过的记录，以及仍结果未知的记录：记录 id、分类、日期、远端回执
-   （`remote_target` / `commit_sha` / `remote_published_at`）、本地回执（`local_path` / `local_stored_at`）、未决写入的证据
-   （`unverified_write_path` / `unverified_write_blob_shas` / `unverified_write_authorized_at`）和快照文章 id。在 compose
-   目录里新建一个空目录（例如 `rollback-export/`），把 [rollback/](./rollback/) 的四个 SQL 脚本复制进去，在这个目录里运行（只读）：
-   - SQLite：`sqlite3 -readonly -bail ../data/rss-ai-news.db < rollback-export.sqlite.sql`
-   - PostgreSQL：`psql "<升级后的库 URL>" -X -v ON_ERROR_STOP=1 -f rollback-export.pg.sql`（只建临时视图）
+3. **恢复之前**，先让本地报告全部就位，再导出（DR-R10-1）。恢复出的 v0.10.x 库没有 `local_pending_rename` 列：本地已经提交、
+   报告却还在临时文件里（没有改名到 `local_path`）的记录，回滚之后再没有任何东西会把它改名到位。
+   1. 第 1 步已停掉所有 writer；从最后一个 writer 停下起，至少再等一个发布 lease（`[lease].publish_duration_seconds`，默认
+      600 秒）。然后在 compose 目录（`docker-compose.scheduler.yml` 所在的目录）里，用**升级后**的镜像运行：
+      ```sh
+      docker compose -f docker-compose.scheduler.yml run --rm --no-deps --entrypoint /usr/local/bin/rss-ai-news \
+        rss-ai-news-scheduler --config-dir /app/configs publish-maintenance
+      ```
+      它只运行发布 maintenance（回收过期的 lease、终结预算耗尽的记录、把待改名的本地报告改名到位），与每次发布入口用同一套改名、
+      最终权限（沿用被替换文件的权限）、fsync 与内容核对；只处理本地文件，不访问 GitHub；按正常写入路径打开数据库。必须
+      **exit 0**（`Publish maintenance done: no pending local renames left.`）才继续。exit 1 时它逐条列出
+      `record <ID> <P> (<原因>): …`：
+      - `within_lease`：提交不到一个 lease，没有处理。说明刚有 writer 写过：回到第 1 步确认都已停下，等满一个 lease 再运行；
+      - `not_taken`：一次至多处理 500 条，本次没轮到：再运行一次；
+      - `report_missing`：临时文件已不在，`P` 上也不是提交的那份报告（或不是普通文件）。按下一行的 `hint:`，在同一服务里（同上的
+        `docker compose … run`）运行 `rss-ai-news --config-dir /app/configs rebuild-report --publish-id <ID> --output <P>`，再运行
+        `publish-maintenance`；
+      - `failed`：附错误（权限、磁盘等），排除之后再运行。
+
+      不要手工 `mv` 临时文件：临时文件提交前一直是 0600，手工改名得到的报告别的 uid 读不了，原来的权限也丢了（DR-R10-1）。
+   2. 再从升级后的库导出升级以来发布过的记录，以及仍结果未知的记录：记录 id、分类、日期、远端回执
+      （`remote_target` / `commit_sha` / `remote_published_at`）、本地回执（`local_path` / `local_stored_at`）、未决写入的证据
+      （`unverified_write_path` / `unverified_write_blob_shas` / `unverified_write_authorized_at`）和快照文章 id。在 compose
+      目录里新建一个空目录（例如 `rollback-export/`），把 [rollback/](./rollback/) 的四个 SQL 脚本复制进去，进入这个目录运行（只读）：
+      - SQLite：`sqlite3 -readonly -bail ../data/rss-ai-news.db < rollback-export.sqlite.sql`
+      - PostgreSQL：`psql "<升级后的库 URL>" -X -v ON_ERROR_STOP=1 -f rollback-export.pg.sql`（只建临时视图）
+
+      仍有任何记录带 `local_pending_rename`（不论状态）时导出拒绝，不写任何输出文件：SQLite 先逐条列出
+      `pending local rename: record <ID> …`，再报 `CHECK constraint failed: run_publish_maintenance_until_it_exits_0`，exit 1；
+      PostgreSQL 报 `rollback export refused: pending local renames remain …`，psql exit 3。这时回到上一步。`publish-maintenance`
+      已经 exit 0、导出仍然拒绝，只可能是一条有 `local_pending_rename` 却没有 `local_path` 的行（`(no local_path)`；程序从不这样写，
+      maintenance 也看不到它）：停下排查，不要继续回滚。
 
    得到 `rollback-list.txt`（给人看：每条记录一行，`export_kind` 为 `published` 或 `unresolved`，末列是快照文章 id）和
-   `rollback-data.sql`（第 7、8 步读它），以及本地文件的处置清单 `rollback-files.txt` 与脚本 `rollback-files.sh`（DR-R9-4）。
-   处置清单列出**每一条** `local_pending_rename` 非空的记录，不论状态——本地已经提交、报告却还在临时文件里，没有改名到
-   `local_path`（新版本下一次 publish 的维护步骤才会改名）——并按升级后库里**全部**记录判断同一 `local_path` 上有没有更晚的
-   本地提交：最新的那份改名到位，被取代的临时文件删除，与新版本维护的规则相同；不要凭 `rollback-list.txt` 手工 `mv`，那份清单不含
-   未发布的本地提交。脚本里是容器内的路径（临时文件是 `/app/output/...` 的绝对路径，`local_path` 按配置可能是相对 `/app` 的
-   `output/...`），所以在同一容器挂载里执行，不要在宿主上原样执行（仍用升级后的镜像，scheduler 停着）：
-   ```sh
-   docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T --entrypoint /bin/sh rss-ai-news-scheduler -s < rollback-files.sh
-   ```
-   清单为空时跳过。所有文件随 handoff 一起保存。恢复出的 v0.10.x 库没有 0008–0011 加的列（`local_pending_rename`、
-   `unverified_write_*` 等），这些信息此后只在导出清单里。"升级以来"从 `_sqlx_migrations` 里本次升级的第一条迁移
+   `rollback-data.sql`（第 7、8 步读它）。`publish-maintenance` 的输出与这两个文件一起随 handoff 保存。恢复出的 v0.10.x 库没有
+   0008–0011 加的列（`unverified_write_*` 等），这些信息此后只在导出清单里。"升级以来"从 `_sqlx_migrations` 里本次升级的第一条迁移
    （版本 ≥ 8）的 `installed_on` 往前留一天余量：SQLite 的 `installed_on` 是秒级的 `YYYY-MM-DD HH:MM:SS`（UTC），程序写的时间是
    RFC 3339（`…T…Z`），脚本两边都经 `datetime()` 规范化后再比较；PostgreSQL 的 `installed_on` 取数据库时钟，余量也覆盖它与程序
    主机时钟的偏差。余量多导出的、升级前就已发布的记录在第 7 步什么都不改
@@ -426,7 +443,7 @@ WHERE target_kind = 'article' AND target_id = ?;
 9. 第 8 步的两项都处理完以后，启动旧镜像（`docker compose ... up -d`），再恢复宿主 cron。`doctor --deep` 会对第 7、8 步标记的文章报 I5
    （`articles.published => successful publish record`）：它们的发布记录在导出清单里，不在这个库里。这是回滚的预期结果，不要
    "修复"
-10. 写 handoff：回滚原因与时间、`rollback-list.txt`、`rollback-files.txt`、第 7、8 步的输出，以及逐条接受的
+10. 写 handoff：回滚原因与时间、第 3 步 `publish-maintenance` 的输出、`rollback-list.txt`、第 7、8 步的输出，以及逐条接受的
     `article not in this database` 与仍开放的日期
 
 ## 相关文档

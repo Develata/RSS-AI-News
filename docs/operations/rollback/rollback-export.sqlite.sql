@@ -1,11 +1,27 @@
 -- Rollback step 3 (docs/operations/troubleshooting.md, rollback checklist).
--- Run on the UPGRADED SQLite database (writers stopped) before restoring the
--- backup, from an empty directory that keeps the output:
+-- Run on the UPGRADED SQLite database (writers stopped, `publish-maintenance`
+-- exited 0) before restoring the backup, from an empty directory that keeps
+-- the output:
 --   sqlite3 -readonly -bail /path/to/data/rss-ai-news.db < rollback-export.sqlite.sql
--- Writes rollback-list.txt (one line per record, for people),
--- rollback-data.sql (read by rollback-mark.sqlite.sql) and the file
--- disposition rollback-files.txt / rollback-files.sh. Reads the v0.11 schema.
+-- Writes rollback-list.txt (one line per record, for people) and
+-- rollback-data.sql (read by rollback-mark.sqlite.sql). Reads the v0.11 schema.
 .bail on
+-- DR-R10-1 (Develata's F2): the restored v0.10.x database has no
+-- local_pending_rename column, so a local report still in its temp file
+-- would be lost to the rollback. `rss-ai-news publish-maintenance` (upgraded
+-- image, every writer stopped, one publish lease waited) renames them with
+-- the runtime's own final mode, fsync and content check. The export refuses
+-- while any record still has a pending rename, whatever its state or
+-- local_path: it lists them, then the CHECK fails and `-bail` stops the
+-- script before any output file is written.
+SELECT 'pending local rename: record ' || id || ' ' || state || ' '
+       || COALESCE(local_path, '(no local_path)') || ' ' || local_pending_rename
+FROM publish_records WHERE local_pending_rename IS NOT NULL ORDER BY id;
+CREATE TEMP TABLE rollback_guard (
+    pending_local_renames INTEGER
+        CONSTRAINT run_publish_maintenance_until_it_exits_0 CHECK (pending_local_renames = 0));
+INSERT INTO rollback_guard
+SELECT COUNT(*) FROM publish_records WHERE local_pending_rename IS NOT NULL;
 -- Every record the newer version published since the upgrade (with one day
 -- of margin before the first migration the upgrade applied; a record
 -- published shortly before the upgrade is exported too, which the mark step
@@ -27,8 +43,7 @@ WHERE (r.state IN ('published_local', 'published_remote')
 .mode list
 SELECT e.id, e.export_kind, e.category_key, e.report_date, e.state,
        e.remote_target, e.commit_sha, e.remote_published_at, e.local_path, e.local_stored_at,
-       e.local_pending_rename, e.unverified_write_path, e.unverified_write_blob_shas,
-       e.unverified_write_authorized_at,
+       e.unverified_write_path, e.unverified_write_blob_shas, e.unverified_write_authorized_at,
        (SELECT group_concat(i.article_id, ' ')
         FROM (SELECT article_id FROM publish_items
               WHERE publish_record_id = e.id ORDER BY position) i) AS article_ids
@@ -47,38 +62,4 @@ SELECT 'INSERT INTO rollback_articles VALUES (' || a.id || ', ' || quote(a.conte
 FROM rollback_exported e
 JOIN publish_items i ON i.publish_record_id = e.id
 JOIN articles a ON a.id = i.article_id;
--- R4 (DR-R9-4): every record with a pending rename (a local store that
--- committed and has not renamed its temp file into place), in any state, and
--- the newest other local commit at the same path, over ALL records. The
--- newest commit's temp file goes into place; an older one is superseded and
--- its temp file is removed, as the newer version's maintenance would do.
--- rollback-files.sh does that; run it where the paths resolve: inside the
--- scheduler container (working directory /app, the same mounts).
-CREATE TEMP VIEW rollback_pending_renames AS
-SELECT p.id, p.category_key, p.report_date, p.state, p.local_path, p.local_pending_rename,
-       p.local_stored_at,
-       (SELECT n.id FROM publish_records n
-        WHERE n.id <> p.id AND n.local_path = p.local_path AND n.local_stored_at IS NOT NULL
-          AND (julianday(n.local_stored_at) > julianday(p.local_stored_at)
-               OR (julianday(n.local_stored_at) = julianday(p.local_stored_at) AND n.id > p.id))
-        ORDER BY julianday(n.local_stored_at) DESC, n.id DESC LIMIT 1) AS superseded_by
-FROM publish_records p
-WHERE p.local_pending_rename IS NOT NULL;
-.output rollback-files.txt
-.headers on
-SELECT id, category_key, report_date, state, local_path, local_pending_rename, local_stored_at,
-       superseded_by,
-       CASE WHEN superseded_by IS NULL THEN 'move into place' ELSE 'remove: superseded' END AS action
-FROM rollback_pending_renames
-ORDER BY id;
-.output rollback-files.sh
-.headers off
-SELECT '# rollback file disposition (DR-R9-4): run inside the scheduler container, working directory /app';
-SELECT CASE WHEN superseded_by IS NULL
-         THEN 'if [ -e ' || '''' || replace(local_pending_rename, '''', '''\''''') || '''' || ' ]; then mv -f -- ' || '''' || replace(local_pending_rename, '''', '''\''''') || '''' || ' ' || '''' || replace(local_path, '''', '''\''''') || ''''
-              || '; else echo missing: ' || '''' || replace(local_pending_rename, '''', '''\''''') || '''' || '; fi'
-         ELSE 'rm -f -- ' || '''' || replace(local_pending_rename, '''', '''\''''') || '''' || ' # record ' || id || ' superseded by record ' || superseded_by
-       END
-FROM rollback_pending_renames
-ORDER BY id;
 .output stdout
