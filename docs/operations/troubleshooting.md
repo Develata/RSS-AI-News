@@ -343,18 +343,24 @@ WHERE target_kind = 'article' AND target_id = ?;
      日期：它的 active 键没有终态记录，或恢复库里没有 active 的 render / selection_policy 规则、算不出旧版会用的键
 
    可以重复执行，第二遍的计数都是 0
-8. 第 7 步列出 `article not in this database` 时：scheduler 仍停着，用旧镜像只跑一次 `ingest`（不要 `run` / `publish`），旧版会
-   重新抓到这些文章；然后在同一目录再运行一遍第 7 步的脚本，它按 `canonical_link` 把它们标为已发布。之后仍列出的，是源里已经
-   没有或抓取失败的文章：旧版以后若再抓到它们，可能把它们选进日报，这是回滚的剩余风险，记进 handoff。
+8. 第 7 步列出 `article not in this database` 时：scheduler 仍停着，用旧镜像只跑 `ingest`（不要 `run` / `publish`），旧版会
+   重新抓到这些文章；然后在同一目录再运行一遍第 7 步的脚本，它按 `canonical_link` 把它们标为已发布。
+
+   **在旧版上恢复发布之前**（启动 scheduler，或恢复 crontab 里的 `run` / `publish` / `publish-all` 行），每一行
+   `article not in this database` 都必须处理掉（DR-R9-3）：要么等源再次列出它，再跑一次 `ingest` 和第 7 步的脚本，直到这一行
+   不再出现；要么在 handoff 里逐条写明接受风险（文章 id、链接、为什么接受）。标记只作用于库里已有的行：第二遍标记之后才首次
+   抓到的文章，旧版会当作新文章选进日报，再发一次（证明里实测复现）。这是 Develata 签字接受的剩余风险（E1 / B10），见
+   [ADR 0012](../adr/0012-per-stage-publish-budget-and-snapshot-ownership.md) §3 的残留清单。
 
    第 7 步列出 `report date not closed` 时：旧版不得为这些日期发布。不要手工 `publish --date <日期>`（也不要 `--force`）。旧版
    `publish` / `publish-all`（以及包含它的 `run`）不带 `--date` 时按 **UTC** 取当天日期（v0.10.4 `today_utc`），与
    `target_timezone` 无关：若其中有 UTC 的今天，等 UTC 这一天过去再启动 scheduler，或在那之前注释掉 crontab 里的推送行和 `run`
    行（只留 `ingest` / `ai-run`）
-9. 启动旧镜像（`docker compose ... up -d`），再恢复宿主 cron。`doctor --deep` 会对第 7、8 步标记的文章报 I5
+9. 第 8 步的两项都处理完以后，启动旧镜像（`docker compose ... up -d`），再恢复宿主 cron。`doctor --deep` 会对第 7、8 步标记的文章报 I5
    （`articles.published => successful publish record`）：它们的发布记录在导出清单里，不在这个库里。这是回滚的预期结果，不要
    "修复"
-10. 写 handoff：回滚原因与时间、`rollback-list.txt`、第 7、8 步的输出，以及仍未处理的遗留项
+10. 写 handoff：回滚原因与时间、`rollback-list.txt`、`rollback-files.txt`、第 7、8 步的输出，以及逐条接受的
+    `article not in this database` 与仍开放的日期
 
 ## 相关文档
 
