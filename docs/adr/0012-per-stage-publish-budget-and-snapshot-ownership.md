@@ -11,7 +11,9 @@
   P5 的 `--target <owner/repo:branch>` / `--commit <SHA>`、P4 只读处理（lease 已过期的 `stored_local` 由 settle / `publish-audit`
   找到即推进，否则不动，从不发送）、NULL 分数规则（O3，在另一分支完成）；2026-11-25 R9：E1（回滚中旧版首次重新抓取的文章
   列为残留）、E2（有候选的记录可 `publish-audit --found <ID> --commit <H>`，不带 `--target`，只在记录的目标与 P 上核对）、E3（D1 的
-  措辞：HEAD 或前 10 个历史提交中的正匹配即找到））
+  措辞：HEAD 或前 10 个历史提交中的正匹配即找到）；2026-11-26 R10：F1（未发布构建迁移过的数据库不受支持，见 §3 末）、F2（回滚的
+  文件处置并入二进制：`publish-maintenance`）、F3（第 6 轮为收尾审查）、F4（三项高影响的部分修复：两项写入 runbook，`candidate seen`
+  一项在代码中，R10-4））
 - 来源：RSS-AI-News 审计报告 2026-11-21（main `f420d95`），§2 P1 第 5、6、7 项与 §2 表格"多报告重试会重复建 commit"；
   Codex 盲审与对抗核查均判 BLOCKER / SHOULD_FIX，复核后机制全部成立
 
@@ -267,7 +269,10 @@ R5-6 写回规则、R5-7 原子登记与 R5-9 发送前复核（演变过程见 
     文件 `100644` / `100755`、symlink `120000`、submodule `160000`、目录；截断的列表里找不到条目是错误，不是"缺失"）、有候选的行该文件
     是否属于 C、两条路径各自的提交历史（至多 10 个，当前渲染路径的历史也列出，L3 的要求），以及候选在何处被看到（HEAD 或历史中的
     提交）。证据错误按记录显示，不致命；读取失败的条目显示为 `unknown`（could not check），不显示为 `absent`，候选查找失败显示为
-    `candidate seen: unknown`（JSON `candidate_unknown = true`），与"没有看到候选"区分（R9 Q10）。
+    `candidate seen: unknown`（JSON `candidate_unknown = true`），与"没有看到候选"区分（R9 Q10）。R10-4（F4 c）：有候选的记录，候选
+    状态一开始就是 unknown，只有查找完成后才成为"看到"或"没有看到"；HEAD 或目标读不到、查找从未运行时，pretty（`candidate seen:
+    unknown (could not check)`）、JSON（`candidate_unknown = true`、`candidate_status = "unknown"`）与随判定保存的证据摘要（"candidate
+    unknown (not checked)"）都说 unknown，不再说"没有看到"（`a_candidate_not_looked_for_is_unknown`）。
   - `--found <ID> [--path <P>] [--target <owner/repo:branch>] [--commit <SHA>]`：确认报告已落地。所有参数在读取任何东西之前检查
     （R9 Q2，审查 B2 = dry run #6）：手写的 `--path` 必须是规范的仓库路径（无空段、`.`、`..`，无首尾 `/`；`out//day.md` 与
     `out/day.md` 读同一个树条目，却会以另一个键加锁、写回执），`--commit` 必须是 40 位小写十六进制。系统自己构造的路径本就规范：
@@ -357,6 +362,18 @@ maintenance 随之清标记（`a_missing_report_rebuilt_in_place_clears_its_pend
 条，单条失败不中断其余（R9 Q8：此前每次 20 条，20 条永久失败会饿死第 21 条）；超过时以一个 `publish_local_rename_pending` 事件报告
 未处理的条数（`not_processed`）。maintenance 在每个阶段入口运行，`publish` / `publish-all` 还在 init 与终态短路之前先运行一次（R9 Q6，
 审查 B6 = dry run #7：当天重跑一条已终态的记录不进入任何阶段，此前因此永远不改名）。
+R10-2（第 5 轮审查 BLOCKER 4）：只有"不存在"（`NotFound`）才算临时文件已不在；查看临时文件的其它任何错误都是错误——保留标记、报告
+`publish_local_rename_pending`、继续处理下一条（此前一律当作"已不在"，而 e32581d 上 P 处的内容若恰好相同就清掉标记）。核对 P 时
+以 `O_NONBLOCK` 只读打开（从不创建），再按打开的描述符 `fstat`，只接受普通文件：FIFO（无写入者时打开就会一直等、有空闲写入者时读取
+会一直等）、设备、socket（根本打不开）都按 `Missing` 处理——保留标记、报告 `publish_local_file_missing`；此前 `fs::read` 遇到 FIFO
+会永远阻塞，每个分类的每个发布入口都卡住（`special_files_at_the_report_path_do_not_hang_the_maintenance`）。内容相同
+（`AlreadyInPlace`）时先 `sync_all` P 的数据，再 fsync 目录、清标记：`rebuild-report --output` 用 `std::fs::write` 写入，从不 sync。
+R10-3（F2）：`rss-ai-news publish-maintenance` 只运行这一套 maintenance（回收过期 lease、终结耗尽的记录、完成待改名的本地报告，与阶段
+入口同一套改名、最终权限、fsync 与内容核对），只接受全局 flag，以写入方式打开存储、只处理本地文件；之后列出**所有**仍有
+`local_pending_rename` 的记录（不论多久之前提交），有任何一条即 exit 1，每条带原因：`within_lease`（提交不到一个发布 lease，未处理）、
+`not_taken`（超出一次 500 条）、`report_missing`（附 `rebuild-report --publish-id <id> --output <P>`）、`failed`（附错误）。回滚
+（runbook 由实现者 B 维护）先停掉所有写入者、等满一个 lease，再运行它，exit 0 之后才导出；导出在仍有待改名记录时失败关闭，由导出
+自己计算 `superseded` 与生成 `rollback-files.sh` 的做法撤销（F2）。
 **与决定的差异（待 Develata 签认）**：D2 写的是"下一次运行从快照重新生成缺失或过期的文件"。实现改为把提交时已持久的临时文件
 改名就位：它就是该记录提交时的那次渲染（重渲染需要分类显示名与标题，maintenance 拿不到；配置若已改，重渲染的字节也不同），提交
 之后的崩溃或改名失败都由它覆盖；只有临时文件与报告都被外部删除时才退回报告 `publish_local_file_missing` 与 `rebuild-report`，不自动
@@ -412,8 +429,26 @@ maintenance 随之清标记（`a_missing_report_rebuilt_in_place_clears_its_pend
 需运维处理（恢复凭据 / 分支，或按 §Consequences 的人工核对步骤）。比对之前的永久错误不在此列：目标漂移（`remote_target_mismatch`）
 与永久的渲染错误仍直接 `failed`（C 非空时为 failed-unknown：永久渲染错误的行由 settle 查找、运维判定，目标漂移的行属于上文
 "settle 够不到的行"）。
-**残留（2026-11-25，R9 之后仍未处理，每条待 Develata 的 D3 签认；D3：本版本引入的问题与承诺修复而未修复的问题之外，v0.10.4 既有
-的问题一并列于此）**：
+**残留（2026-11-25，R9 之后仍未处理；2026-11-26 R10 增补，每条待 Develata 的 D3 签认；D3：本版本引入的问题与承诺修复而未修复的问题
+之外，v0.10.4 既有的问题一并列于此）**：
+- **B1 的行版本可能重复**（R10，待 Develata 的 D3 签认）：行版本是 `updated_at` 与两个计数。释放退还 claim 的计数，而另一台机器的
+  墙钟回拨、恰好写回旧的 `updated_at` 时，版本与取证时相同，基于旧证据的确认能写进去。settle 的"未判定"刷新（只动 `updated_at`）
+  也会让一份仍然有效的确认一直以 `Stale` 被拒，需重新取证。
+- **超过 500 条持续失败的改名**（Q8，待 Develata 的 D3 签认）：每次 maintenance 按提交时刻取最早的 500 条；超过 500 条一直失败时，
+  第 501 条起永远轮不到（事件只计数；`publish-maintenance` 把它们列为 `not_taken`）。
+- **owner / repo 只差大小写的 `--target`**（Q10 d，待 Develata 的 D3 签认）：沿用固定 HEAD 只在 `--target` 与配置的身份逐字节相同时；
+  只差大小写时按另一目的地处理，HEAD 读两次（读取的仍是同一仓库，结论不受影响）。
+- **`--commit` 不必在配置的分支上**（E2，待 Develata 的 D3 签认）：运维给的 H 不核对是否可从分支到达。具体情形：批量写入已建出
+  commit、但 ref 更新失败——该 commit 里 P 是候选，`--found --commit` 会记下一份分支上并不存在的回执。
+- **手写路径的拒绝时机**（Q2，待 Develata 的 D3 签认）：不规范的 `--path` 在读取任何远端之前被拒，但在写入方式打开存储（迁移、登记
+  配置版本）之后。
+- **父目录 fsync 失败后的重试**（Q5，待 Develata 的 D3 签认）：为报告新建目录后 fsync 父目录失败，本次暂存失败；下一次重试时目录已
+  存在，不再新建，也就不再 fsync 父目录。并发的 `AlreadyExists` 分支（另一进程刚建好该目录）同样跳过。
+- **Trees 列表 `truncated` 而条目在其中**（待 Develata 的 D3 签认）：不改。GitHub 截断只会漏掉条目，列表中出现的条目是准确的；找不到条目且列表被截断时
+  才是错误（"无法检查"），不是缺失。
+- **未发布构建迁移过的数据库不受支持**（F1，Develata 2026-11-26 的决定；作为说明列于此）：已发布的 v0.10.4 止于迁移 0007，`unverified_write_path` 到 0010 才出现，所以已发布的
+  数据库里不可能有记录写入了不规范的 P，也不可能有 R9 之前格式的临时文件名（不带内容 blob id，临时文件不见时一律按 `Missing`
+  处理）。被未发布构建迁移过 0007 的数据库不在支持范围内；本版本不为它们做代码处理。
 - **回滚中旧版首次重新抓取的文章**（E1 / 审查 B10；Develata 2026-11-25 的 E1 决定将其列为残留）：回滚到 v0.10.4 时，标记脚本只能
   标记恢复后数据库里已有的文章（导出中仍缺的输出 "article not in this database"）；第二次标记之后才由旧版首次重新抓取（ingest）的
   同一篇文章（例如抓取时源暂不可用，之后又出现）在旧库里没有任何抑制记录，可以再次被选中发布。runbook 要求在旧版重新启用发布之前

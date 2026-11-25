@@ -255,7 +255,9 @@ SQLite 按 `julianday` 的整毫秒量化计算并只存整毫秒，R10-1），�
 的提交顺序就是 `local_stored_at` 的顺序。提交之后改名或目录 fsync 失败或崩溃：保留待改名标记；之后每次运行的 maintenance（每个阶段
 入口，以及 `publish` / `publish-all` 在 init 与终态短路之前，R9 Q6）在提交一个发布 lease 之后把临时文件改名就位；若已有更晚提交的记录
 登记了同一路径则丢弃临时文件；临时文件已不在时，目标文件的 git blob id 等于临时文件名里的 id 才清标记，否则保留标记并报告
-`publish_local_file_missing`（`rebuild-report --publish-id <id> --output <P>` 重建，R9 Q5）。每次至多 500 条、单条失败不中断，其余以
+`publish_local_file_missing`（`rebuild-report --publish-id <id> --output <P>` 重建，R9 Q5）；P 不是普通文件（FIFO、设备、socket）同样
+保留标记、报告 `publish_local_file_missing`，以非阻塞方式打开、从不等待（R10-2）；查看临时文件的错误除"不存在"外都保留标记（R10-2）。
+`rss-ai-news publish-maintenance` 只运行这套 maintenance，之后仍有待改名记录（不论多久之前提交）即 exit 1 并逐条列出（R10-3）。每次至多 500 条、单条失败不中断，其余以
 `publish_local_rename_pending` 事件计数（R9 Q8）。存在持有者 → 丢弃临时
 文件、不改名，记录以 `local_path_conflict` 终态 `failed`，`last_error` 写明路径、两个分类与持有记录的 id，并建议在路径模板中加入
 `{category_key}`。同一分类覆盖自己的文件，不在此列。
