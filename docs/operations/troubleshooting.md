@@ -310,17 +310,30 @@ WHERE target_kind = 'article' AND target_id = ?;
      旁边（库文件配上不属于它的 WAL 可能损坏库，见 [SQLite: mispaired](https://www.sqlite.org/howtocorrupt.html#mispaired)）：
      ```sh
      mkdir data-restored
+     chown --reference=data data-restored       # 与原数据目录同属主、同组（GNU coreutils）
+     chmod --reference=data data-restored       # 同权限
+     getfacl -p data | setfacl --set-file=- data-restored   # 仅当原目录用了 ACL（getfacl 列出 user: / group: 条目）
      cp -p backup-pre-<version>/rss-ai-news.db* data-restored/
      sqlite3 data-restored/rss-ai-news.db "PRAGMA integrity_check"                               # 必须是 ok
      sqlite3 data-restored/rss-ai-news.db "SELECT version, success FROM _sqlx_migrations ORDER BY version"   # 只有 1–7
      ```
+     恢复目录必须继承原数据目录的属主、组、权限和 ACL（DR-R9-5）：`cp -p` 只保留文件的属性，root 以 umask 022 新建的目录归 root、
+     权限 0755，scheduler（uid 10001）在里面建不了 `-wal` / `-shm`，写事务报 `attempt to write a readonly database`。备份集里没有
+     sidecar（正常停机）时，这种目录连旧版的 `migrate check` 都过不了；有 sidecar 时 `migrate check` 照样 exit 0，所以第 5 步另做
+     一次写事务
    - 再确认恢复出的库还能重新升级：复制一份（PostgreSQL `createdb -T rss_ai_news_restored rss_ai_news_reupgrade_check`；SQLite
      复制目录），用**升级后**的镜像对副本跑 `migrate run`（应 exit 0），然后删掉副本
-5. 切换：PostgreSQL 把 `DATABASE_URL` 改到恢复出的库；SQLite 换掉 compose 挂载的整个 `./data`：
+5. 把 `.env` / compose 改回旧版本，`docker compose -f docker-compose.scheduler.yml config --images` 确认显示的是旧镜像。
+   SQLite 在切换之前，用旧镜像以 scheduler 的 uid 10001、在同一个宿主文件系统上对恢复目录做一次写事务（未来的时间窗，不重置任何
+   条目，只写一条运行事件），必须 exit 0：
+   ```sh
+   docker compose -f docker-compose.scheduler.yml run --rm --no-deps -v "$PWD/data-restored:/app/data-restored" \
+     --entrypoint /usr/local/bin/rss-ai-news rss-ai-news-scheduler --config-dir /app/configs \
+     --db-path /app/data-restored/rss-ai-news.db backfill --target extract --date-from 2099-01-01 --date-to 2099-01-01
+   ```
+6. 切换：PostgreSQL 把 `DATABASE_URL` 改到恢复出的库；SQLite 换掉 compose 挂载的整个 `./data`：
    `mv data data-upgraded && mv data-restored data`，升级后的库文件连同它的 `-wal` / `-shm` 一起留在 `data-upgraded`。`data/` 里
-   若还有别的文件，单独搬过去，或改 `[database].sqlite_path` 指向恢复出的目录。容器以 uid 10001 运行，复制时保留属主（`cp -p`）
-6. 把 `.env` / compose 改回旧版本，`docker compose -f docker-compose.scheduler.yml config --images` 确认显示的是旧镜像，再用旧镜像
-   跑 `migrate check`（应 exit 0）
+   若还有别的文件，单独搬过去，或改 `[database].sqlite_path` 指向恢复出的目录。再用旧镜像跑 `migrate check`（应 exit 0）
 7. **启动任何旧版 writer 之前**，在恢复出的库上运行标记脚本（在 `rollback-data.sql` 所在目录）：
    - SQLite：`sqlite3 -bail ../data/rss-ai-news.db < rollback-mark.sqlite.sql`
    - PostgreSQL：`psql "<恢复库 URL>" -X -v ON_ERROR_STOP=1 -f rollback-mark.pg.sql`

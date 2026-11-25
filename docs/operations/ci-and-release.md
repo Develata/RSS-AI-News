@@ -337,8 +337,8 @@ workflow 发布 GHCR images 并创建 GitHub Release（自 github-release job �
 
 部署侧：完整的升级清单与回滚步骤以 [troubleshooting.md §升级 / 回滚清单](./troubleshooting.md#升级--回滚清单) 为准，
 下面只给命令骨架。回滚就是恢复第 4 步的备份，跨 minor 回滚是重大事件：先从升级后的库导出升级以来发布过的记录和文章，把备份恢复到
-**新的空库**（`createdb -T template0` 后 `pg_restore --exit-on-error`）或**空目录**（SQLite 整个备份集，`PRAGMA integrity_check`
-为 `ok`），校验后再切换，启动旧版 writer 前用 [rollback/](./rollback/) 的脚本标记；不要用 `pg_restore --clean` 恢复进升级后的库，
+**新的空库**（`createdb -T template0` 后 `pg_restore --exit-on-error`）或**空目录**（SQLite 整个备份集，目录继承原数据目录的
+属主、组、权限和 ACL，`PRAGMA integrity_check` 为 `ok`，切换前用旧镜像以 uid 10001 对它做一次写事务，DR-R9-5），校验后再切换，启动旧版 writer 前用 [rollback/](./rollback/) 的脚本标记；不要用 `pg_restore --clean` 恢复进升级后的库，
 也不要把 SQLite 备份放回当前 `-wal` / `-shm` 旁边（DR-R8-4）。**逐条执行，任何一步失败就停下**，不要整段粘贴（前一条失败后后面照样会跑）；写成脚本时以 `set -e` 开头，
 并按清单第 6 步用 `if` 包住可能正常非零退出的 `migrate check`。
 
