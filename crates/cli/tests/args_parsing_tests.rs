@@ -851,6 +851,16 @@ fn runbook_commands_parse() {
             "2026-11-25",
             "--force",
         ],
+        // DR-R10-4: the plain same-date rerun that sends a record left by a rate-limit wait.
+        &[
+            "--config-dir",
+            "/app/configs",
+            "--category",
+            "ai",
+            "publish",
+            "--date",
+            "2026-11-25",
+        ],
         &[
             "--config-dir",
             "/app/configs",
