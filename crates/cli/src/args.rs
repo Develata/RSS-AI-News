@@ -269,11 +269,12 @@ pub struct PublishArgs {
     pub force: bool,
 }
 
-/// `publish-audit` (R7 L3, ADR 0012 §3). Without a flag it lists the
-/// failed-unknown records (of `--category`, or all), read-only.
+/// `publish-audit` (R7 L3 / R8, ADR 0012 §3). Without a flag it lists the
+/// unsettled writes (of `--category`, or all), read-only. With `--category`,
+/// `--found` / `--absent` refuse a record of another category.
 #[derive(Args, Debug, Clone, Default)]
 pub struct PublishAuditArgs {
-    /// 确认该记录的报告已在远端：在 --path（默认记录的路径，否则按当前配置渲染的路径）于 HEAD 有文件时记回执并晋升文章
+    /// 确认该记录的报告已在远端：--path（默认记录的路径，否则按当前配置渲染的路径）在固定的 HEAD（或 --commit）是普通文件、有候选的记录其 blob 属于候选时，记回执并晋升文章
     #[arg(long, value_name = "ID", conflicts_with = "absent")]
     pub found: Option<i64>,
     /// 与 --found 同用：确认的远端最终路径（含 github_path_prefix）
@@ -284,6 +285,23 @@ pub struct PublishAuditArgs {
         conflicts_with = "absent"
     )]
     pub path: Option<String>,
+    /// 与 --found --path 同用，仅限旧行（无记录写入）：报告实际所在的另一目的地 owner/repo:branch（用配置的 token 只读核对）
+    #[arg(
+        long,
+        value_name = "OWNER/REPO:BRANCH",
+        requires = "found",
+        requires = "path",
+        conflicts_with = "absent"
+    )]
+    pub target: Option<String>,
+    /// 与 --target 同用：核对该 commit（40 位十六进制）而非该目的地的 HEAD
+    #[arg(
+        long,
+        value_name = "SHA",
+        requires = "target",
+        conflicts_with = "absent"
+    )]
+    pub commit: Option<String>,
     /// 确认该记录的报告不在远端：置为 remote_write_absent，释放其文章（先输出证据）
     #[arg(long, value_name = "ID")]
     pub absent: Option<i64>,

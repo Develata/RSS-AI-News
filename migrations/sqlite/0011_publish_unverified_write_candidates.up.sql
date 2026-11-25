@@ -10,14 +10,23 @@
 -- recorded blob as a one-element set.
 ALTER TABLE publish_records RENAME COLUMN unverified_write_blob_sha TO unverified_write_blob_shas;
 
--- When the latest candidate was authorised (R7, N2): the settle may rule a
--- recorded write absent only after a quiet period counted from here. Reset
--- with the set. Rows that already hold a recorded write take their last
--- update, which is not earlier than that write's authorisation.
+-- When the first candidate of the current set was authorised (R8 D1): set
+-- when the set goes from empty to non-empty, cleared with it. The settle
+-- reads the recorded path's history from here on, so it must not be later
+-- than any write of the set: rows that already hold a recorded write take
+-- the time they stored their report locally, which precedes every remote
+-- attempt (their last update otherwise).
 ALTER TABLE publish_records ADD COLUMN unverified_write_authorized_at TEXT NULL;
 UPDATE publish_records
-SET unverified_write_authorized_at = updated_at
+SET unverified_write_authorized_at = COALESCE(local_stored_at, updated_at)
 WHERE unverified_write_blob_shas IS NOT NULL;
+
+-- The temp file a local store committed but has not yet renamed to
+-- local_path (R8 D2): store_local writes the report to a temp file next to
+-- local_path, records the record and its articles in one transaction with
+-- this column set, renames, then clears it. A crash or a failed rename in
+-- between leaves it set; the next run completes the rename.
+ALTER TABLE publish_records ADD COLUMN local_pending_rename TEXT NULL;
 
 -- Legacy quarantine (R7, L1). Code before this redesign recorded no path or
 -- blob for a remote write, and each release overwrote the previous error,

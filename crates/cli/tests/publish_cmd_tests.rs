@@ -13,6 +13,7 @@ use rss_ai_news_cli::{
         publish::{self, StageVerdict},
         publish_all, publish_audit, run,
     },
+    error::CliError,
     exit_code::ExitCode,
     output::CommandSummary,
 };
@@ -788,6 +789,145 @@ async fn publish_audit_lists_and_confirms_failed_unknown_records() {
         assert_eq!(again.exit_code(), ExitCode::RuntimeError, "{id}");
     }
     assert!(audit(PublishAuditArgs::default()).await.records.is_empty());
+}
+
+/// A writer whose every write fails (stdout closed).
+struct BrokenStdout;
+
+impl std::io::Write for BrokenStdout {
+    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "stdout closed",
+        ))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "stdout closed",
+        ))
+    }
+}
+
+/// R8 P6: `--category` binds the confirmations (another category's record
+/// is refused, exit 1, nothing written), and pretty output shows the
+/// evidence before anything is recorded: when it cannot be written, the
+/// confirmation aborts with nothing recorded; when it can, it precedes the
+/// commit and the final summary does not repeat it. JSON output prints
+/// nothing before its one document, which carries the evidence.
+#[tokio::test]
+async fn publish_audit_binds_the_category_and_shows_the_evidence_first() {
+    let temp = TempDir::new().expect("temp dir");
+    let db_path = temp.path().join("rss.sqlite");
+    write_config(temp.path(), &db_path, &temp.path().join("output"));
+    let pool = migrated_pool(&db_path).await;
+    let id = insert_pending_record(&pool, "ai").await;
+    sqlx::query(
+        "UPDATE publish_records SET state = 'failed', last_error_kind = 'remote_write_unverified', \
+         remote_target = 'o/r:main' WHERE id = ?",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let kind = || {
+        let db_path = db_path.clone();
+        async move {
+            let pool = build_sqlite_pool(&db_path, 1, 5_000).await.expect("pool");
+            let kind: Option<String> =
+                sqlx::query_scalar("SELECT last_error_kind FROM publish_records WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            pool.close().await;
+            kind
+        }
+    };
+    let absent = PublishAuditArgs {
+        absent: Some(id),
+        ..Default::default()
+    };
+    let cli = |category: &str, format: OutputFormat| {
+        let mut cli = cli_for(temp.path(), category);
+        cli.output_format = format;
+        cli.command = Command::PublishAudit(absent.clone());
+        cli
+    };
+
+    let other =
+        publish_audit::run_with_writer(&cli("ml", OutputFormat::Pretty), &absent, &mut Vec::new())
+            .await
+            .expect("runs");
+    assert_eq!(other.exit_code(), ExitCode::RuntimeError);
+    assert_eq!(other.errors()[0].kind, "publish_audit_refused");
+    assert!(
+        other.errors()[0].message.contains("category ai, not ml"),
+        "{:?}",
+        other.errors()
+    );
+    assert_eq!(kind().await.as_deref(), Some("remote_write_unverified"));
+
+    let broken = publish_audit::run_with_writer(
+        &cli("ai", OutputFormat::Pretty),
+        &absent,
+        &mut BrokenStdout,
+    )
+    .await;
+    assert!(matches!(broken, Err(CliError::Io(_))), "{broken:?}");
+    assert_eq!(
+        kind().await.as_deref(),
+        Some("remote_write_unverified"),
+        "nothing recorded without the evidence shown"
+    );
+
+    let mut shown = Vec::new();
+    let confirmed =
+        publish_audit::run_with_writer(&cli("ai", OutputFormat::Pretty), &absent, &mut shown)
+            .await
+            .expect("runs");
+    assert_eq!(confirmed.exit_code(), ExitCode::Success);
+    let shown = String::from_utf8(shown).unwrap();
+    assert!(shown.contains(&format!("Record {id} [ai]")), "{shown}");
+    assert!(shown.contains("about to record"), "{shown}");
+    assert!(confirmed.evidence_printed);
+    let mut summary = Vec::new();
+    confirmed.render_pretty(&mut summary).unwrap();
+    let summary = String::from_utf8(summary).unwrap();
+    assert!(
+        !summary.contains(&format!("Record {id} [ai]")),
+        "not repeated: {summary}"
+    );
+    assert!(summary.contains("Confirmed absent"), "{summary}");
+    assert_eq!(kind().await.as_deref(), Some("remote_write_absent"));
+
+    // JSON: the same confirmation (the record made failed-unknown again)
+    // prints nothing before its one document, which carries the evidence.
+    let pool = build_sqlite_pool(&db_path, 1, 5_000).await.expect("pool");
+    sqlx::query(
+        "UPDATE publish_records SET last_error_kind = 'remote_write_unverified' WHERE id = ?",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let mut json_out = Vec::new();
+    let json =
+        publish_audit::run_with_writer(&cli("ai", OutputFormat::Json), &absent, &mut json_out)
+            .await
+            .expect("runs");
+    assert!(json_out.is_empty(), "nothing before the document");
+    assert_eq!(json.exit_code(), ExitCode::Success);
+    assert!(!json.evidence_printed);
+    let document = serde_json::to_value(&json).unwrap();
+    assert_eq!(document["records"][0]["publish_record_id"], id);
+    assert!(
+        document["records"][0]["current_path"].is_string(),
+        "{document}"
+    );
+    assert_eq!(document["action"]["result"], "confirmed");
 }
 
 async fn migrated_pool(db_path: &Path) -> sqlx::SqlitePool {

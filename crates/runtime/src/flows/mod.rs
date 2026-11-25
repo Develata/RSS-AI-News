@@ -30,7 +30,8 @@ pub use ingest::{
     IngestFlow, IngestOptions, IngestSourceOutcome, IngestSourceStatus, IngestSummary,
 };
 pub use publish::{
-    AuditConfirm, AuditConfirmation, AuditEvidence, AuditRecord, AuditRefusal, PublishFlow,
+    AuditAction, AuditConfirm, AuditConfirmation, AuditEvidence, AuditPlan, AuditRecord,
+    AuditRefusal, AuditRequest, CandidateSighting, PathEvidence, PreparedAudit, PublishFlow,
     PublishFreezeOptions, PublishFreezeOutcome, PublishFreezeStatus, PublishInitOptions,
     PublishInitOutcome, PublishRemoteBatchItemOptions, PublishRemoteBatchOptions,
     PublishRemoteBatchOutcome, PublishRemoteOptions, PublishRemoteOutcome, PublishRemoteStatus,

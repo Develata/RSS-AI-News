@@ -30,7 +30,7 @@
 | `ai-run [flags]` | 生成 + 处理 AI 任务 | [../acceptance-cases/pipelines/03-ai-analysis.md](../acceptance-cases/pipelines/03-ai-analysis.md) |
 | `publish [flags]` | 单分类发布（5 阶段） | [../acceptance-cases/pipelines/04-publish-local-and-github.md](../acceptance-cases/pipelines/04-publish-local-and-github.md) |
 | `publish-all [flags]` | 全分类发布 | 同上 |
-| `publish-audit [--found <ID> [--path <P>] \| --absent <ID>]` | 列出结果未知的发布记录及远端证据；运维确认其结果 | 同上；[ADR 0012 §3](../adr/0012-per-stage-publish-budget-and-snapshot-ownership.md) |
+| `publish-audit [--found <ID> [--path <P>] [--target <O/R:B> [--commit <SHA>]] \| --absent <ID>]` | 列出结果未知的发布记录及远端证据；运维确认其结果 | 同上；[ADR 0012 §3](../adr/0012-per-stage-publish-budget-and-snapshot-ownership.md) |
 | `run [flags]` | ingest + ai-run + publish-all 一次跑完 | 同各能力章 |
 | `decision-run [flags]` | typed-decision 影子运行（不在 `run` 中，另配调度） | [../acceptance-cases/commands/decision-run.md](../acceptance-cases/commands/decision-run.md) |
 | `doctor [--deep]` | 健康检查（含 deep 跨表不变量） | [../acceptance-cases/commands/doctor.md](../acceptance-cases/commands/doctor.md) |
@@ -73,22 +73,32 @@
 - `--force`：强制重做（即使已有 publish_record）
 
 ### `publish-audit`
-结果未知（failed-unknown：`failed` 且 `last_error_kind = remote_write_unverified`）的发布记录在被判定之前持有其快照的文章。
-新代码写下的记录（有记录的路径与候选）由下一次 freeze 前的 settle 自动判定；migration 0011 从 v0.10.4 遗留数据隔离的记录
-（"legacy"，没有记录的写入）只由运维用本命令确认（ADR 0012 §3）。写命令：按正常写入路径打开数据库并执行待应用的迁移；不支持
-`--dry-run`。
-- 不带参数：只读列出 failed-unknown 记录（全局 `--category` 限定分类），每条显示 id、分类、报告日期、`last_error`、记录的路径与候选
-  （或 `none (legacy)`）、按当前配置渲染的最终路径，以及从 GitHub 只读取得的证据：当前路径在 HEAD 是否有文件及其 blob、有记录的行
-  是否有候选在记录的路径、该路径上自本地落盘前一天起的至多 10 个提交（sha、日期、提交信息首行）。证据错误按记录显示（例如未配置
-  GitHub），不影响退出码。pretty 与 JSON（`summary.records[]`）两种输出
+报告是否已在远端未知的**未决写入**——failed-unknown（`failed` 且 `last_error_kind = remote_write_unverified`），以及带该标记、lease 已
+过期的 `stored_local`（R8 P4）——在被判定之前持有其快照的文章。settle 只在 GitHub 上**找到**其报告时自动判定（R8 D1）；没有找到的、
+migration 0011 从 v0.10.4 遗留数据隔离的记录（"legacy"，没有记录的写入）只由运维用本命令确认（ADR 0012 §3）。写命令：按正常写入
+路径打开数据库并执行待应用的迁移；不支持 `--dry-run`。按"先无参数列出、审阅证据，再逐条确认"两次调用。
+- 不带参数：只读列出未决写入（全局 `--category` 限定分类），每条显示 id、分类、状态、报告日期、`last_error`、记录的路径、候选与首次
+  授权时刻（或 `none (legacy)`）、按当前配置渲染的最终路径，以及从 GitHub 只读取得的证据。每次调用只读一次 HEAD，所有读取固定在
+  该提交上，每一项标出目的地、路径与提交：当前渲染路径与记录的路径各自的树条目（`file` 及其 blob、`absent`、`symlink`、`submodule`、
+  `directory`）、有候选的行该文件是否属于候选、两条路径各自至多 10 个提交（sha、日期、提交信息首行），以及候选在何处被看到（HEAD
+  或某个提交）。证据错误按记录显示（例如未配置 GitHub），不影响退出码。pretty 与 JSON（`summary.records[]`）两种输出
 - `--found <ID> [--path <P>]`：确认该记录的报告已在远端。`--path` 为远端最终路径（含 `github_path_prefix`），默认取记录的路径，
-  否则取按当前配置渲染的路径；该路径在 HEAD 必须有文件、配置的目标必须是该记录初始化时的目标，且没有另一分类的记录在该目的地未决
-  或已发布（与发送授权同一把锁下复查），否则拒绝。确认后记录为 `published_remote`（回执为该路径与 HEAD commit），快照中仍为
-  `ready_for_publish` 的文章晋升为 `published`。命令不比较文件内容：是否就是那份报告由运维据证据判断
-- `--absent <ID>`：先输出证据（取证失败不阻止），再把记录置为 `remote_write_absent`、清除其记录的写入，释放其文章（之后的 freeze
-  即可选中）
-- `--found` 与 `--absent` 互斥；`--path` 只与 `--found` 同用（否则 exit 2）。拒绝时什么都不写，exit 1，JSON `errors[]` 的 kind 为
-  `publish_audit_refused`；列出与确认成功 exit 0。每次确认写一个 `publish_settle` 事件（`confirmed_by = publish-audit`）
+  否则取按当前配置渲染的路径；该路径在固定的 HEAD 上必须是**普通文件**（不接受 symlink 与 submodule）；有候选的记录，该文件必须是
+  候选之一，或该路径的历史中出现过候选（回执取那个提交）；配置的目标必须是该记录初始化时的目标；没有另一条记录在该目的地未决、也没有
+  另一分类的记录已发布于此（与发送授权同一把锁下复查），否则拒绝。确认后记录为 `published_remote`（回执为该路径与所核对的提交），
+  快照中仍为 `ready_for_publish` 的文章晋升为 `published`。命令不比较文件内容：是否就是那份报告由运维据证据判断
+- `--found <ID> --target <OWNER/REPO:BRANCH> --path <P> [--commit <SHA>]`（R8 P5，仅限 legacy 记录）：v0.10.4 的报告实际落在另一
+  仓库或分支时，用配置的 token 对该目的地只读核对：`--commit`（40 位小写十六进制）指定的提交，否则其 HEAD，`P` 处必须是普通文件；
+  占用复查在该目的地进行，回执为该目的地的回执，`last_error` 记下确认的位置与记录原来的初始化身份。`--commit` 不核对该提交是否在
+  该分支上
+- `--absent <ID>`：把记录置为 `failed` / `remote_write_absent`、清除其记录的写入，释放其文章（之后的 freeze 即可选中）；
+  `stored_local` 记录随之成为终态，不会再被发送。当天的记录释放后，同日普通 `publish` 会遇到已失败的记录，需 `publish --date <D> --force`
+- **先看证据**：确认先检查、取证（不写），pretty 输出在写入之前打印并 flush 证据与 `about to record: …`，写 stdout 失败即中止、
+  什么都不写；JSON 输出只有最终的一个文档，证据在 `summary.records[]` 中
+- **分类绑定**：带全局 `--category` 时，`--found` / `--absent` 拒绝其它分类的记录（数据库写入的守卫同样比较分类）
+- `--found` 与 `--absent` 互斥；`--path` 只与 `--found` 同用，`--target` 需 `--found` 与 `--path`，`--commit` 需 `--target`
+  （否则 exit 2）。拒绝时什么都不写，exit 1，JSON `errors[]` 的 kind 为 `publish_audit_refused`；列出与确认成功 exit 0。每次确认写
+  一个 `publish_settle` 事件（`confirmed_by = publish-audit`，`--target` 时另带 `initialised_for` / `destination` / `path` / `commit_sha`）
 
 ### `doctor`
 - `--deep`：启用跨表不变量扫描（I1–I6 / I8 过期 running lease / I9 预算耗尽的可领取行）

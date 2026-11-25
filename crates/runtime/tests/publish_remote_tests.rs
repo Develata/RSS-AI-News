@@ -72,7 +72,7 @@ async fn publish_remote_batch_succeeds_with_one_commit_for_multiple_records() {
         .await;
 
     assert_eq!(outcome.commit_sha.as_deref(), Some("batch-commit-sha"));
-    assert_eq!(outcome.items.len(), 2);
+    assert_reports_every_member(&outcome, &[first_id, second_id]);
     assert!(
         outcome
             .items
@@ -273,6 +273,24 @@ fn remote_opts() -> PublishRemoteOptions {
         generated_at: fixed_time(),
         path_template: None,
     }
+}
+
+/// R8 P11: every input record is reported, once, in input order — checked
+/// before any per-item assertion, so an empty or short outcome cannot pass
+/// a loop over its items.
+fn assert_reports_every_member(
+    outcome: &rss_ai_news_runtime::PublishRemoteBatchOutcome,
+    expected: &[i64],
+) {
+    assert_eq!(
+        outcome
+            .items
+            .iter()
+            .map(|item| item.publish_record_id)
+            .collect::<Vec<_>>(),
+        expected,
+        "every member reported"
+    );
 }
 
 fn batch_item(
@@ -547,7 +565,7 @@ async fn publish_remote_batch_deadline_releases_all_retryable_claims() {
     )
     .await
     .expect("batch shares one deadline before its lease expires");
-    assert_eq!(outcome.items.len(), 2);
+    assert_reports_every_member(&outcome, &[first, second]);
     for item in outcome.items {
         assert!(
             matches!(item.status, PublishRemoteStatus::Failed { error_kind } if error_kind == "remote_timeout")
@@ -796,6 +814,7 @@ async fn publish_remote_batch_second_non_fast_forward_fails_the_records() {
         .filter(|request| request.method.as_str() == "PATCH")
         .count();
     assert_eq!(patches, 2, "one retry after the first 422");
+    assert_reports_every_member(&outcome, &[first, second]);
     for item in outcome.items {
         assert!(
             matches!(&item.status, PublishRemoteStatus::Failed { error_kind } if error_kind == "github_api_error"),
@@ -1264,6 +1283,7 @@ async fn publish_remote_batch_timeout_records_success_when_head_holds_the_batch(
     .expect("verification stays inside the lease");
 
     assert_eq!(outcome.commit_sha.as_deref(), Some("landed-head"));
+    assert_reports_every_member(&outcome, &[first, second]);
     for item in outcome.items {
         assert_eq!(item.status, PublishRemoteStatus::PublishedRemote);
         assert_record_state(&pool, item.publish_record_id, "published_remote").await;
@@ -1782,6 +1802,7 @@ async fn publish_remote_batch_timeout_with_an_unfinished_check_keeps_every_recor
     .await
     .expect("the check is bounded inside the lease");
 
+    assert_reports_every_member(&outcome, &[first, second]);
     for item in outcome.items {
         assert!(
             matches!(&item.status, PublishRemoteStatus::Failed { error_kind } if error_kind == "remote_write_unverified"),

@@ -685,4 +685,73 @@ async fn args_parsing_parses_publish_audit() {
         );
     }
     assert!(!Command::PublishAudit(Default::default()).accepts_dry_run());
+    // R8 P5: --target needs --found and --path; --commit needs --target.
+    let cli = Cli::try_parse_from([
+        "rss-ai-news",
+        "publish-audit",
+        "--found",
+        "7",
+        "--path",
+        "old/ai.md",
+        "--target",
+        "archive/old:release",
+        "--commit",
+        "2222222222222222222222222222222222222222",
+    ])
+    .expect("parse");
+    match cli.command {
+        Command::PublishAudit(args) => {
+            assert_eq!(args.target.as_deref(), Some("archive/old:release"));
+            assert_eq!(
+                args.commit.as_deref(),
+                Some("2222222222222222222222222222222222222222")
+            );
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+    for argv in [
+        vec![
+            "rss-ai-news",
+            "publish-audit",
+            "--found",
+            "7",
+            "--target",
+            "a/b:main",
+        ],
+        vec![
+            "rss-ai-news",
+            "publish-audit",
+            "--target",
+            "a/b:main",
+            "--path",
+            "p.md",
+        ],
+        vec![
+            "rss-ai-news",
+            "publish-audit",
+            "--found",
+            "7",
+            "--path",
+            "p.md",
+            "--commit",
+            "abc",
+        ],
+        vec![
+            "rss-ai-news",
+            "publish-audit",
+            "--absent",
+            "7",
+            "--target",
+            "a/b:main",
+        ],
+    ] {
+        let error = Cli::try_parse_from(&argv).expect_err("rejected");
+        assert!(
+            matches!(
+                error.kind(),
+                ErrorKind::ArgumentConflict | ErrorKind::MissingRequiredArgument
+            ),
+            "{argv:?}: {error}"
+        );
+    }
 }

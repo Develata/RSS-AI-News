@@ -45,9 +45,9 @@ pub use repo::{
     UpdateContentHashOutcome, UpdateLinkHashOutcome,
 };
 pub use repo::{
-    AuthorizeOutcome, ConfirmFoundOutcome, FailedUnknownRecord, LocalPathHolder,
-    LocalPathReservation, MAX_RECORDS_PER_WRITE_CHECK, MAX_UNVERIFIED_CANDIDATES,
-    PENDING_WRITE_NOTE, REMOTE_WRITE_ABSENT_KIND, SettleCandidate, SettleScope,
+    AuthorizeOutcome, ConfirmFoundOutcome, FailedUnknownRecord, LocalPathHolder, LocalStoreCommit,
+    LocalStoreOutcome, MAX_RECORDS_PER_WRITE_CHECK, MAX_UNVERIFIED_CANDIDATES, PENDING_WRITE_NOTE,
+    PendingRename, REMOTE_WRITE_ABSENT_KIND, SettleCandidate, SettleConfirmation, SettleScope,
     UNVERIFIED_WRITE_MARK_KIND, WriteAuthorization, is_git_blob_id,
 };
 pub use repo::{FeedEndpoint, FreshWindow, ShareMark, ShareSide, ShareStage};

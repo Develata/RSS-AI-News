@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use rss_ai_news_domain::dto::publish::{RemoteBlob, RenderedReport};
 
@@ -10,14 +12,65 @@ pub struct PublishedArtifact {
     pub remote_target: Option<String>,
 }
 
-/// R7 L3: what the destination holds at one path at one fixed head.
+/// R8 P6: the tree entry a destination holds at one path at one commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteEntry {
+    /// Nothing at the path.
+    Absent,
+    /// A regular file (git mode `100644` or `100755`) and its blob id.
+    File { blob_sha: String },
+    /// Something other than a regular file: `symlink` (`120000`),
+    /// `submodule` (`160000`), `directory` (`040000`) or another mode.
+    NotAFile { kind: String },
+}
+
+/// R7 L3 / R8 P6: what the destination holds at one path at one commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemotePathState {
-    pub head_commit: String,
-    /// The git blob id at the path; `None` = no file there.
-    pub blob_sha: Option<String>,
+    /// The commit the path was read at.
+    pub commit: String,
+    pub entry: RemoteEntry,
     /// The receipt a record published at the path carries.
     pub receipt_target: String,
+}
+
+impl RemotePathState {
+    /// The blob of a regular file at the path; `None` = absent or not a
+    /// regular file.
+    pub fn file_blob(&self) -> Option<&str> {
+        match &self.entry {
+            RemoteEntry::File { blob_sha } => Some(blob_sha),
+            _ => None,
+        }
+    }
+}
+
+/// R8 D1: the commits that touched a path, as far as one read goes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PathHistory {
+    /// At most the requested number, in the order the destination lists
+    /// them.
+    pub commits: Vec<RemoteCommit>,
+    /// More commits than requested touched the path in the range.
+    pub truncated: bool,
+}
+
+/// R8 D2: a report written to a temp file next to its final local path,
+/// not yet in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedLocalWrite {
+    /// The temp file (in the destination's directory).
+    pub temp_path: String,
+    /// The final path, spelled as configured (`publish_records.local_path`).
+    pub local_path: String,
+}
+
+/// R8 D2: what renaming a staged local write into place did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagedRename {
+    Renamed,
+    /// The temp file is gone (an earlier rename took it).
+    TempMissing,
 }
 
 /// R7 L3: one commit of the destination's branch that touched a path.
@@ -153,32 +206,97 @@ pub trait PublishTarget: Send + Sync {
         None
     }
 
-    /// R7 L3 (`publish-audit`): read-only, what the destination holds at
-    /// final path `path` at one fixed head: the head and the blob there
-    /// (`None` = no file). Never writes. The default answers with a
-    /// retryable error.
-    async fn inspect_remote_path(&self, _path: &str) -> Result<RemotePathState, PublishError> {
+    /// R8 P6 / D1: read-only, the commit the destination's branch points at
+    /// now (one read, to pin every later read of an audit or a settle).
+    /// The default answers with a retryable error.
+    async fn head_commit(&self) -> Result<String, PublishError> {
+        Err(PublishError::api(
+            501,
+            "this publish target cannot read its head",
+        ))
+    }
+
+    /// R8 D1: read-only, the blob id at final path `path` at `commit`
+    /// (`None` = nothing there). The default answers with a retryable
+    /// error.
+    async fn remote_blob_at(
+        &self,
+        _path: &str,
+        _commit: &str,
+    ) -> Result<Option<String>, PublishError> {
+        Err(PublishError::api(
+            501,
+            "this publish target cannot read a remote path",
+        ))
+    }
+
+    /// R7 L3 / R8 P6 (`publish-audit`): read-only, the tree entry at final
+    /// path `path` at `commit` — a regular file and its blob, nothing, or
+    /// something else (a symlink, a submodule, a directory). Never writes.
+    /// The default answers with a retryable error.
+    async fn inspect_remote_path(
+        &self,
+        _path: &str,
+        _commit: &str,
+    ) -> Result<RemotePathState, PublishError> {
         Err(PublishError::api(
             501,
             "this publish target cannot inspect a remote path",
         ))
     }
 
-    /// R7 L3 (`publish-audit`): read-only, up to `limit` commits of the
-    /// destination's branch that touched final path `path`, newest first,
-    /// from `since` on (`None` = no bound). The default answers with a
+    /// R7 L3 / R8 D1: read-only, up to `limit` commits reachable from
+    /// `at_commit` that touched final path `path`, from `since` on (`None`
+    /// = no bound), and whether more did. The default answers with a
     /// retryable error.
     async fn path_history(
         &self,
         _path: &str,
+        _at_commit: &str,
         _since: Option<time::OffsetDateTime>,
         _limit: u32,
-    ) -> Result<Vec<RemoteCommit>, PublishError> {
+    ) -> Result<PathHistory, PublishError> {
         Err(PublishError::api(
             501,
             "this publish target cannot list the history of a path",
         ))
     }
+
+    /// R8 P5: the same kind of target, with the same credentials, for the
+    /// destination `identity` (as [`Self::target_identity`] spells it,
+    /// e.g. `owner/repo:branch`); `None` = this target cannot, or the
+    /// identity is malformed. Used only for read-only checks and a receipt.
+    fn for_destination(&self, _identity: &str) -> Option<Arc<dyn PublishTarget>> {
+        None
+    }
+
+    /// R8 D2: writes `report` to a fresh temp file next to its final local
+    /// path, leaving that path untouched; [`Self::commit_staged_local`]
+    /// renames it into place after the record is committed. `None` = this
+    /// target cannot stage (the default): the caller writes with
+    /// [`Self::publish`].
+    async fn stage_local(
+        &self,
+        _report: &RenderedReport,
+    ) -> Result<Option<StagedLocalWrite>, PublishError> {
+        Ok(None)
+    }
+
+    /// R8 D2: renames the staged temp file `temp_path` to the final path
+    /// `local_path` (same directory). A failure leaves the temp file in
+    /// place for a later attempt.
+    async fn commit_staged_local(
+        &self,
+        _temp_path: &str,
+        _local_path: &str,
+    ) -> Result<StagedRename, PublishError> {
+        Err(PublishError::InvalidPath(
+            "this publish target stages no local writes".to_string(),
+        ))
+    }
+
+    /// R8 D2: removes a staged temp file that will not be committed.
+    async fn discard_staged_local(&self, _temp_path: &str) {}
 
     async fn publish_many(
         &self,

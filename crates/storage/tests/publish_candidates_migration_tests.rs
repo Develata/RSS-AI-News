@@ -674,6 +674,17 @@ async fn seed_0010(pool: &StoragePool, claim: &'static str, ids: Vec<i64>) -> Se
             1
         );
     }
+    // R8 D1: the recorded row was touched after its local store; 0011
+    // backfills its first authorisation from the local store, the lower bound.
+    assert_eq!(
+        exec(
+            pool,
+            "UPDATE publish_records SET updated_at = $1 WHERE id = $2",
+            &[V::T(at() + time::Duration::hours(1)), V::I(recorded)]
+        )
+        .await,
+        1
+    );
     Seeded {
         retryable,
         permanent,
@@ -826,7 +837,8 @@ async fn assert_0011_conversions(pool: &StoragePool, seeded: &Seeded) {
     );
     assert_eq!(
         authorized_and_updated(pool, seeded.recorded).await,
-        (Some(at()), at())
+        (Some(at()), at() + time::Duration::hours(1)),
+        "R8 D1: the local store, not the later update"
     );
     assert_eq!(
         authorized_and_updated(pool, seeded.unswept).await.0,
@@ -869,6 +881,24 @@ async fn add_candidate(pool: &StoragePool, recorded: i64) {
         .await
         .unwrap();
     assert_eq!(outcome, rss_ai_news_storage::AuthorizeOutcome::Authorized);
+    // A, B, then A again: the set stays `A,B` (the down keeps its last
+    // element, B).
+    let again = repo
+        .authorize_remote_write(
+            "w10",
+            &[WriteAuthorization {
+                id: recorded,
+                category_key: "ai",
+                target_identity: "o/r:main",
+                receipt_target: "github://o/r/main/reports/recorded.md",
+                path: "reports/recorded.md",
+                blob_sha: BLOB_RECORDED,
+            }],
+            at(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again, rss_ai_news_storage::AuthorizeOutcome::Authorized);
     assert_eq!(
         row(pool, recorded).await.5,
         o(&format!("{BLOB_RECORDED},{BLOB_NEWER}"))
