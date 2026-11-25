@@ -242,13 +242,21 @@ WHERE target_kind = 'article' AND target_id = ?;
       发送与本地落盘之后还会遇到三种情况（R9，ADR 0012 §3）：
       - 本次运行的 settle 刚看到某目标被 GitHub 限流、等待尚未过去：同一次运行的发送阶段不 claim、不发送，`publish` /
         `publish-all` exit 1，事件为 `publish_failed`（`github_rate_limit`，`claimed = false`），消息 `not sent: <目标> is rate
-        limited until <时刻> …; the record is left for a later run`。记录原样留着，不用处理：等到那个时刻之后的下一次运行再发
+        limited until <时刻> …; the record is left for a later run`。记录原样留着（没有 claim，没有写 GitHub），只有之后**命中同一条
+        记录**的运行才会发送它（DR-R10-4）：普通记录要在那个时刻之后对同一天再跑一次——`--category <K> publish --date <D>`，或 D 在
+        `target_timezone` 里仍是今天时的 scheduler 运行——它们用同一个 active 键。换了日期的运行（例如第二天的 scheduler）为那一天新建
+        记录，不碰这一条，它的快照仍占着其中的文章，第二天的日报选不到它们，所以 D 过去之后要手工 `publish --date <D>`。`--force`
+        记录连同一天的普通重跑也命中不了（普通发布用 active 键，不用它的 render 版本），按
+        [ADR 0012 §Consequences](../adr/0012-per-stage-publish-budget-and-snapshot-ownership.md#负面后果--代价) 里 `--force` 记录无法
+        定向续跑的已知限制人工处理
       - 本地报告已提交、临时文件却没改名到位：每次 `publish` / `publish-all` 入口的维护步骤都会重试，失败时发 `publish_local_rename_pending`
         警告（`report recorded but not yet in place at <P> …; the next run renames it`）。临时文件已不在、`P` 也不是那份报告时发
         `publish_local_file_missing`，消息给出补救命令 `rss-ai-news rebuild-report --publish-id <ID> --output <P>`：在同一容器挂载里
         照做，改名标记在报告就位之前一直保留
-      - `path_template` 或 `github_path_prefix` 渲染出空段、`.` 或 `..`（例如含 `//`、`./`）的报告路径：发送时以 `invalid_path` 拒绝、
-        不发送。改正模板后重跑
+      - `path_template` 或 `github_path_prefix` 渲染出空段、`.` 或 `..`（例如含 `//`、`./`）的报告路径：发送时以 `invalid_path` 拒绝，
+        不授权、不写 GitHub；但这是永久错误，本地报告已经写出，记录转为 `failed`（DR-R10-4）。改正模板后，同一天的普通重跑只报
+        conflict（`publish-all` 记 `record_failed`）。要补发这一天，按下面的同日守卫处理：先跑同日查询，查不到才 `--force`，查得到就留给
+        之后的日报；之后按 active 键核实，才恢复这个分类的普通发布
 
    `--absent` 的记录报告日期是**今天**，或是**昨天**而文章已接近选稿窗口下沿时，先查这个分类、这一天还有没有已发布、已确认
    找到或仍未决的记录（DR-R9-6）：
@@ -430,8 +438,10 @@ WHERE target_kind = 'article' AND target_id = ?;
        --db-path /app/data-reupgrade-check/rss-ai-news.db migrate run
      ```
 5. 把 `.env` / compose 改回旧版本，`docker compose -f docker-compose.scheduler.yml config --images` 确认显示的是旧镜像。
-   SQLite 在切换之前，用旧镜像以 scheduler 的 uid 10001、在同一个宿主文件系统上对恢复目录做一次写事务（未来的时间窗，不重置任何
-   条目，只写一条运行事件），必须 exit 0：
+   SQLite 在切换之前，用旧镜像以 scheduler 的 uid 10001、在同一个宿主文件系统上对恢复目录做一次写事务，必须 exit 0。它是一次
+   普通的 `backfill --target extract`（DR-R10-4）：执行真实的窗口 UPDATE（把窗内 `failed` 条目重置为待抓取；窗口在未来，没有条目，
+   0 行），写 `run_started` / `run_completed` 两条运行事件；按正常写入路径打开数据库，所以也按当前配置登记配置版本（配置与备份时
+   不同就轮换出一个新版本）：
    ```sh
    docker compose -f docker-compose.scheduler.yml run --rm --no-deps -v "$PWD/data-restored:/app/data-restored" \
      --entrypoint /usr/local/bin/rss-ai-news rss-ai-news-scheduler --config-dir /app/configs \

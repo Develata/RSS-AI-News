@@ -180,8 +180,10 @@ docker run --rm --env-file .env \
    该路径的历史中，且只确认记录的路径；已知落地提交 H 不在最近的历史里时用 `--found <ID> --commit <H>`；记录了路径却没有候选的行
    `--found` 一律被拒绝；legacy 记录的报告在另一仓库或分支时用 `--found <ID> --target <owner/repo:branch> --path <P> [--commit <SHA>]`
    （`--target` 只用于 legacy 行，需 `--found` 与 `--path`）。`unknown` 证据项不是"不在"；"changed after its evidence was gathered"
-   的拒绝要重新列出。限流等待中的 `publish` exit 1 不发送，等下一次运行；`publish_local_file_missing` 按消息里的
-   `rebuild-report --publish-id <ID> --output <P>` 补救；模板渲染出空段、`.`、`..` 的路径发送时报 `invalid_path`（细节见第 8 步）。
+   的拒绝要重新列出。限流等待中的 `publish` exit 1 不发送：之后对同一天再跑（同一个 active 键）才会发送那条记录，换了日期的运行
+   不碰它，`--force` 记录连同一天的普通重跑也命中不了（DR-R10-4）；`publish_local_file_missing` 按消息里的
+   `rebuild-report --publish-id <ID> --output <P>` 补救；模板渲染出空段、`.`、`..` 的路径发送时报 `invalid_path`，记录转为 `failed`，
+   改正模板后按第 8 步的同日守卫补发（细节见第 8 步）。
    自动核对从不释放文章，未确认的记录
    （failed-unknown，以及带标记、lease 已过期的 `stored_local`）会一直占住其文章，与之重叠的快照也停在发送前等待；
    `--absent` 让它们成为终态。优先处理文章仍在窗口内或与待发快照重叠的记录。对今天（或接近窗口下沿的昨天）的记录 `--absent` 后，
