@@ -896,6 +896,16 @@ fn runbook_commands_parse() {
         &["--config-dir", "/app/configs", "ingest"],
         &["--config-dir", "/app/configs", "publish-all"],
         &["--config-dir", "/app/configs", "doctor", "--deep"],
+        // DR-R9-9: the remedy `publish_local_file_missing` names (step 8).
+        &[
+            "--config-dir",
+            "/app/configs",
+            "rebuild-report",
+            "--publish-id",
+            "42",
+            "--output",
+            "output/ai/2026/20261125.md",
+        ],
         // DR-R9-5: the rollback's write probe (run with the old image; also parses here).
         &[
             "--config-dir",

@@ -206,28 +206,44 @@ WHERE target_kind = 'article' AND target_id = ?;
    与它们重叠的、升级前已冻结的新快照也会停在发送前等待。自动核对（settle）只在 GitHub 上找到报告时确认记录，从不释放文章：
    其余结果未知的记录——failed-unknown，以及带标记、lease 已过期的 `stored_local`，不论新旧——都由 `publish-audit` 列出，只能由
    运维用 `--found` / `--absent` 处理（R8 D1）。**分两次调用**（DR-R8-5）：
-   1. 先只列表：用同一服务跑 `rss-ai-news --config-dir /app/configs publish-audit`（只读）。每次调用只读一次 HEAD，所有证据固定在
-      该提交上；每条记录列出 id、分类、状态、报告日期、`last_error`、记录的路径与候选（或 `none (legacy)`），证据按项列出，每项标明
-      目的地、路径与提交：当前渲染路径与记录路径各自的树条目（`file` 及其 blob、`absent`、`symlink`、`submodule`、`directory`）、
-      近期触及它的至多 10 个提交，有候选的记录还给出候选在何处出现（`candidate_seen`）。在这份列表上逐条做决定
-   2. 再逐条确认，每条一次调用。确认命令先取证、不写，pretty 输出在写入前打印证据，但决定应在第一次的列表上做。列表里标为
-      `unknown` / 未能核验的证据项（读取超时、限流、截断）**不是**"不在"：不要据此 `--absent`，稍后重新列出。确认时若报告"证据已过期、
-      请重新运行"（记录在取证之后被重新领取或授权），回到第 1 步重新列出、重新判断：
+   1. 先只列表：用同一服务跑 `rss-ai-news --config-dir /app/configs publish-audit`。列表**只读**打开数据库：不迁移、不轮换配置，
+      迁移未全部应用时直接失败（exit 1，`migration failed: 4 migration(s) pending: [8, 9, 10, 11]`），什么都不写——所以它必须在第 7 步
+      `migrate run` 和其后 `migrate check` exit 0 **之后**跑。每次调用只读一次 HEAD，所有证据固定在该提交上；每条记录列出 id、分类、
+      状态、报告日期、`last_error`、记录的路径与候选（或 `none (legacy)`），证据按项列出，每项标明目的地、路径与提交：当前渲染路径与
+      记录路径各自的树条目（`file` 及其 blob、`absent`、`symlink`、`submodule`、`directory`；读取失败为 `unknown (could not check)`）、
+      近期触及它的至多 10 个提交，有候选的记录还给出候选在何处出现（`candidate seen`；查找失败时 `candidate seen: unknown`）。
+      在这份列表上逐条做决定
+   2. 再逐条确认，每条一次调用（确认按正常写入路径打开数据库）。确认命令先取证、不写，pretty 输出在写入前打印证据与
+      `about to record: …`，但决定应在第一次的列表上做。标为 `unknown` 的证据项（读取超时、限流、截断）**不是**"不在"：不要据此
+      `--absent`，稍后重新列出。确认被拒绝、说记录 "changed after its evidence was gathered"（取证之后被 claim、再次授权发送或释放过）
+      时什么都没写：回到第 1 步重新列出、重新判断。确认把证据摘要（固定的 HEAD 或回执提交、各路径条目、候选、行版本）一并记入
+      `last_error`：
       - 报告已在 GitHub 上：`publish-audit --found <ID>`。该路径在固定的 HEAD 上必须是**普通文件**（mode 100644 / 100755；symlink、
         submodule 一律拒绝）；有候选的记录，文件必须是候选之一，或该路径的历史中出现过候选，否则拒绝（`publish_audit_refused`，
         exit 1，什么都不写）。确认后记录转为 `published_remote`，仍待发布的文章记为已发布。有候选的记录只能确认**它记录的路径**：
         `--path` 要么省略，要么与记录的路径完全相同；手写的路径含空段、`.`、`..` 或首尾 `/` 一律拒绝；
       - 有候选的记录，你已知报告落地在某个提交 H，但它不在 HEAD 与最近 10 个提交里（之后同一路径又改了很多次，或 HEAD 上已删除）：
-        `publish-audit --found <ID> --commit <H>`，在记录的目标与路径上核对 H 的树条目是普通文件、blob 属于候选，回执记为 H；
+        `publish-audit --found <ID> --commit <H>`（40 位小写十六进制，不带 `--target`），在记录的目标与路径上核对 H 的树条目是普通
+        文件、blob 属于候选，回执记为 H；
+      - 记录了路径、却没有候选的行（不是 legacy，也没有可核对的 blob）：`--found` 一律被拒绝。报告确实不在时 `--absent`；报告其实已在
+        远端时不要 `--absent`（会释放已发布的文章），保留这条记录、写进 handoff；
       - legacy 记录（没有记录的写入）的报告在**另一个仓库或分支**（旧版当时配置的目标不同）：
         `publish-audit --found <ID> --target <owner/repo:branch> --path <P> [--commit <SHA>]`。`--target` 只用于 legacy 行，必须与
-        `--found`、`--path` 同用；用配置的 token 在该目的地的 HEAD（或给定提交，40 位十六进制）上只读核对，`P` 须是普通文件，回执记为
-        该目的地的；
+        `--found`、`--path` 同用；用配置的 token 在该目的地的 HEAD（或给定提交，40 位小写十六进制）上只读核对，`P` 须是普通文件，
+        回执记为该目的地的（`--target` 就是配置的目标时沿用本次调用固定的 HEAD）；
       - 报告不在：`publish-audit --absent <ID>`，记录转为 `failed` / `remote_write_absent`，文章回到选稿池；带标记的 `stored_local`
         记录也由此成为终态，不会再被发送。
 
-      以上按 r9-spec Q1–Q4、Q10 的行为写（DR-R9-6）：`--commit` 不带 `--target`、`--path` 的拒绝规则、`unknown` 证据项和"证据已过期"
-      拒绝要等实现者 A 的 R9 发布侧改动合入后才生效；在那之前的二进制上，`--commit` 仍须与 `--target` 同用。
+      发送与本地落盘之后还会遇到三种情况（R9，ADR 0012 §3）：
+      - 本次运行的 settle 刚看到某目标被 GitHub 限流、等待尚未过去：同一次运行的发送阶段不 claim、不发送，`publish` /
+        `publish-all` exit 1，事件为 `publish_failed`（`github_rate_limit`，`claimed = false`），消息 `not sent: <目标> is rate
+        limited until <时刻> …; the record is left for a later run`。记录原样留着，不用处理：等到那个时刻之后的下一次运行再发
+      - 本地报告已提交、临时文件却没改名到位：每次 `publish` / `publish-all` 入口的维护步骤都会重试，失败时发 `publish_local_rename_pending`
+        警告（`report recorded but not yet in place at <P> …; the next run renames it`）。临时文件已不在、`P` 也不是那份报告时发
+        `publish_local_file_missing`，消息给出补救命令 `rss-ai-news rebuild-report --publish-id <ID> --output <P>`：在同一容器挂载里
+        照做，改名标记在报告就位之前一直保留
+      - `path_template` 或 `github_path_prefix` 渲染出空段、`.` 或 `..`（例如含 `//`、`./`）的报告路径：发送时以 `invalid_path` 拒绝、
+        不发送。改正模板后重跑
 
    `--absent` 的记录报告日期是**今天**，或是**昨天**而文章已接近选稿窗口下沿时，先查这个分类、这一天还有没有已发布、已确认
    找到或仍未决的记录（DR-R9-6）：
@@ -400,7 +416,8 @@ WHERE target_kind = 'article' AND target_id = ?;
    `article not in this database` 都必须处理掉（DR-R9-3）：要么等源再次列出它，再跑一次 `ingest` 和第 7 步的脚本，直到这一行
    不再出现；要么在 handoff 里逐条写明接受风险（文章 id、链接、为什么接受）。标记只作用于库里已有的行：第二遍标记之后才首次
    抓到的文章，旧版会当作新文章选进日报，再发一次（证明里实测复现）。这是 Develata 签字接受的剩余风险（E1 / B10），见
-   [ADR 0012](../adr/0012-per-stage-publish-budget-and-snapshot-ownership.md) §3 的残留清单。
+   [ADR 0012 §3](../adr/0012-per-stage-publish-budget-and-snapshot-ownership.md#3-多报告重试幂等) 末尾残留清单的
+   "回滚中旧版首次重新抓取的文章"一条。
 
    第 7 步列出 `report date not closed` 时：旧版不得为这些日期发布。不要手工 `publish --date <日期>`（也不要 `--force`）。旧版
    `publish` / `publish-all`（以及包含它的 `run`）不带 `--date` 时按 **UTC** 取当天日期（v0.10.4 `today_utc`），与
