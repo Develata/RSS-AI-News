@@ -278,3 +278,106 @@ async fn pg_null_scores_never_become_ready_and_selection_agrees() {
     null_scores_never_become_ready_and_selection_agrees(ctx.storage_pool()).await;
     ctx.cleanup().await;
 }
+
+// ── DR-R9-8: reconcile reads every kept result, like the repair ────────
+
+/// | article | results (all `succeeded`, keep = 1)  | reconciled identity | expected          |
+/// |---------|--------------------------------------|---------------------|-------------------|
+/// | 9401    | m1 NULL, other 90                    | m1 (the NULL one)   | ready_for_publish |
+/// | 9402    | m1 90, other NULL                    | m1 (the 90 one)     | ready_for_publish |
+/// | 9403    | m1 NULL                              | m1                  | ai_done           |
+/// | 9404    | m1 30, other 90 (threshold 50)       | m1                  | ready_for_publish |
+const SEED_R8: &str = "
+INSERT INTO rule_versions (id, kind, version_tag, description, payload_sha256, status)
+VALUES (9001, 'config', 'r9-8-config', 'c', 'r9-8-config-sha', 'superseded'),
+       (9002, 'extractor', 'r9-8-extractor', 'e', 'r9-8-extractor-sha', 'superseded'),
+       (9003, 'prompt', 'r9-8-prompt', 'p', 'r9-8-prompt-sha', 'superseded'),
+       (9004, 'ai_output_schema', 'r9-8-schema', 's', 'r9-8-schema-sha', 'superseded');
+INSERT INTO feed_sources (id, category_key, source_key, display_name, feed_url, feed_kind, config_version)
+VALUES (9101, 'cat_a', 'src-a', 'A', 'https://example.test/a.xml', 'rss', 9001);
+INSERT INTO feed_entries (id, source_id, feed_entry_uid, normalized_link, link_hash, title_raw,
+                          discovered_at, state, dedup_decision)
+VALUES (9201, 9101, 'e1', 'https://example.test/1', 'lh-1', 't', '2026-11-20T00:00:00Z', 'persisted', 'fresh'),
+       (9202, 9101, 'e2', 'https://example.test/2', 'lh-2', 't', '2026-11-20T00:00:00Z', 'persisted', 'fresh'),
+       (9203, 9101, 'e3', 'https://example.test/3', 'lh-3', 't', '2026-11-20T00:00:00Z', 'persisted', 'fresh'),
+       (9204, 9101, 'e4', 'https://example.test/4', 'lh-4', 't', '2026-11-20T00:00:00Z', 'persisted', 'fresh');
+INSERT INTO articles (id, content_hash, canonical_link, title, body_text, extractor_strategy,
+                      extractor_version, content_quality, origin_feed_entry_id, state)
+VALUES (9401, 'r8-1', 'https://example.test/1', 't', 'b', 'readability', 9002, 'high', 9201, 'persisted'),
+       (9402, 'r8-2', 'https://example.test/2', 't', 'b', 'readability', 9002, 'high', 9202, 'persisted'),
+       (9403, 'r8-3', 'https://example.test/3', 't', 'b', 'readability', 9002, 'high', 9203, 'persisted'),
+       (9404, 'r8-4', 'https://example.test/4', 't', 'b', 'readability', 9002, 'high', 9204, 'persisted');
+INSERT INTO article_ai_results (article_id, prompt_version, output_schema_version, model_id,
+                                state, keep_decision, importance_score)
+VALUES (9401, 9003, 9004, 'm1', 'succeeded', 1, NULL),
+       (9401, 9003, 9004, 'other', 'succeeded', 1, 90),
+       (9402, 9003, 9004, 'm1', 'succeeded', 1, 90),
+       (9402, 9003, 9004, 'other', 'succeeded', 1, NULL),
+       (9403, 9003, 9004, 'm1', 'succeeded', 1, NULL),
+       (9404, 9003, 9004, 'm1', 'succeeded', 1, 30),
+       (9404, 9003, 9004, 'other', 'succeeded', 1, 90);
+";
+
+async fn reconcile_at(pool: &StoragePool, article_id: i64, threshold: i32) {
+    let outcome = ArticleAiResultRepo::new_with_storage(pool.clone())
+        .insert_pending_and_advance_article(
+            &NewAiResult {
+                article_id,
+                prompt_version: 9003,
+                output_schema_version: 9004,
+                model_id: "m1".to_string(),
+            },
+            threshold,
+            OffsetDateTime::now_utc(),
+        )
+        .await
+        .expect("reconcile");
+    assert!(
+        outcome.ai_result_id.is_none(),
+        "the m1 identity already exists"
+    );
+    assert!(outcome.reconciled);
+}
+
+/// R8 review SHOULD_FIX: a still-`persisted` article reconciled from a
+/// finished kept identity takes the best non-NULL score over **all** its
+/// succeeded kept results, as the repair does; the identity's own score
+/// alone is not enough (a kept NULL next to a kept 90 is ready). A lone
+/// NULL still stays `ai_done`.
+async fn reconcile_takes_the_best_kept_score(pool: &StoragePool) {
+    exec(pool, SEED_R8).await;
+    reconcile_at(pool, 9401, THRESHOLD).await;
+    assert_eq!(
+        state(pool, 9401).await,
+        "ready_for_publish",
+        "NULL identity, other 90"
+    );
+    reconcile_at(pool, 9402, THRESHOLD).await;
+    assert_eq!(
+        state(pool, 9402).await,
+        "ready_for_publish",
+        "90 identity, other NULL"
+    );
+    reconcile_at(pool, 9403, THRESHOLD).await;
+    assert_eq!(state(pool, 9403).await, "ai_done", "a lone NULL");
+    reconcile_at(pool, 9404, 50).await;
+    assert_eq!(
+        state(pool, 9404).await,
+        "ready_for_publish",
+        "30 identity, other 90, threshold 50"
+    );
+}
+
+#[tokio::test]
+async fn sqlite_reconcile_takes_the_best_kept_score() {
+    let (_dir, raw) = common::make_test_pool().await;
+    reconcile_takes_the_best_kept_score(&StoragePool::Sqlite(raw)).await;
+}
+
+#[tokio::test]
+#[ignore = "需要 docker daemon"]
+async fn pg_reconcile_takes_the_best_kept_score() {
+    let ctx = common::pg::make_pg_test_pool().await;
+    reconcile_takes_the_best_kept_score(ctx.storage_pool()).await;
+    ctx.cleanup().await;
+}

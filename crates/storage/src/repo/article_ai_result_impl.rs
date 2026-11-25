@@ -100,6 +100,26 @@ fn advance_from_other_kept(
     }
 }
 
+/// The state a still-`persisted` article is reconciled to from a finished
+/// identity (R2-S3) and the article's other kept results (`other_kept` =
+/// their count and best non-NULL score). DR-R9-8: a kept identity is not the
+/// only evidence either: the best non-NULL score over **all** succeeded kept
+/// results decides, as the `--repair-publish-skipped` repair does, so a kept
+/// NULL next to a kept 90 is ready and a lone NULL stays `ai_done`. A
+/// filtering identity derives from the other kept results alone.
+fn reconcile_from_kept(
+    keep_decision: Option<bool>,
+    own_score: Option<i32>,
+    other_kept: (i64, Option<i32>),
+    min_importance_score: i32,
+) -> AiCompleteArticleAdvance {
+    if keep_decision == Some(true) {
+        advance_for_kept_score(own_score.max(other_kept.1), min_importance_score)
+    } else {
+        advance_from_other_kept(other_kept, min_importance_score)
+    }
+}
+
 fn conflict_outcome(article_state: Option<&str>, advanced: bool) -> InsertPendingOutcome {
     InsertPendingOutcome {
         ai_result_id: None,
@@ -787,8 +807,9 @@ async fn sqlite_reconcile_conflict(
             // succeeded. A success release leaves the article where that
             // success put it (`NoChange`); a still-`persisted` article was
             // never put anywhere, so derive the state from the kept result.
-            let advance = if advance == AiCompleteArticleAdvance::NoChange
-                && keep_decision == Some(false)
+            // DR-R9-8: a kept identity reads the other kept results too.
+            let advance = if keep_decision == Some(true)
+                || (advance == AiCompleteArticleAdvance::NoChange && keep_decision == Some(false))
             {
                 let other_kept = sqlx::query_as::<_, (i64, Option<i32>)>(BEST_OTHER_KEPT_SCORE_SQL)
                     .bind(item.article_id)
@@ -796,7 +817,12 @@ async fn sqlite_reconcile_conflict(
                     .fetch_one(&mut **tx)
                     .await
                     .map_err(StorageError::from)?;
-                advance_from_other_kept(other_kept, min_importance_score)
+                reconcile_from_kept(
+                    keep_decision,
+                    importance_score,
+                    other_kept,
+                    min_importance_score,
+                )
             } else {
                 advance
             };
@@ -1304,8 +1330,9 @@ async fn pg_reconcile_conflict(
             // succeeded. A success release leaves the article where that
             // success put it (`NoChange`); a still-`persisted` article was
             // never put anywhere, so derive the state from the kept result.
-            let advance = if advance == AiCompleteArticleAdvance::NoChange
-                && keep_decision == Some(false)
+            // DR-R9-8: a kept identity reads the other kept results too.
+            let advance = if keep_decision == Some(true)
+                || (advance == AiCompleteArticleAdvance::NoChange && keep_decision == Some(false))
             {
                 let other_kept = sqlx::query_as::<_, (i64, Option<i32>)>(BEST_OTHER_KEPT_SCORE_SQL)
                     .bind(item.article_id)
@@ -1313,7 +1340,12 @@ async fn pg_reconcile_conflict(
                     .fetch_one(&mut **tx)
                     .await
                     .map_err(StorageError::from)?;
-                advance_from_other_kept(other_kept, min_importance_score)
+                reconcile_from_kept(
+                    keep_decision,
+                    importance_score,
+                    other_kept,
+                    min_importance_score,
+                )
             } else {
                 advance
             };
