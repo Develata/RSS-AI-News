@@ -205,7 +205,10 @@ path_template = "zh-news/{category_key}/{YYYY}/{YYYYMMDD}.md"  # 覆盖全局；
 无法打开它（先打开的描述符在之后 chmod 后仍可读，所以必须从创建起就收紧）；写完、rename 前再设最终权限：替换时为原文件的权限
 （替换后权限不变），新报告为该目录下普通创建会得到的权限（0666 去掉 umask，或目录默认 ACL 决定的权限）——std 无法读取 umask、
 调用 `umask(2)` 又会与其它线程竞争，因此用一个空的探测文件（同样的隐藏临时名，`create_new`）读出该权限后立即删除，探测文件
-从不含报告内容。**Windows 限制**：临时文件继承目录 ACL，`set_permissions` 只能复制只读位，被替换文件的显式 DACL 不会保留，
+从不含报告内容。store_local 的分步写入（下文 B2 / R8 D2）同样以 0600 创建临时文件，但**直到记录提交之后、改名之前**才设最终权限
+（R9 Q9）；其临时文件名另带报告内容的 git blob id（`.rss-ai-news.<blob>.<pid>.<纳秒>.<计数>.tmp`，R9 Q5），临时文件不见时据此判断
+目标路径上是否就是提交的内容；写入后 fsync 临时文件、其目录与为它新建的每一级目录，任何失败都返回错误、不提交（R9 Q5）。
+**Windows 限制**：临时文件继承目录 ACL，`set_permissions` 只能复制只读位，被替换文件的显式 DACL 不会保留，
 写入期间临时文件的可读范围也由目录 ACL 决定；需要时应收紧输出目录本身的 ACL。
 
 **已接受风险：输出根内的并发恶意写者（R1-P-B4，2026-11-22 决定暂缓）**。路径检查返回的是路径字符串，创建临时文件与
@@ -247,8 +250,12 @@ store_local 的顺序是**临时文件 → 一个事务 → 改名**：报告先
 `local_path` 相同（任何状态，按存储的拼写：`local_output_dir` 与相对路径的拼接）的记录，没有则推进记录（本地发布连同文章晋升）并
 写入 `local_path` 与待改名的临时文件（`local_pending_rename`；SQLite 写先行，PostgreSQL 先取该路径的 advisory lock 并要求同步提交）；
 提交之后才把临时文件改名就位、清标记。提交之前崩溃：目标路径上没有本次的报告，文章未发布，不会两个日期各有一份（不再需要写前预约）。
-提交之后改名失败或崩溃：之后每次运行的 maintenance 在一个发布 lease 之后把临时文件改名就位；若已有更晚的记录登记了同一路径则丢弃
-临时文件；临时文件与报告都不在时报告 `publish_local_file_missing`（`rebuild-report --publish-id <id>` 重建）。存在持有者 → 丢弃临时
+`local_stored_at` 在提交事务内、同一把锁之下赋值：提交时刻，或同一路径其它记录最晚的 `local_stored_at` + 1 ms（R9 Q7），因此同一路径
+的提交顺序就是 `local_stored_at` 的顺序。提交之后改名或目录 fsync 失败或崩溃：保留待改名标记；之后每次运行的 maintenance（每个阶段
+入口，以及 `publish` / `publish-all` 在 init 与终态短路之前，R9 Q6）在提交一个发布 lease 之后把临时文件改名就位；若已有更晚提交的记录
+登记了同一路径则丢弃临时文件；临时文件已不在时，目标文件的 git blob id 等于临时文件名里的 id 才清标记，否则保留标记并报告
+`publish_local_file_missing`（`rebuild-report --publish-id <id>` 重建，R9 Q5）。每次至多 500 条、单条失败不中断，其余以
+`publish_local_rename_pending` 事件计数（R9 Q8）。存在持有者 → 丢弃临时
 文件、不改名，记录以 `local_path_conflict` 终态 `failed`，`last_error` 写明路径、两个分类与持有记录的 id，并建议在路径模板中加入
 `{category_key}`。同一分类覆盖自己的文件，不在此列。
 
@@ -363,15 +370,19 @@ unreadable (timeout)`），状态因此在阶段 deadline 之前回到 runtime�
 **settle（B1；R7 / R8 修订，ADR 0012 §3）**：分类的 freeze 在 claim 与选稿之前处理该分类在范围内的未决写入（failed-unknown，以及
 lease 已过期的带标记 `stored_local`，R8 P4）——范围按快照文章的条目时间是否落在本次选稿时间窗内（R7 N4），与报告日期无关。
 **settle 只判定"找到"**（R8 D1）：
-- 有记录写入（P 与 C）的行，初始化为当前目标身份、不在限流等待中，按 `updated_at` 至多 10 条，在远端 deadline 内只读查找：P 在
-  HEAD 的 blob 属于 C，或 P 自首次授权（减一天余量）以来的提交（至多 10 个）里有属于 C 的 blob（落地后被编辑或删除）→
-  `published_remote`（回执为找到它的提交）、晋升仍为 `ready_for_publish` 的文章；没有找到 → failed-unknown 不变、继续持有文章，事件
-  `operator_required`（由运维以 `publish-audit` 判定），`stored_local` 留给其远端阶段或运维（`unsettled`）；出错 / 超时 → 不变，下次再试；
-  限流 → 写入重置时刻（`next_attempt_at`，单调：取较晚者）并停止本次**顶层运行**里对该目标的全部 settle（R7 S-b / R8 P9：
-  `publish-all` 的后续分类也不再查）。
+- 有记录写入（P 与 C）的行，初始化为当前目标身份、不在限流等待中，按 `updated_at` 至多 10 条，在远端 deadline 内只读查找（R9 E3
+  的措辞）：P 在 HEAD 是普通文件且 blob 属于 C，或 P 自首次授权（减一天余量）以来的前 10 个提交中**任一**在 P 处显示候选（落地后
+  被编辑或删除；历史截断不影响正匹配）→ `published_remote`（回执为找到它的提交）、晋升仍为 `ready_for_publish` 的文章。回执所指的
+  提交一律经 Trees 核对：P 的条目 mode 为 `100644` / `100755`、blob ∈ C（R9 Q3：`candidate_at`，与 `publish-audit --found` 同一个；
+  Contents 只用于缩小查找，symlink 不算）。没有找到 → failed-unknown 不变、继续持有文章，事件 `operator_required`（由运维以
+  `publish-audit` 判定；历史截断时提示 `--found <ID> --commit <SHA>`），`stored_local` 留给其远端阶段或运维（`unsettled`）；出错 /
+  超时 → 不变，下次再试；限流 → 写入重置时刻（`next_attempt_at`，单调：取较晚者）并停止本次**顶层运行**里对该目标的全部 settle
+  （R7 S-b / R8 P9：`publish-all` 的后续分类也不再查），同一次运行的远端发送阶段也不 claim、不发送，结果 `github_rate_limit`（R9 Q11）。
 - 旧行（带恢复标记、P 为空，即 migration 0011 隔离的 v0.10.4 记录，R7 L1 / L2）从不自动判定：每次 freeze 对范围内的每一条报告
   `operator_required`（按 id 分页，至多 500 条，其余以带 `not_reported` 计数的事件报告，R8 P10），由运维以 `publish-audit` 确认
-  （`--found <ID> [--path <P>] [--target <owner/repo:branch> [--commit <SHA>]]` / `--absent <ID>`，见 ADR 0012 §3 与 cli-reference）。
+  （`--found <ID> [--path <P>] [--target <owner/repo:branch>] [--commit <SHA>]` / `--absent <ID>`，见 ADR 0012 §3 与 cli-reference）。
+  有候选的记录只在其记录的目标与 P 上确认（`--path` 只能省略或等于 P，`--target` 仅限旧行；`--commit` 指定历史之外的落地提交，R9 E2）；
+  手写的 `--path` 必须规范（R9 Q2）；确认以取证时的行版本为守卫（R9 Q1），并把证据摘要随状态一起写入 `last_error`（R9 Q10）。
 - 每条一个 `publish_settle` 事件（`found` / `unsettled` / `skipped` / `operator_required`）。缺失只由运维判定：R7 的静默期已撤销。
 **failed-unknown 的归属（R7 L4）**：选稿、freeze 事务内的冲突复查与发送前的阶段归属检查都把 failed-unknown 当作持有者；阶段检查中
 它排在已发布者之后、其余持有者之前，与其共享文章的快照（例如升级前已冻结的）在它被判定之前不发送（不计预算的归属冲突）。
@@ -462,12 +473,12 @@ Markdown **byte-equal**；跨渲染器版本（例如 YAML 引号规则调整）
 | 另一分类的记录已发布于本次写入的路径，或另一条记录（同一分类的也算，R8 P1）在该路径上的写入未决（`stored_local` 或 failed-unknown；ASCII 大小写折叠后相同） | 结果 `remote_path_conflict`（R5-5 / R5-8） | 不写；保持 `stored_local`、**退还**；C 按 R6 的释放决定（新记录清空，恢复中的记录保留）；事件带 `path` / `holder_record_id`；每次运行重复检查，直到路径配置不再重叠 |
 | 发送授权未通过：本次已不再持有记录（被其它 worker 接手）、授权时才发现的占用、候选集合已满、或授权的存储错误 | `PublishError::WriteNotConfirmed`（R6） | 不发送；租约已失 → deferred（已被接手的记录 0 行）；占用 → 同上一行；C 已满 → `remote_candidates_full`，计预算、保留 C（耗尽 → failed-unknown）；存储错误 → 按未发出处理，可重试 deferred、不可重试计预算；批量中整批不发送 |
 | 带候选的记录（恢复中，或本次写入已获授权）以任何错误结束（含 429 / 409 / 422 / 5xx / 存储错误） | 原错误（R6） | 计预算与否照原规则；C 按释放决定更新（只有单报告被明确拒绝的本次 blob 会被删掉）；更新后 C 非空则持久化 kind 为 `remote_write_unverified`，事件 `error_kind` 为原错误并带 `recovery_mark_kept`；永久错误或预算耗尽 → failed-unknown |
-| 未决写入，有记录的写入（failed-unknown，或带标记、lease 已过期的 `stored_local`；C 非空） | settle 只查找（B1 / R8 D1） | 文章在选稿、freeze 复查与发送前归属检查中继续被持有（R7 L4）；该分类下一次 freeze 选稿之前只读查找 HEAD 与 P 的历史：找到 → `published_remote` 并晋升文章；没有找到 → 不变，`operator_required`（`stored_local`：`unsettled`），由运维 `publish-audit --absent` 释放；遇限流 → 写入等待（单调）、停止本次运行对该目标的 settle |
+| 未决写入，有记录的写入（failed-unknown，或带标记、lease 已过期的 `stored_local`；C 非空） | settle 只查找（B1 / R8 D1，R9 E3） | 文章在选稿、freeze 复查与发送前归属检查中继续被持有（R7 L4）；该分类下一次 freeze 选稿之前只读查找 HEAD 与 P 的前 10 个历史提交：找到（Trees 上为普通文件、blob ∈ C）→ `published_remote` 并晋升文章；没有找到 → 不变，`operator_required`（`stored_local`：`unsettled`），由运维 `publish-audit --found` / `--absent` 判定；遇限流 → 写入等待（单调）、停止本次运行对该目标的 settle 与发送（R9 Q11） |
 | failed-unknown 旧行（0011 隔离的 v0.10.4 记录，P 为空） | 结果 `operator_required`（R7 L2） | 从不自动判定，文章持续被持有；运维 `publish-audit` 查看证据后 `--found <ID>`（固定提交上为普通文件、目的地无他人持有 → `published_remote`；报告在另一仓库 / 分支时加 `--target` / `--path` / `--commit`）或 `--absent <ID>`（→ `remote_write_absent`） |
 | 目标给不出该报告的 blob（`remote_blob` 为 `None`） | `PublishError::InvalidPath`（R7 N5） | 任何发送之前 `failed`（候选非空时为 failed-unknown）；批量中只该成员失败 |
 | 错误状态已到、响应体挂起 | 按状态分类，诊断 `response body unreadable (timeout)`（R7 S-a） | 与同状态码的完整响应相同；读取时限 min(5 s, 阶段 deadline − 250 ms)；422 不当作 non-fast-forward |
 | 本地路径已被另一分类的记录占用（已提交该路径，不同日期渲染到同一文件） | 结果 `local_path_conflict`（B2 / R8 D2） | 临时文件丢弃、目标文件不动；`failed`（终态）；在路径模板中加入 `{category_key}` 后以新 render 版本重发 |
-| 本地提交之后、改名之前崩溃或改名失败 | 事件 `publish_local_rename_pending`（R8 D2） | 记录已推进、文章已晋升；下一次运行的 maintenance 在一个发布 lease 之后改名就位（已被更晚的记录登记同一路径则丢弃）；临时文件与报告都不在 → `publish_local_file_missing`，`rebuild-report --publish-id <id>` |
+| 本地提交之后、改名之前崩溃，或改名 / 目录 fsync 失败 | 事件 `publish_local_rename_pending`（R8 D2，R9 Q5） | 记录已推进、文章已晋升、待改名标记保留；下一次运行（含当天重跑的 `publish` / `publish-all`，R9 Q6）的 maintenance 在提交一个发布 lease 之后改名就位（已被更晚提交的记录登记同一路径则丢弃，R9 Q7）；临时文件不在、目标不是提交的内容 → 保留标记、`publish_local_file_missing`，`rebuild-report --publish-id <id>`（R9 Q5） |
 | 已拿到回执（远端已有报告），终态推进返回存储错误（可重试与否） | `StorageError`（R5-1；结果 `error_kind = remote_write_unverified`，事件 `cause_kind` 为存储错误） | 保持 `stored_local`、**退还**本次 claim、写 `remote_write_unverified`、文章归属保留；下一次 claim 的恢复比对命中即记回执、不写 |
 | 2xx 但超过 16 MiB / 缺必需字段 | `ResponseTooLarge` / `GitHubApiError { status: 502 }` | 前者 `failed`；后者按 5xx 计预算 |
 | 目标漂移：record 的 `remote_target`（init 时写入的 `owner/repo:branch`）≠ 当前配置目标 | `PublishError::RemoteTargetMismatch`（`PublishRemoteStatus::TargetMismatch { stored, current }`） | 发请求前拦截，不重试，state='failed'，`last_error` 含两个目标；恢复配置或 `--force` 由运维决定 |
