@@ -685,6 +685,22 @@ async fn args_parsing_parses_publish_audit() {
         );
     }
     assert!(!Command::PublishAudit(Default::default()).accepts_dry_run());
+    // R9 Q4 (E2): --commit without --target, for a record with candidates.
+    let cli = Cli::try_parse_from([
+        "rss-ai-news",
+        "publish-audit",
+        "--found",
+        "7",
+        "--commit",
+        "2222222222222222222222222222222222222222",
+    ])
+    .expect("--found --commit parses without --target");
+    match cli.command {
+        Command::PublishAudit(args) => {
+            assert_eq!((args.found, args.target.as_deref()), (Some(7), None));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
     // R8 P5: --target needs --found and --path; --commit needs --target.
     let cli = Cli::try_parse_from([
         "rss-ai-news",
@@ -726,16 +742,8 @@ async fn args_parsing_parses_publish_audit() {
             "--path",
             "p.md",
         ],
-        vec![
-            "rss-ai-news",
-            "publish-audit",
-            "--found",
-            "7",
-            "--path",
-            "p.md",
-            "--commit",
-            "abc",
-        ],
+        // R9 E2: `--commit` needs `--found` (no longer `--target`).
+        vec!["rss-ai-news", "publish-audit", "--commit", "abc"],
         vec![
             "rss-ai-news",
             "publish-audit",
@@ -811,6 +819,16 @@ fn runbook_commands_parse() {
             "owner/repo:branch",
             "--path",
             "archive/ai/2026/20261125.md",
+            "--commit",
+            SHA,
+        ],
+        // R9 E2: a record with candidates, its landing commit named.
+        &[
+            "--config-dir",
+            "/app/configs",
+            "publish-audit",
+            "--found",
+            "7",
             "--commit",
             SHA,
         ],

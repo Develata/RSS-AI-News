@@ -65,12 +65,16 @@ pub struct StagedLocalWrite {
     pub local_path: String,
 }
 
-/// R8 D2: what renaming a staged local write into place did.
+/// R8 D2 / R9 Q5: what renaming a staged local write into place did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StagedRename {
     Renamed,
-    /// The temp file is gone (an earlier rename took it).
-    TempMissing,
+    /// The temp file is gone and the destination holds the committed report
+    /// (an earlier rename took it).
+    AlreadyInPlace,
+    /// The temp file is gone and the destination does not hold the
+    /// committed report: the report is missing or stale there.
+    Missing,
 }
 
 /// R7 L3: one commit of the destination's branch that touched a path.

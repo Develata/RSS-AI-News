@@ -416,6 +416,21 @@ pub(super) const LOCK_LOCAL_PATH_PG_SQL: &str =
 /// already in place); `$2` = `$6` = now, guarded by owner `$8` and
 /// `rendered` (`$7` = id).
 pub(super) const COMMIT_LOCAL_STORE_SQL: &str = "UPDATE publish_records SET state = $1, local_stored_at = $2, local_path = $3, remote_target = COALESCE($4, remote_target), commit_sha = COALESCE($5, commit_sha), local_pending_rename = $9, lease_owner = NULL, lease_expires_at = NULL, stage_attempt_count = 0, next_attempt_at = NULL, unverified_write_path = NULL, unverified_write_blob_shas = NULL, unverified_write_authorized_at = NULL, last_error = NULL, last_error_kind = NULL, updated_at = $6 WHERE id = $7 AND lease_owner = $8 AND state = 'rendered'";
+/// R9 Q7: the latest local store of path `$1` other than record `$2` (its
+/// commit time): a new commit of the path is ordered after it. SQLite
+/// orders by instant.
+pub(super) const LATEST_LOCAL_STORE_SQLITE_SQL: &str = "SELECT local_stored_at FROM publish_records WHERE local_path = $1 AND id <> $2 AND local_stored_at IS NOT NULL ORDER BY julianday(local_stored_at) DESC, id DESC LIMIT 1";
+/// PostgreSQL variant of [`LATEST_LOCAL_STORE_SQLITE_SQL`].
+pub(super) const LATEST_LOCAL_STORE_PG_SQL: &str = "SELECT local_stored_at FROM publish_records WHERE local_path = $1 AND id <> $2 AND local_stored_at IS NOT NULL ORDER BY local_stored_at DESC, id DESC LIMIT 1";
+/// R9 Q7: record `$2`'s commit time becomes `$1` (assigned in its commit
+/// transaction, after the path's other stores).
+pub(super) const SET_LOCAL_STORED_AT_SQL: &str =
+    "UPDATE publish_records SET local_stored_at = $1 WHERE id = $2";
+/// R9 Q8: how many local stores committed at or before `$1` still wait for
+/// their rename.
+pub(super) const COUNT_PENDING_RENAMES_SQLITE_SQL: &str = "SELECT COUNT(*) FROM publish_records WHERE local_pending_rename IS NOT NULL AND local_path IS NOT NULL AND (local_stored_at IS NULL OR julianday(local_stored_at) <= julianday($1))";
+/// PostgreSQL variant of [`COUNT_PENDING_RENAMES_SQLITE_SQL`].
+pub(super) const COUNT_PENDING_RENAMES_PG_SQL: &str = "SELECT COUNT(*) FROM publish_records WHERE local_pending_rename IS NOT NULL AND local_path IS NOT NULL AND (local_stored_at IS NULL OR local_stored_at <= $1)";
 /// R8 D2: the temp file `$2` of record `$1` was renamed into place (or is
 /// gone): the pending rename is done.
 pub(super) const CLEAR_PENDING_RENAME_SQL: &str = "UPDATE publish_records SET local_pending_rename = NULL WHERE id = $1 AND local_pending_rename = $2";
@@ -568,24 +583,45 @@ pub(super) const LIST_SETTLE_SKIPPED_PG_SQL: &str = concat!(
     settle_scope!(no_live_lease_pg!("$5")),
     " AND remote_target IS DISTINCT FROM $4 ORDER BY id ASC LIMIT $6"
 );
-/// Columns of an unsettled write as `publish-audit` lists it.
-macro_rules! unsettled_write_columns {
+/// R9 Q1: a record's row version — its `updated_at` as stored and both
+/// attempt counters. Every claim, send authorisation, release and stage
+/// advance moves `updated_at`; a claim also moves the counters (a release
+/// may refund them). SQLite compares the stored text; PostgreSQL a fixed
+/// UTC rendering, whatever the session's `TimeZone`.
+macro_rules! row_version_sqlite {
     () => {
-        "SELECT id, category_key, report_date, state, remote_target, local_stored_at, last_error, unverified_write_path, unverified_write_blob_shas, unverified_write_authorized_at FROM publish_records WHERE "
+        "(CAST(updated_at AS TEXT) || '|' || attempt_count || '|' || stage_attempt_count)"
+    };
+}
+/// PostgreSQL variant of `row_version_sqlite!`.
+macro_rules! row_version_pg {
+    () => {
+        "(to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US') || '|' || attempt_count || '|' || stage_attempt_count)"
+    };
+}
+/// Columns of an unsettled write as `publish-audit` lists it (`$version`
+/// = the dialect's row version).
+macro_rules! unsettled_write_columns {
+    ($version:expr) => {
+        concat!(
+            "SELECT id, category_key, report_date, state, remote_target, local_stored_at, last_error, unverified_write_path, unverified_write_blob_shas, unverified_write_authorized_at, ",
+            $version,
+            " AS row_version FROM publish_records WHERE "
+        )
     };
 }
 /// R7 L3 / R8 P4: every unsettled write (`unsettled_write!`, `$2` = now),
 /// or those of category `$1` when it is not NULL, lowest ids first (the
-/// `publish-audit` listing).
+/// `publish-audit` listing), with its row version (R9 Q1).
 pub(super) const LIST_FAILED_UNKNOWN_SQL: &str = concat!(
-    unsettled_write_columns!(),
+    unsettled_write_columns!(row_version_sqlite!()),
     unsettled_write!(no_live_lease_sqlite!("$2")),
     " AND ($1 IS NULL OR category_key = $1) ORDER BY id ASC"
 );
 /// PostgreSQL variant of [`LIST_FAILED_UNKNOWN_SQL`] (the NULL test needs a
 /// typed parameter).
 pub(super) const LIST_FAILED_UNKNOWN_PG_SQL: &str = concat!(
-    unsettled_write_columns!(),
+    unsettled_write_columns!(row_version_pg!()),
     unsettled_write!(no_live_lease_pg!("$2")),
     " AND ($1::TEXT IS NULL OR category_key = $1) ORDER BY id ASC"
 );
@@ -599,17 +635,22 @@ macro_rules! settle_found_set {
 }
 /// Settle found the report of record `$5`, an unsettled write
 /// (`unsettled_write!`, `$8` = the lease cutoff), of category `$6` when it
-/// is not NULL (R8 P6).
+/// is not NULL (R8 P6), still at row version `$9` when it is not NULL (R9
+/// Q1: an operator's confirmation was prepared against that version).
 pub(super) const SETTLE_FOUND_SQLITE_SQL: &str = concat!(
     settle_found_set!(),
     unsettled_write!(no_live_lease_sqlite!("$8")),
-    " AND ($6 IS NULL OR category_key = $6)"
+    " AND ($6 IS NULL OR category_key = $6) AND ($9 IS NULL OR ",
+    row_version_sqlite!(),
+    " = $9)"
 );
 /// PostgreSQL variant of [`SETTLE_FOUND_SQLITE_SQL`].
 pub(super) const SETTLE_FOUND_PG_SQL: &str = concat!(
     settle_found_set!(),
     unsettled_write!(no_live_lease_pg!("$8")),
-    " AND ($6::TEXT IS NULL OR category_key = $6)"
+    " AND ($6::TEXT IS NULL OR category_key = $6) AND ($9::TEXT IS NULL OR ",
+    row_version_pg!(),
+    " = $9)"
 );
 /// The articles of record `$2`'s snapshot that are still
 /// `ready_for_publish` become `published`; the others are left as they are.
@@ -620,25 +661,31 @@ pub(super) const SETTLE_LOCK_ARTICLES_PG_SQL: &str = "SELECT id FROM articles WH
 /// The `SET` part of an operator's absent: `failed` (a `stored_local`
 /// record too, R8 P4: terminal, never sent again) with kind
 /// `remote_write_absent`, path, candidates, authorisation time and lease
-/// cleared (`$1` = now) for record `$2`.
+/// cleared (`$1` = now) for record `$2`; `last_error` becomes `$5` when it
+/// is not NULL (R9 Q10: the decision's evidence, in the same statement).
 macro_rules! settle_absent_set {
     () => {
-        "UPDATE publish_records SET state = 'failed', last_error_kind = 'remote_write_absent', unverified_write_path = NULL, unverified_write_blob_shas = NULL, unverified_write_authorized_at = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = $1 WHERE id = $2 AND "
+        "UPDATE publish_records SET state = 'failed', last_error_kind = 'remote_write_absent', last_error = COALESCE($5, last_error), unverified_write_path = NULL, unverified_write_blob_shas = NULL, unverified_write_authorized_at = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = $1 WHERE id = $2 AND "
     };
 }
 /// An operator ruled record `$2`'s earlier write absent: an unsettled
 /// write (`unsettled_write!`, `$4` = the lease cutoff) of category `$3`
-/// when it is not NULL (R8 P6).
+/// when it is not NULL (R8 P6), still at row version `$6` when it is not
+/// NULL (R9 Q1).
 pub(super) const SETTLE_ABSENT_SQLITE_SQL: &str = concat!(
     settle_absent_set!(),
     unsettled_write!(no_live_lease_sqlite!("$4")),
-    " AND ($3 IS NULL OR category_key = $3)"
+    " AND ($3 IS NULL OR category_key = $3) AND ($6 IS NULL OR ",
+    row_version_sqlite!(),
+    " = $6)"
 );
 /// PostgreSQL variant of [`SETTLE_ABSENT_SQLITE_SQL`].
 pub(super) const SETTLE_ABSENT_PG_SQL: &str = concat!(
     settle_absent_set!(),
     unsettled_write!(no_live_lease_pg!("$4")),
-    " AND ($3::TEXT IS NULL OR category_key = $3)"
+    " AND ($3::TEXT IS NULL OR category_key = $3) AND ($6::TEXT IS NULL OR ",
+    row_version_pg!(),
+    " = $6)"
 );
 /// Settle decided nothing about unsettled write `$2` (`$1` = now, `$4` =
 /// the lease cutoff): `updated_at` moves; `next_attempt_at` becomes the

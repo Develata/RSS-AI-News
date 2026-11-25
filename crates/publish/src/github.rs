@@ -102,19 +102,27 @@ impl GitHubTarget {
         Self { cfg, client }
     }
 
+    /// The final path of `relative` under the prefix. R9 Q2: always
+    /// canonical ([`is_canonical_remote_path`]), so the path a write records,
+    /// the receipt, the holder key and the tree walk name one entry by one
+    /// spelling.
     fn join_path(&self, relative: &str) -> Result<String, PublishError> {
         validate_path_part(relative)?;
         let prefix = self.cfg.path_prefix.trim_matches('/');
-        if prefix.is_empty() {
-            Ok(relative.replace('\\', "/"))
+        let joined = if prefix.is_empty() {
+            relative.replace('\\', "/")
         } else {
             validate_path_part(prefix)?;
-            Ok(format!(
+            format!(
                 "{}/{}",
                 prefix.replace('\\', "/"),
                 relative.replace('\\', "/")
-            ))
+            )
+        };
+        if !is_canonical_remote_path(&joined) {
+            return Err(PublishError::InvalidPath(joined));
         }
+        Ok(joined)
     }
 
     /// `owner/repo:branch`, the form recorded in `publish_records.remote_target`
@@ -826,6 +834,12 @@ impl GitHubTarget {
     /// R8 P6: the tree entry at `path` at `commit` (see
     /// [`PublishTarget::inspect_remote_path`]).
     async fn tree_entry_at(&self, path: &str, commit: &str) -> Result<RemoteEntry, PublishError> {
+        // R9 Q2: an empty, `.` or `..` segment is refused before anything
+        // is read, never skipped: a walk that skipped it would read the
+        // entry of another spelling.
+        if !is_canonical_remote_path(path) {
+            return Err(PublishError::InvalidPath(path.to_string()));
+        }
         let commit_route = format!(
             "/repos/{}/{}/git/commits/{}",
             self.cfg.owner,
@@ -834,10 +848,7 @@ impl GitHubTarget {
         );
         let (commit_json, context) = self.get_json("GET commit", &commit_route).await?;
         let mut tree = required_str(&commit_json, "/tree/sha", "tree.sha", &context)?;
-        let components = path
-            .split('/')
-            .filter(|component| !component.is_empty())
-            .collect::<Vec<_>>();
+        let components = path.split('/').collect::<Vec<_>>();
         for (index, name) in components.iter().enumerate() {
             let tree_route = format!(
                 "/repos/{}/{}/git/trees/{}",
@@ -973,7 +984,7 @@ fn required_str(
 
 /// Git's blob object id: SHA-1 over `"blob {len}\0"` followed by the bytes
 /// (what `git hash-object` prints and what GitHub reports as a file's `sha`).
-fn git_blob_sha(content: &[u8]) -> String {
+pub fn git_blob_sha(content: &[u8]) -> String {
     use sha1::{Digest, Sha1};
     let mut hasher = Sha1::new();
     hasher.update(format!("blob {}\0", content.len()).as_bytes());
@@ -1115,6 +1126,18 @@ async fn read_response_body(response: GitHubResponse) -> Result<Bytes, PublishEr
                 )
             }
         })
+}
+
+/// R9 Q2: a canonical repository path — `/`-separated segments, none of them
+/// empty, `.` or `..`, no leading or trailing `/`, no backslash. Paths a
+/// write records are built canonical; a path an operator types is refused
+/// unless it is.
+pub fn is_canonical_remote_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.contains('\\')
+        && path
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
 }
 
 fn validate_path_part(path: &str) -> Result<(), PublishError> {
@@ -1409,6 +1432,24 @@ pub use classify::classify_octocrab_error;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R9 Q2: canonical repository paths only.
+    #[test]
+    fn canonical_remote_paths() {
+        for good in [
+            "a.md",
+            "reports/AI/2026/20260428.md",
+            "a/.hidden/b.md",
+            "a/..b/c",
+        ] {
+            assert!(is_canonical_remote_path(good), "{good}");
+        }
+        for bad in [
+            "", "/", "a//b", "a/./b", "a/../b", "./a", "../a", "/a", "a/", "a\\b", ".", "..",
+        ] {
+            assert!(!is_canonical_remote_path(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn diagnostic_cap_preserves_branch_conflict_classification() {

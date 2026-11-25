@@ -18,8 +18,9 @@ use crate::events::RunEventEmitter;
 const PHASE: &str = "store_local";
 /// B2: the record's report would overwrite another category's local file.
 const LOCAL_PATH_CONFLICT: &str = "local_path_conflict";
-/// R8 D2: most pending renames one maintenance pass completes.
-const PENDING_RENAME_LIMIT: u32 = 20;
+/// R8 D2 / R9 Q8: most pending renames one maintenance pass takes; a
+/// failing one never stops the pass, and the rest are counted in an event.
+const PENDING_RENAME_LIMIT: u32 = 500;
 
 impl PublishFlow {
     pub async fn store_local(&self, opts: PublishStoreLocalOptions) -> PublishStoreLocalOutcome {
@@ -273,7 +274,9 @@ impl PublishFlow {
                 to,
                 promote_article_ids,
                 extras,
-                now,
+                // R9 Q7: the commit's own time (the storage orders it after
+                // the path's earlier stores), not the claim's.
+                now: OffsetDateTime::now_utc(),
             })
             .await;
         let discard = || async {
@@ -349,22 +352,46 @@ impl PublishFlow {
     }
 
     /// R8 D2: renames the committed record's temp file into place and
-    /// clears its pending rename; a failed rename is reported and left to
-    /// the next run's maintenance (the record is committed either way).
+    /// clears its pending rename; a failed rename (or directory sync) is
+    /// reported and left to the next run's maintenance (the record is
+    /// committed either way). R9 Q5: a temp file that is gone clears the
+    /// pending rename only when the path holds the committed report;
+    /// otherwise it is kept and the missing report reported.
     async fn finish_pending_rename(
         &self,
         publish_record_id: i64,
         temp: &str,
         local_path: &str,
         emitter: &RunEventEmitter<'_>,
-    ) -> bool {
+    ) {
         match self
             .ctx
             .publish_target_local
             .commit_staged_local(temp, local_path)
             .await
         {
-            Ok(StagedRename::Renamed | StagedRename::TempMissing) => {
+            Ok(StagedRename::Missing) => {
+                emitter
+                    .emit(
+                        "publish_local_file_missing",
+                        "warn",
+                        Some("publish_record"),
+                        Some(publish_record_id),
+                        &format!(
+                            "the report of publish record {publish_record_id} is not in place at \
+                             {local_path} and its temp file is gone; regenerate it with \
+                             `rss-ai-news rebuild-report --publish-id {publish_record_id}` (the \
+                             pending rename is kept until the report is in place)"
+                        ),
+                        Some(json!({
+                            "phase": "store_local",
+                            "local_path": local_path,
+                            "temp_path": temp,
+                        })),
+                    )
+                    .await;
+            }
+            Ok(StagedRename::Renamed | StagedRename::AlreadyInPlace) => {
                 if let Err(error) = self
                     .ctx
                     .publish_record_repo
@@ -377,7 +404,6 @@ impl PublishFlow {
                         "pending rename done but not cleared; the next run clears it"
                     );
                 }
-                true
             }
             Err(error) => {
                 emitter
@@ -399,16 +425,18 @@ impl PublishFlow {
                         })),
                     )
                     .await;
-                false
             }
         }
     }
 
     /// R8 D2 maintenance: completes the renames of local stores committed
-    /// longer than a publish lease ago (their own run is over): the temp
-    /// file is renamed into place, or discarded when a later store recorded
-    /// the same path. A temp file and a report file both gone are reported:
-    /// `rebuild-report --publish-id <id>` regenerates the file.
+    /// longer than a publish lease ago (their own run is over; the commit
+    /// time is the store's `local_stored_at`, R9 Q7): the temp file is
+    /// renamed into place, or discarded when a later store recorded the same
+    /// path. A report that is not in place while its temp file is gone is
+    /// reported (R9 Q5): `rebuild-report --publish-id <id>` regenerates it.
+    /// R9 Q8: one failing rename never stops the pass; at most
+    /// [`PENDING_RENAME_LIMIT`] are taken, the rest counted in an event.
     pub(super) async fn complete_pending_renames(&self, emitter: &RunEventEmitter<'_>) {
         let cutoff = OffsetDateTime::now_utc()
             - Duration::seconds(
@@ -426,6 +454,10 @@ impl PublishFlow {
                 return;
             }
         };
+        if pending.len() >= PENDING_RENAME_LIMIT as usize {
+            self.report_unprocessed_renames(cutoff, pending.len(), emitter)
+                .await;
+        }
         for rename in pending {
             if rename.superseded {
                 self.ctx
@@ -446,34 +478,57 @@ impl PublishFlow {
                 }
                 continue;
             }
-            let file_was_there = std::path::Path::new(&rename.local_path).exists();
-            if !self
-                .finish_pending_rename(rename.id, &rename.temp_path, &rename.local_path, emitter)
-                .await
-            {
-                continue;
-            }
-            if !std::path::Path::new(&rename.local_path).exists() {
-                emitter
-                    .emit(
-                        "publish_local_file_missing",
-                        "warn",
-                        Some("publish_record"),
-                        Some(rename.id),
-                        &format!(
-                            "the report of publish record {} is missing at {}; regenerate it \
-                             with `rss-ai-news rebuild-report --publish-id {}`",
-                            rename.id, rename.local_path, rename.id
-                        ),
-                        Some(json!({
-                            "phase": "store_local",
-                            "local_path": rename.local_path,
-                            "file_was_there": file_was_there,
-                        })),
-                    )
-                    .await;
-            }
+            self.finish_pending_rename(rename.id, &rename.temp_path, &rename.local_path, emitter)
+                .await;
         }
+    }
+
+    /// R9 Q8: how many pending renames one pass did not take (counted, or
+    /// not countable), in one event.
+    async fn report_unprocessed_renames(
+        &self,
+        cutoff: OffsetDateTime,
+        taken: usize,
+        emitter: &RunEventEmitter<'_>,
+    ) {
+        let (not_processed, reason) = match self
+            .ctx
+            .publish_record_repo
+            .count_pending_renames(cutoff)
+            .await
+        {
+            Ok(total) => {
+                let rest = total.saturating_sub(taken as u64);
+                if rest == 0 {
+                    return;
+                }
+                (
+                    Some(rest),
+                    format!("{rest} more pending local renames wait for a later run"),
+                )
+            }
+            Err(error) => (
+                None,
+                format!(
+                    "more pending local renames may wait for a later run (not counted: {})",
+                    error.display_user()
+                ),
+            ),
+        };
+        emitter
+            .emit(
+                "publish_local_rename_pending",
+                "warn",
+                None,
+                None,
+                &reason,
+                Some(json!({
+                    "phase": "store_local",
+                    "not_processed": not_processed,
+                    "limit": PENDING_RENAME_LIMIT,
+                })),
+            )
+            .await;
     }
 
     /// A failed local write (stage or in-place): released by

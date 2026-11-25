@@ -819,6 +819,37 @@ async fn inspect_remote_path_walks_the_trees_to_the_entry_mode() {
     );
 }
 
+/// R9 Q2: a path with an empty, `.` or `..` segment, or a leading or
+/// trailing `/`, is refused before anything is read (a walk that skipped
+/// the empty segment would read the canonical spelling's entry), and the
+/// final path of a report is never built that way.
+#[tokio::test]
+async fn a_path_that_is_not_canonical_is_refused_before_any_read() {
+    let server = MockServer::start().await;
+    for bad in [
+        "reports//tech/2026-04-29.md",
+        "reports/./tech/2026-04-29.md",
+        "reports/../tech/2026-04-29.md",
+        "/reports/tech/2026-04-29.md",
+        "reports/tech/2026-04-29.md/",
+        "",
+    ] {
+        assert!(
+            matches!(
+                target(&server).inspect_remote_path(bad, "c1").await,
+                Err(PublishError::InvalidPath(_))
+            ),
+            "{bad}"
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert_eq!(target(&server).remote_path("tech/./2026-04-29.md"), None);
+    assert_eq!(
+        target(&server).remote_path("tech/2026-04-29.md").as_deref(),
+        Some("reports/tech/2026-04-29.md")
+    );
+}
+
 /// R8 P6 / D1: the head is one ref read; the blob of a path is read at the
 /// commit given, a 404 is "nothing there", any other failure an error.
 #[tokio::test]

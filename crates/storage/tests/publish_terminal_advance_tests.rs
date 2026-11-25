@@ -683,3 +683,48 @@ async fn pending_renames_are_listed_until_cleared_and_marked_superseded() {
         vec![row(other, "/out/b.md", "/out/.tmp-b", false)]
     );
 }
+
+/// R9 Q7, review B7: A was claimed first (its `now` is earlier), B later;
+/// B commits and renames first, A commits last and its rename fails. The
+/// order that decides `superseded` is the commit order: A is the last
+/// store of the path, not superseded by B.
+#[tokio::test]
+async fn superseded_follows_the_commit_order_not_the_claim_time() {
+    use rss_ai_news_storage::{LocalStoreCommit, LocalStoreOutcome};
+    let (_dir, pool) = make_test_pool().await;
+    let repo = PublishRecordRepo::new(pool.clone());
+    let claimed_a = now() - Duration::seconds(10);
+    let claimed_b = now() - Duration::seconds(5);
+    let (a, a_owner) = rendered_of(&pool, "ai").await;
+    let (b, b_owner) = rendered_of(&pool, "ai").await;
+    for (id, owner, pending, at) in [
+        (b, b_owner, None, claimed_b),
+        (a, a_owner, Some("/out/.rss-ai-news.a.tmp"), claimed_a),
+    ] {
+        assert_eq!(
+            repo.commit_local_store(&LocalStoreCommit {
+                id,
+                owner: &owner,
+                category_key: "ai",
+                local_path: "/out/latest.md",
+                pending_rename: pending,
+                to: PublishState::PublishedLocal,
+                promote_article_ids: Vec::new(),
+                extras: PublishAdvanceExtras::default(),
+                now: at,
+            })
+            .await
+            .unwrap(),
+            LocalStoreOutcome::Committed
+        );
+    }
+
+    let pending = repo
+        .list_pending_renames(now() + Duration::hours(1), 10)
+        .await
+        .unwrap();
+
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, a);
+    assert!(!pending[0].superseded, "A committed last: {pending:?}");
+}

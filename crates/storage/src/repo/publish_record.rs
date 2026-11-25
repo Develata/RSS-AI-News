@@ -100,7 +100,10 @@ pub struct LocalPathHolder {
 /// (`PublishedLocal`, promoting `promote_article_ids`, or `StoredLocal`)
 /// with `local_path` and the receipt in `extras`, and `pending_rename` =
 /// the temp file that holds the report and is renamed to `local_path` after
-/// the commit (`None` = the file is already in place).
+/// the commit (`None` = the file is already in place). `now` is sampled
+/// after the claim; the record's `local_stored_at` is `now`, or 1 ms after
+/// the path's latest other store when that is not earlier (R9 Q7: the
+/// order of the commits, which the pending renames' `superseded` follows).
 #[derive(Debug, Clone)]
 pub struct LocalStoreCommit<'a> {
     pub id: i64,
@@ -172,6 +175,10 @@ pub struct FailedUnknownRecord {
     pub unverified_write_path: Option<String>,
     pub unverified_write_blob_shas: Option<String>,
     pub unverified_write_authorized_at: Option<OffsetDateTime>,
+    /// R9 Q1: the row version a confirmation is prepared against (opaque;
+    /// passed back unchanged as [`SettleConfirmation::row_version`] /
+    /// [`AbsentConfirmation::row_version`]).
+    pub row_version: String,
 }
 
 impl FailedUnknownRecord {
@@ -198,12 +205,28 @@ impl FailedUnknownRecord {
 /// ignored), with `receipt` recorded. `category_key` = the record must be
 /// of this category (R8 P6, `--category`); `note` = kept as `last_error`
 /// (R8 P5: where it was confirmed and what it was initialised for).
+/// `row_version` = the record must still be at this row version (R9 Q1:
+/// the evidence was gathered against it; any claim, send authorisation or
+/// release since changes it).
 #[derive(Debug, Clone, Copy)]
 pub struct SettleConfirmation<'a> {
     pub id: i64,
     pub category_key: Option<&'a str>,
     pub destination: WriteAuthorization<'a>,
     pub receipt: &'a PublishAdvanceExtras,
+    pub note: Option<&'a str>,
+    pub row_version: Option<&'a str>,
+    pub now: OffsetDateTime,
+}
+
+/// R9 Q1 / Q10: an operator's `--absent` for unsettled write `id`, of
+/// `category_key` when given, still at `row_version` when given, keeping
+/// `note` (the decision's evidence) as `last_error`.
+#[derive(Debug, Clone, Copy)]
+pub struct AbsentConfirmation<'a> {
+    pub id: i64,
+    pub category_key: Option<&'a str>,
+    pub row_version: Option<&'a str>,
     pub note: Option<&'a str>,
     pub now: OffsetDateTime,
 }
@@ -628,6 +651,12 @@ pub trait PublishRecordRepository: Send + Sync {
     /// R8 D2: record `id`'s temp file `temp_path` was renamed into place, or
     /// is gone. `false` = it no longer names that temp file.
     async fn clear_pending_rename(&self, id: i64, temp_path: &str) -> Result<bool, StorageError>;
+    /// R9 Q8: how many local stores committed at or before
+    /// `committed_before` still wait for their rename.
+    async fn count_pending_renames(
+        &self,
+        committed_before: OffsetDateTime,
+    ) -> Result<u64, StorageError>;
     /// B1: in-scope failed-unknown records initialised for a destination
     /// other than `scope.target_identity`, or for none: this target cannot
     /// settle them, so the settle reports them skipped (read-only). Lowest
@@ -681,6 +710,22 @@ pub trait PublishRecordRepository: Send + Sync {
         id: i64,
         category_key: Option<&str>,
         now: OffsetDateTime,
+    ) -> Result<bool, StorageError> {
+        self.confirm_settle_absent(&AbsentConfirmation {
+            id,
+            category_key,
+            row_version: None,
+            note: None,
+            now,
+        })
+        .await
+    }
+    /// R9 Q1 / Q10: [`Self::settle_absent`] for an operator's confirmation:
+    /// also guarded by the row version it was prepared against, and keeping
+    /// its evidence as `last_error`, in the same statement.
+    async fn confirm_settle_absent(
+        &self,
+        absent: &AbsentConfirmation<'_>,
     ) -> Result<bool, StorageError>;
     /// B1: a settle of unsettled write `id` that decided nothing:
     /// `updated_at` moves, so the next run tries the others first, and

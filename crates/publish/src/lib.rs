@@ -8,7 +8,7 @@ pub mod target;
 
 pub use deadline::with_request_deadline;
 pub use error::{GitHubRequestContext, PublishError, REMOTE_WRITE_UNVERIFIED_KIND};
-pub use github::{GitHubTarget, GitHubTargetConfig};
+pub use github::{GitHubTarget, GitHubTargetConfig, git_blob_sha, is_canonical_remote_path};
 pub use local::LocalFsTarget;
 pub use target::{
     PathHistory, PublishTarget, PublishedArtifact, PublishedBatchArtifact, RemoteCommit,

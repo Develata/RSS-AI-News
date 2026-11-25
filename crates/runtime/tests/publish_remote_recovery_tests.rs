@@ -1159,6 +1159,12 @@ impl PublishRecordRepository for UnrecordedReceipts {
     async fn clear_pending_rename(&self, id: i64, temp_path: &str) -> Result<bool, StorageError> {
         self.inner.clear_pending_rename(id, temp_path).await
     }
+    async fn count_pending_renames(
+        &self,
+        committed_before: OffsetDateTime,
+    ) -> Result<u64, StorageError> {
+        self.inner.count_pending_renames(committed_before).await
+    }
     async fn list_failed_unknown(
         &self,
         category_key: Option<&str>,
@@ -1183,13 +1189,11 @@ impl PublishRecordRepository for UnrecordedReceipts {
             .settle_found(id, category_key, receipt, now)
             .await
     }
-    async fn settle_absent(
+    async fn confirm_settle_absent(
         &self,
-        id: i64,
-        category_key: Option<&str>,
-        now: OffsetDateTime,
+        absent: &rss_ai_news_storage::AbsentConfirmation<'_>,
     ) -> Result<bool, StorageError> {
-        self.inner.settle_absent(id, category_key, now).await
+        self.inner.confirm_settle_absent(absent).await
     }
     async fn touch_settle_attempt(
         &self,
@@ -1473,8 +1477,18 @@ async fn batch_receipt_not_recorded_defers_only_that_record() {
             .clone()
     };
 
+    // R9 Q12: the full input id sequence, before any member is looked up.
+    let ids = |outcome: &rss_ai_news_runtime::PublishRemoteBatchOutcome| {
+        outcome
+            .items
+            .iter()
+            .map(|item| item.publish_record_id)
+            .collect::<Vec<_>>()
+    };
+
     let outcome = flow.publish_remote_batch(items()).await;
 
+    assert_eq!(ids(&outcome), vec![first, second]);
     assert!(
         matches!(&status(&outcome, first), PublishRemoteStatus::Failed { error_kind } if error_kind == UNVERIFIED),
         "{:?}",
@@ -1497,10 +1511,13 @@ async fn batch_receipt_not_recorded_defers_only_that_record() {
     let flow = flow_with_repo(pool.clone(), landed.clone(), repo);
     let rerun = flow.publish_remote_batch(items()).await;
 
+    assert_eq!(ids(&rerun), vec![first, second]);
     assert_eq!(status(&rerun, first), PublishRemoteStatus::PublishedRemote);
     assert_eq!(landed.written.load(Ordering::SeqCst), 0, "no write again");
-    let (state, _, _, kind, _) = record_row(&pool, first).await;
-    assert_eq!((state.as_str(), kind), ("published_remote", None));
+    for id in [first, second] {
+        let (state, _, _, kind, _) = record_row(&pool, id).await;
+        assert_eq!((state.as_str(), kind), ("published_remote", None), "{id}");
+    }
 }
 
 // === R5-2: recovery checks the recorded write, not the current paths ===
@@ -3640,6 +3657,26 @@ impl PublishTarget for SettleTarget {
         Ok(self.answer(path)?.then(|| EARLIER_BLOB.to_string()))
     }
 
+    /// R9 Q3: the Trees check of the receipt commit: a found path is a
+    /// regular file holding [`EARLIER_BLOB`] (not counted as a lookup).
+    async fn inspect_remote_path(
+        &self,
+        path: &str,
+        commit: &str,
+    ) -> Result<rss_ai_news_publish::RemotePathState, PublishError> {
+        let entry = match self.found.iter().any(|name| path.contains(name)) {
+            true => rss_ai_news_publish::RemoteEntry::File {
+                blob_sha: EARLIER_BLOB.to_string(),
+            },
+            false => rss_ai_news_publish::RemoteEntry::Absent,
+        };
+        Ok(rss_ai_news_publish::RemotePathState {
+            commit: commit.to_string(),
+            entry,
+            receipt_target: format!("github://owner/repo/main/{path}"),
+        })
+    }
+
     /// No history: only the head counts.
     async fn path_history(
         &self,
@@ -4182,7 +4219,8 @@ const EDITED_BLOB: &str = "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0";
 /// A GitHub destination over `server` (`owner/repo:main`, prefix `reports`)
 /// whose head `h0` holds `head_blob` at `dest/ai.md` (`None`: nothing),
 /// and whose commits touching that path (newest first, from `h0`) held the
-/// blobs of `history` there (`None`: deleted).
+/// blobs of `history` there (`None`: deleted), each a regular file: its
+/// Contents and its git trees (R9 Q3: the receipt commit is checked there).
 async fn history_github(
     server: &MockServer,
     head_blob: Option<&str>,
@@ -4206,6 +4244,35 @@ async fn history_github(
             .and(path("/repos/owner/repo/contents/dest/ai.md"))
             .and(query_param("ref", commit))
             .respond_with(contents(blob))
+            .mount(server)
+            .await;
+        let tree = |listing: serde_json::Value| {
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"tree": listing, "truncated": false}))
+        };
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/owner/repo/git/commits/{commit}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"tree": {"sha": format!("t-{commit}")}})),
+            )
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/owner/repo/git/trees/t-{commit}")))
+            .respond_with(tree(serde_json::json!([
+                {"path": "dest", "mode": "040000", "type": "tree", "sha": format!("t-{commit}-dest")}
+            ])))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/owner/repo/git/trees/t-{commit}-dest")))
+            .respond_with(tree(match blob {
+                Some(blob) => serde_json::json!([
+                    {"path": "ai.md", "mode": "100644", "type": "blob", "sha": blob}
+                ]),
+                None => serde_json::json!([]),
+            }))
             .mount(server)
             .await;
     }
@@ -5155,4 +5222,116 @@ async fn snapshot_sharing_an_article_with_a_quarantined_record_waits() {
     );
     let sent = flow.publish_remote_record(frozen, remote_opts()).await;
     assert_eq!(sent.status, PublishRemoteStatus::PublishedRemote);
+}
+
+/// `owner/repo:main`; its settle lookups are rate limited for an hour, its
+/// writes are counted.
+struct RateLimitedSettleThenSend {
+    writes: AtomicUsize,
+}
+
+#[async_trait]
+impl PublishTarget for RateLimitedSettleThenSend {
+    fn batch_is_atomic(&self) -> bool {
+        true
+    }
+
+    async fn publish(&self, report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        Ok(PublishedArtifact {
+            local_path: None,
+            commit_sha: Some("sent".to_string()),
+            remote_target: Some(format!("github://owner/repo/main/{}", report.relative_path)),
+        })
+    }
+
+    async fn publish_many(
+        &self,
+        reports: &[RenderedReport],
+    ) -> Result<PublishedBatchArtifact, PublishError> {
+        let mut artifacts = Vec::new();
+        for report in reports {
+            artifacts.push(self.publish(report).await?);
+        }
+        Ok(PublishedBatchArtifact {
+            artifacts,
+            commit_sha: Some("sent".to_string()),
+        })
+    }
+
+    fn target_identity(&self) -> Option<String> {
+        Some("owner/repo:main".to_string())
+    }
+
+    fn remote_blob(&self, report: &RenderedReport) -> Option<RemoteBlob> {
+        Some(RemoteBlob {
+            path: format!("dest/{}.md", report.category_key),
+            blob_sha: SCRIPTED_BLOB.to_string(),
+        })
+    }
+
+    fn receipt_target(&self, path: &str) -> Option<String> {
+        Some(format!("github://owner/repo/main/{path}"))
+    }
+
+    async fn head_commit(&self) -> Result<String, PublishError> {
+        Err(PublishError::rate_limit(
+            OffsetDateTime::now_utc() + time::Duration::hours(1),
+        ))
+    }
+}
+
+/// R9 Q11, both reports: the settle of this run met a rate limit of the
+/// target; the run's final send stage leaves its records pending instead of
+/// sending to the rate-limited target (nothing claimed, nothing sent).
+#[tokio::test]
+async fn the_send_stage_honours_the_settle_rate_limit_of_the_run() {
+    let (_dir, pool) = make_test_pool().await;
+    let unsettled = seed_stored_local(&pool).await;
+    make_failed_unknown(&pool, unsettled, Some("dest/ai.md"), Some(EARLIER_BLOB)).await;
+    let ready = seed_stored_local(&pool).await;
+    // Another category: its own path, nothing holds it.
+    sqlx::query("UPDATE publish_records SET category_key = 'ml' WHERE id = ?")
+        .bind(ready)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let target = Arc::new(RateLimitedSettleThenSend {
+        writes: AtomicUsize::new(0),
+    });
+    let flow = flow_for(&pool, target.clone(), None, 3, 30);
+    flow.freeze(settle_freeze_opts()).await;
+
+    let outcome = flow
+        .publish_remote_batch(PublishRemoteBatchOptions {
+            items: vec![batch_item(ready, "Ready")],
+        })
+        .await;
+
+    assert_eq!(target.writes.load(Ordering::SeqCst), 0, "nothing sent");
+    assert_eq!(
+        outcome
+            .items
+            .iter()
+            .map(|item| item.publish_record_id)
+            .collect::<Vec<_>>(),
+        vec![ready]
+    );
+    let (state, attempts, _, _, lease) = record_row(&pool, ready).await;
+    assert_eq!(
+        (state.as_str(), attempts, lease),
+        ("stored_local", 0, None),
+        "left pending, not claimed"
+    );
+
+    // The single-record send stage likewise.
+    let single = flow.publish_remote_record(ready, remote_opts()).await;
+    assert!(
+        matches!(&single.status, PublishRemoteStatus::Failed { error_kind } if error_kind == "github_rate_limit"),
+        "{:?}",
+        single.status
+    );
+    assert_eq!(target.writes.load(Ordering::SeqCst), 0, "nothing sent");
+    let (state, attempts, _, _, lease) = record_row(&pool, ready).await;
+    assert_eq!((state.as_str(), attempts, lease), ("stored_local", 0, None));
 }
