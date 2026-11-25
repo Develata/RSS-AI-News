@@ -330,6 +330,11 @@ WHERE id = $3 AND state = 'persisted'
 /// | `ai_pending`                   | any derived state                 |
 /// | `ai_done`, `publish_skipped`   | `ai_done`, `ready_for_publish`    |
 ///
+/// The derived state (`*_compute_article_advance`): a kept result →
+/// `ready_for_publish` when its score reaches the threshold, else `ai_done`,
+/// also when it has no score (DR-R8-3: selection never picks a NULL score);
+/// a filtering result → `publish_skipped` unless another result succeeded.
+///
 /// So a kept result that completes after the article's filtering result
 /// corrects the filter-first `publish_skipped` (plan/08 §5.2: any kept
 /// result → at least `ai_done`), and `publish_skipped` is entered only from
@@ -354,11 +359,12 @@ SELECT CASE WHEN EXISTS (
 ) THEN 1 ELSE 0 END
 "#;
 
-/// R2-S3 reconcile: the best score among the article's *other* kept
-/// (`succeeded`, `keep_decision = 1`) results; NULL when there is none. A
-/// missing score counts as 0, as in a success release.
+/// R2-S3 reconcile: how many *other* kept (`succeeded`, `keep_decision =
+/// 1`) results the article has, and their best score (NULL when none has
+/// one). DR-R8-3: a missing score is not counted as 0; a kept result without
+/// a score makes the article `ai_done`, never `ready_for_publish`.
 pub(super) const BEST_OTHER_KEPT_SCORE_SQL: &str = r#"
-SELECT MAX(COALESCE(importance_score, 0))
+SELECT COUNT(*), MAX(importance_score)
 FROM article_ai_results
 WHERE article_id = $1 AND state = 'succeeded' AND keep_decision = 1 AND id != $2
 "#;
@@ -370,8 +376,10 @@ WHERE article_id = $1 AND state = 'succeeded' AND keep_decision = 1 AND id != $2
 // (plan/08 §5.2): an article of the category (by its origin entry's source),
 // created in the window, still `publish_skipped`, with at least one
 // `succeeded` kept result (`keep_decision = 1`) becomes `ready_for_publish`
-// when the best kept score (a missing score counts as 0, as in a release)
-// reaches the category's effective threshold `$4`, else `ai_done`. Articles
+// when the best kept score reaches the category's effective threshold `$4`,
+// else `ai_done` (DR-R8-3: a missing score is not a score; kept results
+// without one leave `MAX` NULL and the article `ai_done`, as in a release,
+// since selection never picks a NULL score). Articles
 // without a kept result keep `publish_skipped`; `published`, `retired` and
 // every other state never match. Binds: `$1` category, `$2` / `$3` window
 // (SQLite: `sqlite_utc_seconds` text), `$4` threshold, `$5` now.
@@ -379,7 +387,7 @@ WHERE article_id = $1 AND state = 'succeeded' AND keep_decision = 1 AND id != $2
 pub(super) const REPAIR_PUBLISH_SKIPPED_PG_SQL: &str = r#"
 UPDATE articles
 SET state = CASE
-        WHEN (SELECT MAX(COALESCE(r.importance_score, 0)) FROM article_ai_results r
+        WHEN (SELECT MAX(r.importance_score) FROM article_ai_results r
               WHERE r.article_id = articles.id AND r.state = 'succeeded'
                 AND r.keep_decision = 1) >= $4
         THEN 'ready_for_publish'
@@ -403,7 +411,7 @@ RETURNING state
 pub(super) const REPAIR_PUBLISH_SKIPPED_SQLITE_SQL: &str = r#"
 UPDATE articles
 SET state = CASE
-        WHEN (SELECT MAX(COALESCE(r.importance_score, 0)) FROM article_ai_results r
+        WHEN (SELECT MAX(r.importance_score) FROM article_ai_results r
               WHERE r.article_id = articles.id AND r.state = 'succeeded'
                 AND r.keep_decision = 1) >= $4
         THEN 'ready_for_publish'

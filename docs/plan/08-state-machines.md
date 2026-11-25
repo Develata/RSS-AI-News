@@ -125,7 +125,7 @@ ReindexJob 无 retry 预算：claim 不过滤 attempt_count，失败经 `mark_fa
 | Persisted | `persisted` | 否 | 正文入库，待 AI |
 | AiPending | `ai_pending` | 否 | 已创建 AiResult pending 行 |
 | AiDone | `ai_done` | 否 | 至少 1 行 AiResult succeeded，但未达发布门槛 |
-| ReadyForPublish | `ready_for_publish` | 否 | 符合发布门槛 |
+| ReadyForPublish | `ready_for_publish` | 否 | 符合发布门槛（有分数的保留结果达门槛，DR-R8-3） |
 | PublishSkipped | `publish_skipped` | 软终态 | AI 判定过滤或不符发布条件 |
 | Published | `published` | 成功终态 | 被 PublishItem 引用且 PublishRecord 成功 |
 | Retired | `retired` | 终态 | 软删除（首版预留，未启用） |
@@ -173,7 +173,8 @@ ReindexJob 无 retry 预算：claim 不过滤 attempt_count，失败经 `mark_fa
 一篇 article 可以有多行 `article_ai_results`（不同 `prompt_version` × `output_schema_version` ×
 `model_id`）。`articles.state` 由所有 AiResult 行**联合决定**：
 
-- 任一 Succeeded → 至少 `AiDone`，分数达门槛 → `ReadyForPublish`
+- 任一 Succeeded → 至少 `AiDone`，分数达门槛 → `ReadyForPublish`；没有分数的保留结果不算达门槛（门槛为 0 也一样），
+  因为选稿只取有分数的保留结果（DR-R8-3）
 - 全部 Failed 且无 Succeeded → 保持 `AiPending`（等待新版本补跑）
 - 全部 Filtered → `PublishSkipped`
 

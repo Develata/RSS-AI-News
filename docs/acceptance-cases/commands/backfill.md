@@ -32,7 +32,8 @@
 - 分页（按 article id）覆盖所选分类的所有窗内 article；其它分类的文章（含被本分类条目 dedup 到的它类文章）不入队
 - `--prompt-version-tag` 未指定时 fallback 为 `backfill-<unix-ts>`
 - `--target ai --repair-publish-skipped` → 只修复所选分类、窗内已有保留结果的 `publish_skipped` 文章（按分类有效门槛改为
-  `ReadyForPublish` / `AiDone`），不入队任务、不建 prompt 版本；`Published` / `Retired`、无保留结果的行不动（DR-S6b，两方言）
+  `ReadyForPublish` / `AiDone`），不入队任务、不建 prompt 版本；`Published` / `Retired`、无保留结果的行不动（DR-S6b，两方言）。
+  保留结果都没有分数的改为 `AiDone`，门槛为 0 也是；修复后的 `ReadyForPublish` 都能被选稿选中（DR-R8-3，两方言）
 - summary（pretty/JSON）输出 prompt_version_id / tag / model_id / inserted / conflict 计数
 
 ### 失败条件（failure path）
@@ -76,6 +77,8 @@
 | `sqlite_extract_backfill_honours_the_category` / `pg_…` | `crates/storage/tests/feed_entry_backfill_category_tests.rs` | DR-S7b 两方言按分类重置、计数、恢复；无分类覆盖全部 |
 | `extract_backfill_with_a_category_resets_only_that_category` / `extract_backfill_without_a_category_covers_every_category` | `crates/cli/tests/backfill_cmd_tests.rs` | DR-S7b 真实 CLI：`--category`、未知分类报错、全分类 |
 | `sqlite_repair_rederives_only_provable_rows` / `pg_…` | `crates/storage/tests/article_publish_skipped_repair_tests.rs` | DR-S6b 两方言：门槛边界、分类与时间窗、不动已发布 / retired / 无保留结果、幂等 |
+| `sqlite_a_missing_score_never_makes_an_article_ready` / `pg_…` | 同上 | DR-R8-3 两方言：门槛 0 时缺分的保留结果 → `ai_done` |
+| `sqlite_null_scores_never_become_ready_and_selection_agrees` / `pg_…` | `crates/storage/tests/article_null_score_tests.rs` | DR-R8-3 两方言：成功 release、R2-S3 对账、修复都不把缺分升为 ready；修复后 ready 集合 = 选稿结果 |
 | `repair_publish_skipped_uses_the_categorys_effective_threshold_and_inserts_no_task` | `crates/cli/tests/backfill_cmd_tests.rs` | DR-S6b 真实 CLI：分类有效门槛、不入队任务 |
 | `a_flag_of_the_other_target_exits_2_before_opening_the_database` / `each_flag_with_its_own_target_is_accepted` | 同上 | DR-R8-2：另一 target 的 flag → exit 2，配置与数据库都未触及；匹配的组合放行 |
 | `args_parsing_backfill_repair_publish_skipped_flag` | `crates/cli/tests/args_parsing_tests.rs` | DR-S6b flag 解析，默认关闭 |

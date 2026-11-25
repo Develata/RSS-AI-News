@@ -70,16 +70,33 @@ fn conflict_target(row: Option<IdentityRow>, min_importance_score: Option<i32>) 
     }
 }
 
-/// The post-AI state a kept result with score `best` implies (`None`: no
-/// kept result, leave the article).
-fn advance_from_kept_score(
-    best: Option<i32>,
+/// The post-AI state a kept result with `score` implies (DR-R8-3):
+/// `ready_for_publish` only when a score reaches the threshold. A kept
+/// result without a score stays `ai_done`: selection never picks a NULL
+/// score, so promoting it would leave an article that is ready but can never
+/// be published.
+fn advance_for_kept_score(
+    score: Option<i32>,
     min_importance_score: i32,
 ) -> AiCompleteArticleAdvance {
-    match best {
+    match score {
         Some(score) if score >= min_importance_score => AiCompleteArticleAdvance::ReadyForPublish,
-        Some(_) => AiCompleteArticleAdvance::AiDone,
-        None => AiCompleteArticleAdvance::NoChange,
+        _ => AiCompleteArticleAdvance::AiDone,
+    }
+}
+
+/// The post-AI state the article's *other* kept results imply (R2-S3
+/// reconcile): none → leave the article; otherwise as
+/// [`advance_for_kept_score`] of their best score (`None` when none of them
+/// has a score).
+fn advance_from_other_kept(
+    (kept, best): (i64, Option<i32>),
+    min_importance_score: i32,
+) -> AiCompleteArticleAdvance {
+    if kept == 0 {
+        AiCompleteArticleAdvance::NoChange
+    } else {
+        advance_for_kept_score(best, min_importance_score)
     }
 }
 
@@ -770,18 +787,19 @@ async fn sqlite_reconcile_conflict(
             // succeeded. A success release leaves the article where that
             // success put it (`NoChange`); a still-`persisted` article was
             // never put anywhere, so derive the state from the kept result.
-            let advance =
-                if advance == AiCompleteArticleAdvance::NoChange && keep_decision == Some(false) {
-                    let best = sqlx::query_scalar::<_, Option<i32>>(BEST_OTHER_KEPT_SCORE_SQL)
-                        .bind(item.article_id)
-                        .bind(id)
-                        .fetch_one(&mut **tx)
-                        .await
-                        .map_err(StorageError::from)?;
-                    advance_from_kept_score(best, min_importance_score)
-                } else {
-                    advance
-                };
+            let advance = if advance == AiCompleteArticleAdvance::NoChange
+                && keep_decision == Some(false)
+            {
+                let other_kept = sqlx::query_as::<_, (i64, Option<i32>)>(BEST_OTHER_KEPT_SCORE_SQL)
+                    .bind(item.article_id)
+                    .bind(id)
+                    .fetch_one(&mut **tx)
+                    .await
+                    .map_err(StorageError::from)?;
+                advance_from_other_kept(other_kept, min_importance_score)
+            } else {
+                advance
+            };
             advance.as_article_state_str()
         }
         ConflictTarget::Leave => None,
@@ -944,14 +962,10 @@ async fn sqlite_compute_article_advance(
     min_importance_score: i32,
 ) -> Result<AiCompleteArticleAdvance, StorageError> {
     match keep_decision {
-        Some(true) => {
-            let score = importance_score.unwrap_or(0);
-            if score >= min_importance_score {
-                Ok(AiCompleteArticleAdvance::ReadyForPublish)
-            } else {
-                Ok(AiCompleteArticleAdvance::AiDone)
-            }
-        }
+        Some(true) => Ok(advance_for_kept_score(
+            importance_score,
+            min_importance_score,
+        )),
         Some(false) => {
             let other_succeeded = sqlx::query_scalar::<_, i32>(OTHER_SUCCEEDED_AI_EXISTS_SQL)
                 .bind(article_id)
@@ -1290,18 +1304,19 @@ async fn pg_reconcile_conflict(
             // succeeded. A success release leaves the article where that
             // success put it (`NoChange`); a still-`persisted` article was
             // never put anywhere, so derive the state from the kept result.
-            let advance =
-                if advance == AiCompleteArticleAdvance::NoChange && keep_decision == Some(false) {
-                    let best = sqlx::query_scalar::<_, Option<i32>>(BEST_OTHER_KEPT_SCORE_SQL)
-                        .bind(item.article_id)
-                        .bind(id)
-                        .fetch_one(&mut **tx)
-                        .await
-                        .map_err(StorageError::from)?;
-                    advance_from_kept_score(best, min_importance_score)
-                } else {
-                    advance
-                };
+            let advance = if advance == AiCompleteArticleAdvance::NoChange
+                && keep_decision == Some(false)
+            {
+                let other_kept = sqlx::query_as::<_, (i64, Option<i32>)>(BEST_OTHER_KEPT_SCORE_SQL)
+                    .bind(item.article_id)
+                    .bind(id)
+                    .fetch_one(&mut **tx)
+                    .await
+                    .map_err(StorageError::from)?;
+                advance_from_other_kept(other_kept, min_importance_score)
+            } else {
+                advance
+            };
             advance.as_article_state_str()
         }
         ConflictTarget::Leave => None,
@@ -1464,14 +1479,10 @@ async fn pg_compute_article_advance(
     min_importance_score: i32,
 ) -> Result<AiCompleteArticleAdvance, StorageError> {
     match keep_decision {
-        Some(true) => {
-            let score = importance_score.unwrap_or(0);
-            if score >= min_importance_score {
-                Ok(AiCompleteArticleAdvance::ReadyForPublish)
-            } else {
-                Ok(AiCompleteArticleAdvance::AiDone)
-            }
-        }
+        Some(true) => Ok(advance_for_kept_score(
+            importance_score,
+            min_importance_score,
+        )),
         Some(false) => {
             let other_succeeded = sqlx::query_scalar::<_, i32>(OTHER_SUCCEEDED_AI_EXISTS_SQL)
                 .bind(article_id)

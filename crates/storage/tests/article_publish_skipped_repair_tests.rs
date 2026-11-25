@@ -22,7 +22,7 @@ const THRESHOLD: i32 = 50;
 /// |---------|----------|------------------|--------------------------------|-------------------|
 /// | 9301    | cat_a    | publish_skipped  | filtered + kept 95             | ready_for_publish |
 /// | 9302    | cat_a    | publish_skipped  | filtered + kept 10             | ai_done           |
-/// | 9303    | cat_a    | publish_skipped  | kept, no score (counts 0)      | ai_done           |
+/// | 9303    | cat_a    | publish_skipped  | kept, no score                 | ai_done           |
 /// | 9304    | cat_a    | publish_skipped  | filtered only                  | publish_skipped   |
 /// | 9305    | cat_a    | publish_skipped  | succeeded, keep_decision NULL  | publish_skipped   |
 /// | 9306    | cat_a    | published        | kept 95                        | published         |
@@ -171,9 +171,11 @@ async fn repair_rederives_only_provable_rows(pool: &StoragePool) {
     assert!(after.contains(&(9308, "publish_skipped".to_string())));
 }
 
-/// A kept result without a score counts as 0, as in a success release, so
-/// with a threshold of 0 (a valid config) it makes the article ready.
-async fn a_missing_score_counts_as_zero(pool: &StoragePool) {
+/// DR-R8-3: a kept result without a score is not a score. Even with a
+/// threshold of 0 (a valid config) it leaves the article `ai_done`, as a
+/// success release does: selection never picks a NULL score, so `ready`
+/// would strand the article (before, the repair counted it as 0).
+async fn a_missing_score_never_makes_an_article_ready(pool: &StoragePool) {
     let outcome = ArticleAiResultRepo::new_with_storage(pool.clone())
         .repair_publish_skipped(&RepairPublishSkippedRequest {
             min_importance_score: 0,
@@ -181,28 +183,29 @@ async fn a_missing_score_counts_as_zero(pool: &StoragePool) {
         })
         .await
         .expect("repair");
-    assert_eq!(outcome.to_ai_done, 0, "every kept score reaches 0");
-    assert!(
-        states(pool)
-            .await
-            .contains(&(9303, "ready_for_publish".to_string()))
+    // 9301, 9302, 9309, 9310 reach 0; 9303 has no score.
+    assert_eq!(
+        (outcome.to_ready_for_publish, outcome.to_ai_done),
+        (4, 1),
+        "{outcome:?}"
     );
+    assert!(states(pool).await.contains(&(9303, "ai_done".to_string())));
 }
 
 #[tokio::test]
-async fn sqlite_a_missing_score_counts_as_zero() {
+async fn sqlite_a_missing_score_never_makes_an_article_ready() {
     let (_dir, raw) = common::make_test_pool().await;
     let pool = StoragePool::Sqlite(raw);
     seed(&pool).await;
-    a_missing_score_counts_as_zero(&pool).await;
+    a_missing_score_never_makes_an_article_ready(&pool).await;
 }
 
 #[tokio::test]
 #[ignore = "需要 docker daemon"]
-async fn pg_a_missing_score_counts_as_zero() {
+async fn pg_a_missing_score_never_makes_an_article_ready() {
     let ctx = common::pg::make_pg_test_pool().await;
     seed(ctx.storage_pool()).await;
-    a_missing_score_counts_as_zero(ctx.storage_pool()).await;
+    a_missing_score_never_makes_an_article_ready(ctx.storage_pool()).await;
     ctx.cleanup().await;
 }
 

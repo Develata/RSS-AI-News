@@ -24,6 +24,8 @@ AI-off 直通模式跳过整段。
 - task_gen 仅扫描 `--category` 指定分类（其它分类不动）
 - AI 成功 + 高分 → article → `ReadyForPublish`、ai_result → `Succeeded`
 - AI 成功 + 低分 → article → `AiDone`（不入发布候选）
+- AI 成功 + 保留但没有分数 → article → `AiDone`，门槛为 0 也是（选稿不取 NULL 分）；R2-S3 对账按其它保留结果推导时同理
+  （DR-R8-3，两方言）
 - AI 返回 `keep=false` → article → `PublishSkipped`、ai_result → `Filtered`
 - 同一文章两个任务、过滤结果先完成：后完成的保留结果把 `PublishSkipped` 改为 `ReadyForPublish`（达门槛）或 `AiDone`；
   `ReadyForPublish` / `Published` / `Retired` 不被迟到结果改变（DR-S6，两方言）
@@ -91,6 +93,7 @@ AI-off 直通模式跳过整段。
 | `process_succeeds_low_score_advances_article_to_ai_done` | 同上 | 低分跳过候选 |
 | `process_filtered_advances_article_to_publish_skipped` | 同上 | keep=false |
 | `sqlite_late_kept_result_corrects_publish_skipped` / `pg_…` | `crates/storage/tests/article_ai_completion_order_tests.rs` | DR-S6 迟到保留结果纠正 publish_skipped |
+| `sqlite_null_scores_never_become_ready_and_selection_agrees` / `pg_…` | `crates/storage/tests/article_null_score_tests.rs` | DR-R8-3 缺分的保留结果：release / 对账 / 修复都停在 ai_done，ready 集合 = 选稿结果 |
 | `sqlite_settled_articles_are_not_rederived` / `pg_…` | 同上 | DR-S6 就绪 / 已发布 / retired 不动 |
 | `pg_stale_filtering_result_does_not_overwrite_a_concurrent_kept_result` / `sqlite_…` | 同上 | DR-S6 两事务交错：迟到的过滤结果不覆盖并发提交的保留结果 |
 | `process_writes_ai_raw_response_artifact_before_release` | 同上 | release 后 artifact 已关联（事后验证；严格顺序保证由实现侧承担） |
