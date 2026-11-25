@@ -172,9 +172,14 @@ docker run --rm --env-file .env \
    预检（回滚只能靠这份备份，CLI 没有 down 迁移）；再用上面的 compose 一次性 `migrate run`，之后 `migrate check` 应 exit 0。
    各步逐条执行，任一步失败即停。若仍报活动 reindex job，
    写者已停、新二进制又不能续跑它，只能用新二进制 `reindex --abort <id>` 中止后再 `migrate run`。
-6. **从 v0.10.x 升级时，确认被隔离的旧发布记录**：用同一服务一次性运行
-   `rss-ai-news --config-dir /app/configs publish-audit`，按 [./troubleshooting.md](./troubleshooting.md) §升级 / 回滚清单
-   第 8 步逐条 `--found <ID>` / `--absent <ID>`。未确认的旧记录会一直占住其文章，与之重叠的升级前快照也停在发送前等待。
+6. **从 v0.10.x 升级时，确认被隔离的旧发布记录**：按 [./troubleshooting.md](./troubleshooting.md) §升级 / 回滚清单第 8 步，
+   用同一服务一次性运行，分两次调用：先 `rss-ai-news --config-dir /app/configs publish-audit` 只读列表，再逐条
+   `--found <ID>` / `--absent <ID>`（旧报告在另一仓库或分支：`--found <ID> --target <owner/repo:branch> --path <P> [--commit <SHA>]`）。
+   自动核对从不释放文章，未确认的记录会一直占住其文章，与之重叠的快照也停在发送前等待；优先处理文章仍在窗口内或与待发快照
+   重叠的记录。对今天（或接近窗口下沿的昨天）的记录 `--absent` 后，立即
+   `rss-ai-news --config-dir /app/configs --category <K> publish --date <D> --force` 补发（按此刻的 `candidate_window_hours` 选稿）。
+   之后按第 8 步的查询决定是否跑 `backfill --target ai --repair-publish-skipped`（按分类）与
+   `backfill --target extract --include-legacy-discovered`。
 7. **启动第 1 步核对过的镜像**：`docker compose -f docker-compose.scheduler.yml up -d`，再按需恢复宿主 cron。
 
 宿主 cron + 一次性容器的部署同理：先停宿主 cron 并等正在跑的容器退出，跑一次 `migrate run`，再恢复 cron。

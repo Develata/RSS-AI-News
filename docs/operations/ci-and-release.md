@@ -367,10 +367,16 @@ docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
   --entrypoint /usr/local/bin/rss-ai-news \
   rss-ai-news-scheduler --config-dir /app/configs migrate run
 
-# 6. 从 v0.10.x 升级时：列出迁移 0011 隔离的旧发布记录，逐条用 --found <ID> / --absent <ID> 确认（清单第 8 步）
+# 6. 从 v0.10.x 升级时（清单第 8 步）：先只读列出结果未知的发布记录（自动核对从不释放文章），在列表上决定后
+#    再逐条 --found <ID> / --absent <ID>，每条一次调用；旧报告在另一仓库或分支时
+#    --found <ID> --target <owner/repo:branch> --path <P> [--commit <SHA>]。优先处理文章仍在窗口内或与待发快照重叠的记录
 docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
   --entrypoint /usr/local/bin/rss-ai-news \
   rss-ai-news-scheduler --config-dir /app/configs publish-audit
+# 6a. 对今天（或接近窗口下沿的昨天）的记录 --absent 后立即补发：
+#     ... rss-ai-news-scheduler --config-dir /app/configs --category <K> publish --date <D> --force
+# 6b. 按清单第 8 步的查询决定：--category <K> backfill --target ai --repair-publish-skipped；
+#     backfill --target extract --include-legacy-discovered
 
 # 7. 以新版启动 scheduler
 docker compose -f docker-compose.scheduler.yml up -d --force-recreate

@@ -199,15 +199,55 @@ WHERE target_kind = 'article' AND target_id = ?;
    之后 `migrate check` 应 exit 0；若仍报活动 reindex job，只能用新二进制 `reindex --abort <id>` 中止后再迁移
 8. **处理被隔离的旧记录**（从 v0.10.x 升级时必做；ADR 0012 §3）。迁移 0011 会把旧版进入过远端阶段、却没有回执的发布记录
    一律标成"结果未知"：旧版既不记录写到哪里，也不记录写了什么，这类记录的报告可能已经发到 GitHub。它们会一直占住快照里的文章，
-   与它们重叠的、升级前已冻结的新快照也会停在发送前等待；自动核对不会替它们做决定。用同一服务跑
-   `rss-ai-news --config-dir /app/configs publish-audit`，它列出每条记录、当前配置下的报告路径，以及只读取回的 GitHub 证据
-   （该路径在 HEAD 上是否存在、最近触及该路径的提交）。逐条判断后确认：
-   - 报告已在 GitHub 上：`publish-audit --found <ID>`（路径不是当前配置算出的那个时加 `--path <P>`），记录转为 `published_remote`，
-     仍待发布的文章记为已发布；
-   - 报告不在：`publish-audit --absent <ID>`，文章回到选稿池，进入下一份日报。
+   与它们重叠的、升级前已冻结的新快照也会停在发送前等待。自动核对只确认找到了报告的记录，从不释放文章：其余结果未知的记录
+   （不论新旧）都由 `publish-audit` 列出，只能由运维用 `--found` / `--absent` 处理。**分两次调用**（DR-R8-5）：
+   1. 先只列表：用同一服务跑 `rss-ai-news --config-dir /app/configs publish-audit`（只读），它列出每条记录、当前配置下的报告路径，
+      以及只读取回的 GitHub 证据（该路径在 HEAD 上是否存在、最近触及该路径的提交）。在这份列表上逐条做决定
+   2. 再逐条确认，每条一次调用：
+      - 报告已在 GitHub 上：`publish-audit --found <ID>`（路径不是当前配置算出的那个时加 `--path <P>`），记录转为
+        `published_remote`，仍待发布的文章记为已发布；
+      - 旧记录的报告在**另一个仓库或分支**（旧版当时配置的目标不同）：
+        `publish-audit --found <ID> --target <owner/repo:branch> --path <P> [--commit <SHA>]`（只用于 legacy 行：在该目标的 HEAD 或
+        给定提交上只读核对，该路径须是普通文件；回执记为该目标的）；
+      - 报告不在：`publish-audit --absent <ID>`，文章回到选稿池。
 
-   只有文章仍在选稿窗口内的记录会影响后续日报，优先处理这些；拿不准时先不确认，代价只是这些文章暂缓发布，不会重复发布。
-   列表为空即可跳过这一步
+   `--absent` 的记录报告日期是**今天**，或是**昨天**而文章已接近选稿窗口下沿时，**确认后立即补发**：
+   `rss-ai-news --config-dir /app/configs --category <K> publish --date <D> --force`。这一天的幂等键已是终态（`failed`），普通
+   `publish` 报 conflict、`publish-all` 跳过该分类；`--force` 新建一条 render 记录，并按此刻的窗口选稿，被释放的文章才不会在等下一份
+   日报时掉出窗口。窗口是从运行时刻往前 `candidate_window_hours`（默认 48）小时：更早的文章不会被选中，确有需要时临时调大
+   `candidate_window_hours` 再补发。补发后核对报告里实际收入的文章。
+
+   优先处理两类记录：文章仍在选稿窗口内的；**或**与待发快照重叠的——即使文章已出窗，它也挡着那份快照（以及快照里的新稿）。
+   后者用这条只读查询列出（两方言通用）：
+   ```sql
+   SELECT DISTINCT u.id AS unresolved_id, p.id AS waiting_id, p.category_key, p.report_date, p.state
+   FROM publish_records u
+   JOIN publish_items ui ON ui.publish_record_id = u.id
+   JOIN publish_items pi ON pi.article_id = ui.article_id AND pi.publish_record_id <> u.id
+   JOIN publish_records p ON p.id = pi.publish_record_id
+   WHERE u.state = 'failed' AND u.last_error_kind = 'remote_write_unverified'
+     AND p.state IN ('snapshot_frozen', 'rendered', 'stored_local')
+   ORDER BY u.id, p.id;
+   ```
+   拿不准时先不确认，代价只是这些文章暂缓发布，不会重复发布。列表为空即可跳过这一步。
+
+   随后按条件做两项一次性修复（都只读查询判断，非 0 才需要）：
+   - 历史 `publish_skipped`（v0.10.x 中过滤结果先完成，就把有保留结果的文章留在 `publish_skipped`，DR-S6）：
+     ```sql
+     SELECT fs.category_key, COUNT(*) AS articles
+     FROM articles a
+     JOIN feed_entries fe ON fe.id = a.origin_feed_entry_id
+     JOIN feed_sources fs ON fs.id = fe.source_id
+     WHERE a.state = 'publish_skipped'
+       AND EXISTS (SELECT 1 FROM article_ai_results r
+                   WHERE r.article_id = a.id AND r.state = 'succeeded' AND r.keep_decision = 1)
+     GROUP BY fs.category_key ORDER BY fs.category_key;
+     ```
+     有行的分类各跑一次 `rss-ai-news --config-dir /app/configs --category <K> backfill --target ai --repair-publish-skipped`
+     （可加 `--date-from` / `--date-to`；只修复，不入队、不调 AI；见 [cli-reference](./cli-reference.md) `backfill`）
+   - v0.5.2 及更早版本遗留的 `discovered` 条目：`SELECT COUNT(*) FROM feed_entries WHERE state = 'discovered';` 非 0 时跑
+     `rss-ai-news --config-dir /app/configs backfill --target extract --include-legacy-discovered`（带守卫，只恢复可安全重抓的行；
+     不加这个 flag 的例行 extract 回填只计数）
 9. 启动第 1 步核对过的镜像（`docker compose ... up -d`），再恢复宿主 cron
 
 回滚：**回滚就是恢复升级前的备份**（第 5 步）。CLI 没有 down 迁移（`migrate` 只有 `run` / `check`），而旧版二进制拒绝含有
