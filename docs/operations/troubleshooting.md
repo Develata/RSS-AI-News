@@ -321,22 +321,27 @@ WHERE target_kind = 'article' AND target_id = ?;
    - 把导出的文章（同一 id 且同一 `content_hash`，或同一 `canonical_link`）中仍为 `persisted` / `ai_pending` / `ai_done` /
      `ready_for_publish` / `publish_skipped` 的改为 `published`；`published` / `retired` 不动。只按 id 不行：恢复后 id 会被重新分配，
      同一个 id 可能已是另一篇文章
-   - 把导出的报告日期"关上"：尚未完成的记录，只要幂等键在导出里，或它的快照含有导出的文章（例如升级后被 `--absent` 释放、
-     文章又进了别的日报的记录；旧版续发它会把文章再发一次），就改为 `failed`（`last_error_kind = rolled_back_published`）；库里
-     没有的记录，在其规则版本也在库里时按同一幂等键补一条 `failed` 记录。旧版对这些日期再跑 `publish --date` 报
-     `publish record is in conflicting state: failed`（exit 1），`publish-all` 记 `record_failed` 跳过该分类（这一天 exit 1），
-     都不会重发或覆盖报告
+   - 把导出的报告日期"关上"。每个导出的（分类，日期）关两个幂等键：导出记录自己的键，以及旧版普通 `publish` / `publish-all`
+     会用的键——v0.10.x 的键是 `<分类>-<日期>-v<render 规则 id>`，普通发布取恢复库里**当前 active** 的 render 规则（v0.10.4
+     `PublishFlow::build_idempotency_key`、`active_rule_or_register`），与导出记录用的 render 无关（例如旧版 `--force` 留下的记录
+     用的是它自己的 pending 规则，DR-R9-1）。尚未完成的记录，只要幂等键是这两类之一，或它的快照含有导出的文章（例如升级后被
+     `--absent` 释放、文章又进了别的日报的记录；旧版续发它会把文章再发一次），就改为 `failed`
+     （`last_error_kind = rolled_back_published`）；库里没有的键，在其规则版本也在库里时补一条 `failed` 记录。旧版对这些日期再跑
+     `publish --date` 报 `publish record is in conflicting state: failed`（exit 1），`publish-all` 记 `record_failed` 跳过该分类
+     （这一天 exit 1），都不会重发或覆盖报告
    - 输出 `articles marked published` / `records closed` / `closing records added` 的计数，以及两类遗留：
-     `article not in this database`（升级之后才首次抓到的文章，备份里没有）和 `report date not closed`（该日期的规则版本是新版本
-     建的，旧版会算出另一个幂等键）
+     `article not in this database`（升级之后才首次抓到的文章，备份里没有）和 `report date not closed`——旧版仍可能为之发布的
+     日期：它的 active 键没有终态记录，或恢复库里没有 active 的 render / selection_policy 规则、算不出旧版会用的键
 
    可以重复执行，第二遍的计数都是 0
 8. 第 7 步列出 `article not in this database` 时：scheduler 仍停着，用旧镜像只跑一次 `ingest`（不要 `run` / `publish`），旧版会
    重新抓到这些文章；然后在同一目录再运行一遍第 7 步的脚本，它按 `canonical_link` 把它们标为已发布。之后仍列出的，是源里已经
    没有或抓取失败的文章：旧版以后若再抓到它们，可能把它们选进日报，这是回滚的剩余风险，记进 handoff。
 
-   第 7 步列出 `report date not closed` 时：旧版不得为这些日期发布。不要手工 `publish --date <日期>`（也不要 `--force`）；若其中
-   有今天（按 `target_timezone`），等这一天过去再启动 scheduler，或当天先注释掉 crontab 里的推送行
+   第 7 步列出 `report date not closed` 时：旧版不得为这些日期发布。不要手工 `publish --date <日期>`（也不要 `--force`）。旧版
+   `publish` / `publish-all`（以及包含它的 `run`）不带 `--date` 时按 **UTC** 取当天日期（v0.10.4 `today_utc`），与
+   `target_timezone` 无关：若其中有 UTC 的今天，等 UTC 这一天过去再启动 scheduler，或在那之前注释掉 crontab 里的推送行和 `run`
+   行（只留 `ingest` / `ai-run`）
 9. 启动旧镜像（`docker compose ... up -d`），再恢复宿主 cron。`doctor --deep` 会对第 7、8 步标记的文章报 I5
    （`articles.published => successful publish record`）：它们的发布记录在导出清单里，不在这个库里。这是回滚的预期结果，不要
    "修复"
