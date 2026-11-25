@@ -1964,7 +1964,8 @@ impl PublishFlow {
     /// R6 (A5): the authorisation refused because the record's candidate set
     /// is full. Nothing is sent; a charged retryable release keeps every
     /// candidate (and with them the mark), so the stage budget ends in
-    /// failed-unknown, which the settle resolves — no uncharged loop.
+    /// failed-unknown (settled by a found report or by `publish-audit`,
+    /// R8 D1) — no uncharged loop.
     async fn release_candidates_full(
         &self,
         publish_record_id: i64,

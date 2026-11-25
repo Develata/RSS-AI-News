@@ -565,7 +565,8 @@ pub trait PublishRecordRepository: Send + Sync {
     /// `failed`, with `unverified_write` applied to the candidate set; while
     /// the set is not empty afterwards the record is failed-unknown (the
     /// mark kind is persisted instead of `kind`) and keeps its snapshot's
-    /// articles until the settle decides.
+    /// articles until the settle finds its report or an operator confirms
+    /// the outcome with `publish-audit` (R8 D1).
     async fn release_permanent_failure(
         &self,
         id: i64,

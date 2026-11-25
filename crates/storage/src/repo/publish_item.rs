@@ -168,7 +168,8 @@ WHERE a.state = 'ready_for_publish'
       -- Snapshot ownership (ADR 0012): an article frozen into another
       -- publish record that has not failed belongs to that snapshot; so
       -- does one of a failed-unknown record (failed, marked: its report
-      -- may have landed) until the settle decides (R6, B1).
+      -- may have landed) until the settle finds its report or an
+      -- operator confirms the outcome with `publish-audit` (R6, B1, R8 D1).
       SELECT 1
       FROM publish_items owned
       JOIN publish_records owner_record ON owner_record.id = owned.publish_record_id
@@ -209,7 +210,8 @@ WHERE fs.category_key = $1
       -- Snapshot ownership (ADR 0012): an article frozen into another
       -- publish record that has not failed belongs to that snapshot; so
       -- does one of a failed-unknown record (failed, marked: its report
-      -- may have landed) until the settle decides (R6, B1).
+      -- may have landed) until the settle finds its report or an
+      -- operator confirms the outcome with `publish-audit` (R6, B1, R8 D1).
       SELECT 1
       FROM publish_items owned
       JOIN publish_records owner_record ON owner_record.id = owned.publish_record_id
@@ -246,7 +248,8 @@ WHERE fs.category_key = $1
       -- Snapshot ownership (ADR 0012): an article frozen into another
       -- publish record that has not failed belongs to that snapshot; so
       -- does one of a failed-unknown record (failed, marked: its report
-      -- may have landed) until the settle decides (R6, B1).
+      -- may have landed) until the settle finds its report or an
+      -- operator confirms the outcome with `publish-audit` (R6, B1, R8 D1).
       SELECT 1
       FROM publish_items owned
       JOIN publish_records owner_record ON owner_record.id = owned.publish_record_id

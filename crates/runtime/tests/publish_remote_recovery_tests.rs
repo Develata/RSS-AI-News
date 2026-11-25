@@ -2876,7 +2876,7 @@ async fn an_earlier_candidate_that_lands_late_settles_the_record() {
 /// R6: a recovering record's PUT is refused for good (401) with candidates
 /// still unsettled: it ends failed-unknown — `failed`, marked, C0 kept (its
 /// own refused blob removed) — and its articles stay out of the next freeze's
-/// selection until the settle decides.
+/// selection until the settle finds the report or an operator confirms it.
 #[tokio::test]
 async fn permanent_failure_with_candidates_is_failed_unknown_and_keeps_its_articles() {
     use rss_ai_news_storage::{PublishItemRepo, PublishItemRepository};
