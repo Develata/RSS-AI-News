@@ -179,7 +179,7 @@ docker run --rm --env-file .env \
    重叠的记录。对今天（或接近窗口下沿的昨天）的记录 `--absent` 后，立即
    `rss-ai-news --config-dir /app/configs --category <K> publish --date <D> --force` 补发（按此刻的 `candidate_window_hours` 选稿）。
    之后按第 8 步的查询决定是否跑 `backfill --target ai --repair-publish-skipped`（按分类）与
-   `backfill --target extract --include-legacy-discovered`。
+   `backfill --target extract --include-legacy-discovered`（它同时重置窗内 `failed` 条目，用 `--category` / `--date-from` 限定）。
 7. **启动第 1 步核对过的镜像**：`docker compose -f docker-compose.scheduler.yml up -d`，再按需恢复宿主 cron。
 
 宿主 cron + 一次性容器的部署同理：先停宿主 cron 并等正在跑的容器退出，跑一次 `migrate run`，再恢复 cron。

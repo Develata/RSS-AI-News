@@ -376,7 +376,7 @@ docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
 # 6a. 对今天（或接近窗口下沿的昨天）的记录 --absent 后立即补发：
 #     ... rss-ai-news-scheduler --config-dir /app/configs --category <K> publish --date <D> --force
 # 6b. 按清单第 8 步的查询决定：--category <K> backfill --target ai --repair-publish-skipped；
-#     backfill --target extract --include-legacy-discovered
+#     backfill --target extract --include-legacy-discovered（同时重置窗内 failed 条目，用 --category / --date-from 限定）
 
 # 7. 以新版启动 scheduler
 docker compose -f docker-compose.scheduler.yml up -d --force-recreate

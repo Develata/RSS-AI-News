@@ -246,8 +246,10 @@ WHERE target_kind = 'article' AND target_id = ?;
      有行的分类各跑一次 `rss-ai-news --config-dir /app/configs --category <K> backfill --target ai --repair-publish-skipped`
      （可加 `--date-from` / `--date-to`；只修复，不入队、不调 AI；见 [cli-reference](./cli-reference.md) `backfill`）
    - v0.5.2 及更早版本遗留的 `discovered` 条目：`SELECT COUNT(*) FROM feed_entries WHERE state = 'discovered';` 非 0 时跑
-     `rss-ai-news --config-dir /app/configs backfill --target extract --include-legacy-discovered`（带守卫，只恢复可安全重抓的行；
-     不加这个 flag 的例行 extract 回填只计数）
+     `rss-ai-news --config-dir /app/configs backfill --target extract --include-legacy-discovered`。这个计数是上限：守卫只恢复可安全
+     重抓的行（canonical、无文章、无 lease、同链接无文章），其余照旧计入 `feed_entries_discovered_skipped`。注意这条命令同时是一次
+     普通的 extract 回填：窗内的 `failed` 条目也会重置为待抓取，不给 `--date-from` / `--date-to` 时是全部；用 `--category` 与时间窗
+     限定范围
 9. 启动第 1 步核对过的镜像（`docker compose ... up -d`），再恢复宿主 cron
 
 回滚：**回滚就是恢复升级前的备份**（第 5 步）。CLI 没有 down 迁移（`migrate` 只有 `run` / `check`），而旧版二进制拒绝含有
