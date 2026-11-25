@@ -84,12 +84,14 @@ rss-ai-news migrate check
 ```
 
 `migrate check` 只有在库的迁移历史与本二进制内嵌的完全一致时才 exit 0（版本、checksum 都一致，且没有额外版本），
-与写命令打开库时 sqlx 的判定相同。两种失败（都是 exit 1）：
-- `migrate_check_pending`：列出尚未应用的版本（每个一次）。DB 是低版本 schema（旧部署没升级）→ 按升级清单 `migrate run`
-- `migrate_check_drift`：没有待应用版本但历史不一致：
+与写命令打开库时 sqlx 的判定相同。它**先**校验已应用的每一行，再看缺什么。两种失败（都是 exit 1）：
+- `migrate_check_drift`：已应用的历史不一致——即使同时还缺后面的版本，也报这一种，不报 pending：
   - 有本二进制不认识的额外版本：代码是旧 commit、DB 已新（回滚场景）→ 换回与库匹配的镜像 / checkout
   - 某版本 checksum 不同：已应用的迁移文件被改过，或库由另一套迁移建立 → 不要 `migrate run`，先查来源
-  - 有未成功的行：上次迁移中途失败 → 先排查该版本
+  - 有未成功的行（`success = false`）：上次迁移中途失败 → 先排查该版本
+  - 缺口：缺一个低于已应用版本的版本 → 库被手工改过，或来自另一套迁移，先查来源
+- `migrate_check_pending`：历史合法且只缺后面的版本，列出尚未应用的版本（每个一次）。DB 是低版本 schema（旧部署没升级）→
+  按升级清单 `migrate run`。没有迁移历史表的空库也属于这一种（全部 pending）
 - 双方言 migration 文件不对齐 → 看 CI 是否近期改过 migrations/
 
 ### 8. doctor `--deep` 报 I4 / I4'a / I6 违规
@@ -174,7 +176,8 @@ WHERE target_kind = 'article' AND target_id = ?;
 6. 预检：用新镜像跑 `migrate check`，按结果分三种：
    - exit 0：没有待应用迁移（例如本版不含新迁移），跳过第 7 步的 `migrate run`；
    - exit 1 且错误种类为 `migrate_check_pending`：消息列出本次要应用的版本，与发布说明核对一致后继续；
-   - 其它（`migrate_check_drift`：checksum 不同或有本镜像不认识的版本；或连不上库等）：停下排查，不要 `migrate run`。
+   - 其它（`migrate_check_drift`：checksum 不同、有未成功的行、有缺口或有本镜像不认识的版本——同时缺新版本时也是它；
+     或连不上库、权限不足等）：停下排查，不要 `migrate run`。
 
    这一步可能正常地非零退出，所以脚本里要用 `if` 包住，并加全局 flag `--output-format json`（写在 `migrate` 之前）读
    `errors[0].kind`，例如：

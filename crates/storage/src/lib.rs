@@ -11,8 +11,9 @@ pub mod repo;
 pub use error::{StorageError, classify_db_error};
 pub use lease::{ClaimRequest, ReleaseFailureOutcome, build_owner_id, lease_expires_at};
 pub use migrate::{
-    applied_migration_versions, embedded_migration_versions, ensure_migration_state_exact,
-    pending_migration_versions, run_migrations,
+    MigrationHistory, applied_migration_versions, embedded_migration_versions,
+    ensure_migration_state_exact, migration_history, pending_migration_versions, run_migrations,
+    table_exists,
 };
 pub use pool::{
     PG_HOSTADDR_UNSUPPORTED, StoragePool, build_pg_pool, build_sqlite_pool,

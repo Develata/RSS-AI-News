@@ -111,6 +111,36 @@ async fn recent_entries_fails_closed_on_unknown_migration_version() {
     assert!(error.to_string().contains("migrate run"));
 }
 
+/// DR-R8-1: drift is decided before pending. The newest version is missing
+/// and the oldest row's checksum is wrong: that is drift, not pending.
+#[tokio::test]
+async fn recent_entries_reports_drift_before_pending() {
+    let fixture = Fixture::new(true).await;
+    let pool = build_sqlite_pool(&fixture.db_path, 1, 5_000)
+        .await
+        .expect("open fixture writer");
+    sqlx::raw_sql(
+        "DELETE FROM _sqlx_migrations WHERE version = (SELECT MAX(version) FROM _sqlx_migrations); \
+         UPDATE _sqlx_migrations SET checksum = X'00' \
+         WHERE version = (SELECT MIN(version) FROM _sqlx_migrations);",
+    )
+    .execute(&pool)
+    .await
+    .expect("one pending, one drifted");
+    pool.close().await;
+    let cli = fixture.cli(false);
+    let Command::RecentEntries(args) = &cli.command else {
+        unreachable!()
+    };
+
+    let error = recent_entries::run(&cli, args)
+        .await
+        .expect_err("drift + pending must fail closed");
+
+    assert_eq!(error.error_kind(), "recent_entries_migration_drift");
+    assert!(error.to_string().contains("checksum mismatch"), "{error}");
+}
+
 #[tokio::test]
 async fn recent_entries_db_error_uses_recent_entries_json_envelope() {
     let fixture = Fixture::new(false).await;

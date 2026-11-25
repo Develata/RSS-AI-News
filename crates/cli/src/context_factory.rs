@@ -14,10 +14,9 @@ use rss_ai_news_runtime::{
 };
 use rss_ai_news_storage::{
     ArticleAiResultRepo, ArticleRepo, ConfigRotation, DecisionExecution, DecisionResultRepo,
-    FeedEntryRepo, FeedSourceRepo, PublishItemRepo, PublishRecordRepo, RawArtifactRepo,
-    ReindexJobRepo, RuleVersionRepo, RuleVersionRepository, RunEventRepo, StoragePool,
-    applied_migration_versions, ensure_migration_state_exact, pending_migration_versions,
-    run_migrations,
+    FeedEntryRepo, FeedSourceRepo, MigrationHistory, PublishItemRepo, PublishRecordRepo,
+    RawArtifactRepo, ReindexJobRepo, RuleVersionRepo, RuleVersionRepository, RunEventRepo,
+    StorageError, StoragePool, ensure_migration_state_exact, migration_history, run_migrations,
 };
 use std::{sync::Arc, time::Duration};
 use time::OffsetDateTime;
@@ -308,18 +307,17 @@ pub async fn build_recent_entries_flow(
         .await
         .map_err(CliError::Storage)?;
 
-    let applied = applied_migration_versions(&pool)
-        .await
-        .map_err(CliError::Storage)?;
-    let pending = pending_migration_versions(&pool, &applied);
-    if !pending.is_empty() {
-        return Err(CliError::RecentEntriesMigrationPending { pending });
-    }
-    ensure_migration_state_exact(&pool).await.map_err(|error| {
-        CliError::RecentEntriesMigrationDrift {
-            detail: error.to_string(),
+    // DR-R8-1: drift is decided before pending, as in `migrate check`.
+    match migration_history(&pool).await {
+        Ok(MigrationHistory::Current { .. }) => {}
+        Ok(MigrationHistory::Pending { pending, .. }) => {
+            return Err(CliError::RecentEntriesMigrationPending { pending });
         }
-    })?;
+        Err(StorageError::Migration(detail)) => {
+            return Err(CliError::RecentEntriesMigrationDrift { detail });
+        }
+        Err(other) => return Err(CliError::Storage(other)),
+    }
 
     Ok(RecentEntriesFlow::new(
         Arc::new(FeedSourceRepo::new_with_storage(pool.clone())),
