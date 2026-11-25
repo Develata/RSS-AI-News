@@ -114,6 +114,14 @@ fn strip_sqlite_scheme(url: &str) -> &str {
     url
 }
 
+/// The SQLite write pool: WAL with `synchronous = FULL` on every connection
+/// (R8 P7). In WAL mode `NORMAL` lets a transaction that returned from
+/// commit roll back after a power loss or OS crash; the send authorisation
+/// is committed before an irreversible GitHub write is sent, and a local
+/// store is committed before its file is renamed into place, so each commit
+/// must be durable when it returns (<https://www.sqlite.org/pragma.html#pragma_synchronous>).
+/// The cost is one WAL fsync per commit, for a workload of a few hundred
+/// small transactions a run.
 pub async fn build_sqlite_pool(
     sqlite_path: &Path,
     max_connections: u32,
@@ -125,7 +133,7 @@ pub async fn build_sqlite_pool(
         .journal_mode(SqliteJournalMode::Wal)
         .busy_timeout(Duration::from_millis(u64::from(busy_timeout_ms)))
         .foreign_keys(true)
-        .synchronous(SqliteSynchronous::Normal);
+        .synchronous(SqliteSynchronous::Full);
 
     SqlitePoolOptions::new()
         .max_connections(max_connections)

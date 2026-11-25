@@ -354,3 +354,332 @@ fn now() -> OffsetDateTime {
 fn unique() -> i128 {
     OffsetDateTime::now_utc().unix_timestamp_nanos()
 }
+// === R8 D2: the local store commit ===
+
+/// `(state, local_path, local_pending_rename)` of `id`.
+async fn local_row(pool: &SqlitePool, id: i64) -> (String, Option<String>, Option<String>) {
+    sqlx::query_as(
+        "SELECT state, local_path, local_pending_rename FROM publish_records WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// A rendered record of `category`, claimed by the returned owner.
+async fn rendered_of(pool: &SqlitePool, category: &str) -> (i64, String) {
+    let (id, owner) = claimed_rendered_record(pool).await;
+    sqlx::query("UPDATE publish_records SET category_key = ? WHERE id = ?")
+        .bind(category)
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    (id, owner)
+}
+
+/// B2 / R8 D2: the commit of a local store is one transaction. It is held
+/// by the lowest-id record of another category whose `local_path` is that
+/// exact spelling, in any state (nothing written); otherwise the record
+/// advances with the path and the pending rename, and a terminal local
+/// publish promotes its articles. A lost lease or an article no longer
+/// ready rolls everything back.
+#[tokio::test]
+async fn local_store_commit_checks_other_categories_then_advances_and_promotes() {
+    use rss_ai_news_storage::{LocalPathHolder, LocalStoreCommit, LocalStoreOutcome};
+    let (_dir, pool) = make_test_pool().await;
+    let repo = PublishRecordRepo::new(pool.clone());
+    let path = "/out/01/02.md";
+    let mut holders = Vec::new();
+    for (category, state) in [("ai", "published_local"), ("math", "failed")] {
+        let (id, _) = rendered_of(&pool, category).await;
+        sqlx::query(
+            "UPDATE publish_records SET state = ?, local_path = ?, lease_owner = NULL, \
+             lease_expires_at = NULL WHERE id = ?",
+        )
+        .bind(state)
+        .bind(path)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        holders.push(id);
+    }
+    let held = |id: i64, category: &str| {
+        LocalStoreOutcome::HeldBy(LocalPathHolder {
+            id,
+            category_key: category.to_string(),
+        })
+    };
+    for (category, local_path, expected, why) in [
+        (
+            "news",
+            path,
+            held(holders[0], "ai"),
+            "lowest id of the others",
+        ),
+        ("ai", path, held(holders[1], "math"), "own category skipped"),
+        ("math", path, held(holders[0], "ai"), "any state holds"),
+    ] {
+        let (me, owner) = rendered_of(&pool, category).await;
+        let article =
+            seed_article(&pool, &format!("lc-{category}-{me}"), "ready_for_publish").await;
+        let commit = LocalStoreCommit {
+            id: me,
+            owner: &owner,
+            category_key: category,
+            local_path,
+            pending_rename: Some("/out/01/.tmp-held"),
+            to: PublishState::PublishedLocal,
+            promote_article_ids: vec![article],
+            extras: PublishAdvanceExtras::default(),
+            now: now(),
+        };
+        assert_eq!(
+            repo.commit_local_store(&commit).await.unwrap(),
+            expected,
+            "{why}"
+        );
+        assert_eq!(
+            local_row(&pool, me).await,
+            ("rendered".to_string(), None, None),
+            "{why}: nothing written"
+        );
+        assert_article_state(&pool, article, "ready_for_publish").await;
+    }
+
+    // Another spelling of the path is another path; a terminal local
+    // publish records the path, the pending rename and promotes.
+    let (me, owner) = rendered_of(&pool, "news").await;
+    let article = seed_article(&pool, "lc-commit", "ready_for_publish").await;
+    let commit = LocalStoreCommit {
+        id: me,
+        owner: &owner,
+        category_key: "news",
+        local_path: "/out/./01/02.md",
+        pending_rename: Some("/out/01/.tmp-1"),
+        to: PublishState::PublishedLocal,
+        promote_article_ids: vec![article],
+        extras: PublishAdvanceExtras::default(),
+        now: now(),
+    };
+    assert_eq!(
+        repo.commit_local_store(&commit).await.unwrap(),
+        LocalStoreOutcome::Committed
+    );
+    assert_eq!(
+        local_row(&pool, me).await,
+        (
+            "published_local".to_string(),
+            Some("/out/./01/02.md".to_string()),
+            Some("/out/01/.tmp-1".to_string())
+        )
+    );
+    assert_article_state(&pool, article, "published").await;
+    assert_eq!(
+        repo.commit_local_store(&commit).await.unwrap(),
+        LocalStoreOutcome::PublishRecordConflict,
+        "no longer rendered"
+    );
+
+    // The committed record now holds its path against another category.
+    let (other, other_owner) = rendered_of(&pool, "ml").await;
+    assert_eq!(
+        repo.commit_local_store(&LocalStoreCommit {
+            id: other,
+            owner: &other_owner,
+            category_key: "ml",
+            pending_rename: None,
+            promote_article_ids: Vec::new(),
+            ..commit.clone()
+        })
+        .await
+        .unwrap(),
+        held(me, "news")
+    );
+
+    // A lost lease, or an article no longer ready: rolled back.
+    let (lost, _) = rendered_of(&pool, "ml").await;
+    assert_eq!(
+        repo.commit_local_store(&LocalStoreCommit {
+            id: lost,
+            owner: "someone-else",
+            category_key: "ml",
+            local_path: "/out/lost.md",
+            pending_rename: None,
+            to: PublishState::StoredLocal,
+            promote_article_ids: Vec::new(),
+            extras: PublishAdvanceExtras::default(),
+            now: now(),
+        })
+        .await
+        .unwrap(),
+        LocalStoreOutcome::PublishRecordConflict
+    );
+    assert_eq!(
+        local_row(&pool, lost).await,
+        ("rendered".to_string(), None, None)
+    );
+    let (late, late_owner) = rendered_of(&pool, "ml").await;
+    let taken = seed_article(&pool, "lc-taken", "published").await;
+    assert_eq!(
+        repo.commit_local_store(&LocalStoreCommit {
+            id: late,
+            owner: &late_owner,
+            category_key: "ml",
+            local_path: "/out/late.md",
+            pending_rename: Some("/out/.tmp-late"),
+            to: PublishState::PublishedLocal,
+            promote_article_ids: vec![taken],
+            extras: PublishAdvanceExtras::default(),
+            now: now(),
+        })
+        .await
+        .unwrap(),
+        LocalStoreOutcome::ArticleStateConflict { article_id: taken }
+    );
+    assert_eq!(
+        local_row(&pool, late).await,
+        ("rendered".to_string(), None, None)
+    );
+
+    // Remote mode: stored_local with the path, nothing promoted.
+    assert_eq!(
+        repo.commit_local_store(&LocalStoreCommit {
+            id: late,
+            owner: &late_owner,
+            category_key: "ml",
+            local_path: "/out/late.md",
+            pending_rename: None,
+            to: PublishState::StoredLocal,
+            promote_article_ids: Vec::new(),
+            extras: PublishAdvanceExtras::default(),
+            now: now(),
+        })
+        .await
+        .unwrap(),
+        LocalStoreOutcome::Committed
+    );
+    assert_eq!(
+        local_row(&pool, late).await,
+        (
+            "stored_local".to_string(),
+            Some("/out/late.md".to_string()),
+            None
+        )
+    );
+}
+
+/// R8 D2: a committed local store whose temp file was not renamed is listed
+/// (oldest first, committed at or before the cutoff) until its rename is
+/// cleared; it is `superseded` once a later store recorded the same path.
+#[tokio::test]
+async fn pending_renames_are_listed_until_cleared_and_marked_superseded() {
+    use rss_ai_news_storage::{LocalStoreCommit, LocalStoreOutcome, PendingRename};
+    let (_dir, pool) = make_test_pool().await;
+    let repo = PublishRecordRepo::new(pool.clone());
+    let commit = |id: i64,
+                  owner: String,
+                  category: &'static str,
+                  path: &'static str,
+                  temp: Option<&'static str>,
+                  at: OffsetDateTime| {
+        let repo = repo.clone();
+        async move {
+            assert_eq!(
+                repo.commit_local_store(&LocalStoreCommit {
+                    id,
+                    owner: &owner,
+                    category_key: category,
+                    local_path: path,
+                    pending_rename: temp,
+                    to: PublishState::PublishedLocal,
+                    promote_article_ids: Vec::new(),
+                    extras: PublishAdvanceExtras::default(),
+                    now: at,
+                })
+                .await
+                .unwrap(),
+                LocalStoreOutcome::Committed
+            );
+        }
+    };
+    let base = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+    let (old, old_owner) = rendered_of(&pool, "ai").await;
+    commit(
+        old,
+        old_owner,
+        "ai",
+        "/out/a.md",
+        Some("/out/.tmp-old"),
+        base,
+    )
+    .await;
+    let (other, other_owner) = rendered_of(&pool, "ai").await;
+    commit(
+        other,
+        other_owner,
+        "ai",
+        "/out/b.md",
+        Some("/out/.tmp-b"),
+        base + Duration::milliseconds(500),
+    )
+    .await;
+    let pending = |cutoff: OffsetDateTime| {
+        let repo = repo.clone();
+        async move { repo.list_pending_renames(cutoff, 10).await.unwrap() }
+    };
+    let row = |id: i64, path: &str, temp: &str, superseded: bool| PendingRename {
+        id,
+        category_key: "ai".to_string(),
+        local_path: path.to_string(),
+        temp_path: temp.to_string(),
+        superseded,
+    };
+    assert_eq!(
+        pending(base + Duration::seconds(1)).await,
+        vec![
+            row(old, "/out/a.md", "/out/.tmp-old", false),
+            row(other, "/out/b.md", "/out/.tmp-b", false)
+        ]
+    );
+    assert_eq!(
+        pending(base + Duration::milliseconds(100)).await,
+        vec![row(old, "/out/a.md", "/out/.tmp-old", false)],
+        "only stores committed at or before the cutoff"
+    );
+    // A later same-category store of the same path supersedes the older one.
+    let (newer, newer_owner) = rendered_of(&pool, "ai").await;
+    commit(
+        newer,
+        newer_owner,
+        "ai",
+        "/out/a.md",
+        None,
+        base + Duration::seconds(2),
+    )
+    .await;
+    assert_eq!(
+        pending(base + Duration::seconds(3)).await,
+        vec![
+            row(old, "/out/a.md", "/out/.tmp-old", true),
+            row(other, "/out/b.md", "/out/.tmp-b", false)
+        ]
+    );
+    assert!(
+        !repo
+            .clear_pending_rename(old, "/out/.tmp-other")
+            .await
+            .unwrap()
+    );
+    assert!(
+        repo.clear_pending_rename(old, "/out/.tmp-old")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        pending(base + Duration::seconds(3)).await,
+        vec![row(other, "/out/b.md", "/out/.tmp-b", false)]
+    );
+}

@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 
 use crate::error::{GitHubRequestContext, PublishError};
 use crate::target::{
-    PublishTarget, PublishedArtifact, PublishedBatchArtifact, RemoteCommit, RemotePathState,
-    WriteGuard,
+    PathHistory, PublishTarget, PublishedArtifact, PublishedBatchArtifact, RemoteCommit,
+    RemoteEntry, RemotePathState, WriteGuard,
 };
 
 /// GitHub remote-target configuration. The `token` field is a
@@ -220,64 +220,114 @@ impl PublishTarget for GitHubTarget {
         }
     }
 
-    /// One HEAD read, then the file at the joined path at that commit.
+    /// The configured prefix joined to the relative path.
     fn remote_path(&self, relative_path: &str) -> Option<String> {
         self.join_path(relative_path).ok()
     }
 
-    async fn inspect_remote_path(&self, path: &str) -> Result<RemotePathState, PublishError> {
-        let head_commit = self.head_commit_sha().await?;
-        let blob_sha = self.existing_sha_at(path, &head_commit).await?;
+    async fn head_commit(&self) -> Result<String, PublishError> {
+        self.head_commit_sha().await
+    }
+
+    async fn remote_blob_at(
+        &self,
+        path: &str,
+        commit: &str,
+    ) -> Result<Option<String>, PublishError> {
+        self.existing_sha_at(path, commit).await
+    }
+
+    /// R8 P6: walks the git trees from `commit`'s root tree one path
+    /// component at a time (Git Trees API, non-recursive): the entry's mode
+    /// tells a regular file from a symlink or a submodule, which the
+    /// Contents API does not (it answers a symlink to a file with that
+    /// file). A listing GitHub truncated that lacks the component is an
+    /// error, never "absent".
+    async fn inspect_remote_path(
+        &self,
+        path: &str,
+        commit: &str,
+    ) -> Result<RemotePathState, PublishError> {
+        let entry = self.tree_entry_at(path, commit).await?;
         Ok(RemotePathState {
-            head_commit,
-            blob_sha,
+            commit: commit.to_string(),
+            entry,
             receipt_target: self.remote_target_url(path),
         })
     }
 
+    /// R8 D1: commits reachable from `at_commit` that touched `path`; asks
+    /// for one more than `limit` to tell whether the list is complete.
     async fn path_history(
         &self,
         path: &str,
+        at_commit: &str,
         since: Option<time::OffsetDateTime>,
         limit: u32,
-    ) -> Result<Vec<RemoteCommit>, PublishError> {
+    ) -> Result<PathHistory, PublishError> {
+        let limit = limit.clamp(1, 99);
         let mut route = format!(
             "/repos/{}/{}/commits?sha={}&path={}&per_page={}",
             self.cfg.owner,
             self.cfg.repo,
-            encode_component(&self.cfg.branch),
+            encode_component(at_commit),
             encode_component(path),
-            limit.clamp(1, 100)
+            limit + 1
         );
         if let Some(since) = since
             && let Ok(since) = since.format(&time::format_description::well_known::Rfc3339)
         {
             route.push_str(&format!("&since={}", encode_component(&since)));
         }
-        let (value, _) = self.get_json("GET commits", &route).await?;
-        Ok(value
-            .as_array()
-            .map(|commits| {
-                commits
-                    .iter()
-                    .map(|commit| RemoteCommit {
-                        sha: commit["sha"].as_str().unwrap_or_default().to_string(),
-                        date: commit
-                            .pointer("/commit/committer/date")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                        message: commit
-                            .pointer("/commit/message")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .lines()
-                            .next()
-                            .unwrap_or_default()
-                            .to_string(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default())
+        let (value, context) = self.get_json("GET commits", &route).await?;
+        let Some(listed) = value.as_array() else {
+            return Err(PublishError::GitHubApiError {
+                status: 502,
+                message: "commit list is not an array in GitHub response".to_string(),
+                context,
+            });
+        };
+        let mut commits = Vec::with_capacity(listed.len());
+        for commit in listed {
+            commits.push(RemoteCommit {
+                sha: required_str(commit, "/sha", "sha", &context)?,
+                date: commit
+                    .pointer("/commit/committer/date")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                message: commit
+                    .pointer("/commit/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+            });
+        }
+        let truncated = commits.len() > limit as usize;
+        commits.truncate(limit as usize);
+        Ok(PathHistory { commits, truncated })
+    }
+
+    /// R8 P5: `owner/repo:branch` with this target's token, prefix and
+    /// client.
+    fn for_destination(&self, identity: &str) -> Option<Arc<dyn PublishTarget>> {
+        let (repository, branch) = identity.rsplit_once(':')?;
+        let (owner, repo) = repository.split_once('/')?;
+        let valid = |part: &str| !part.is_empty() && !part.contains(['/', ':', ' ']);
+        if !valid(owner) || !valid(repo) || branch.is_empty() {
+            return None;
+        }
+        Some(Arc::new(Self {
+            cfg: GitHubTargetConfig {
+                owner: owner.to_string(),
+                repo: repo.to_string(),
+                branch: branch.to_string(),
+                ..self.cfg.clone()
+            },
+            client: Arc::clone(&self.client),
+        }))
     }
 
     async fn publish_many(
@@ -771,6 +821,78 @@ impl GitHubTarget {
             }
         }
         Ok(true)
+    }
+
+    /// R8 P6: the tree entry at `path` at `commit` (see
+    /// [`PublishTarget::inspect_remote_path`]).
+    async fn tree_entry_at(&self, path: &str, commit: &str) -> Result<RemoteEntry, PublishError> {
+        let commit_route = format!(
+            "/repos/{}/{}/git/commits/{}",
+            self.cfg.owner,
+            self.cfg.repo,
+            encode_component(commit)
+        );
+        let (commit_json, context) = self.get_json("GET commit", &commit_route).await?;
+        let mut tree = required_str(&commit_json, "/tree/sha", "tree.sha", &context)?;
+        let components = path
+            .split('/')
+            .filter(|component| !component.is_empty())
+            .collect::<Vec<_>>();
+        for (index, name) in components.iter().enumerate() {
+            let tree_route = format!(
+                "/repos/{}/{}/git/trees/{}",
+                self.cfg.owner,
+                self.cfg.repo,
+                encode_component(&tree)
+            );
+            let (listing, context) = self.get_json("GET tree", &tree_route).await?;
+            let entry = listing
+                .pointer("/tree")
+                .and_then(Value::as_array)
+                .and_then(|entries| {
+                    entries
+                        .iter()
+                        .find(|entry| entry.pointer("/path").and_then(Value::as_str) == Some(name))
+                });
+            let Some(entry) = entry else {
+                if listing.pointer("/truncated").and_then(Value::as_bool) == Some(true) {
+                    return Err(PublishError::GitHubApiError {
+                        status: 502,
+                        message: "tree listing truncated by GitHub; the path cannot be checked"
+                            .to_string(),
+                        context,
+                    });
+                }
+                return Ok(RemoteEntry::Absent);
+            };
+            let mode = required_str(entry, "/mode", "tree entry mode", &context)?;
+            let sha = required_str(entry, "/sha", "tree entry sha", &context)?;
+            if index + 1 < components.len() {
+                if mode != "040000" {
+                    // A file, link or submodule where a directory would be:
+                    // nothing at the path in this tree.
+                    return Ok(RemoteEntry::Absent);
+                }
+                tree = sha;
+                continue;
+            }
+            return Ok(match mode.as_str() {
+                "100644" | "100755" => RemoteEntry::File { blob_sha: sha },
+                "120000" => RemoteEntry::NotAFile {
+                    kind: "symlink".to_string(),
+                },
+                "160000" => RemoteEntry::NotAFile {
+                    kind: "submodule".to_string(),
+                },
+                "040000" => RemoteEntry::NotAFile {
+                    kind: "directory".to_string(),
+                },
+                other => RemoteEntry::NotAFile {
+                    kind: format!("mode {other}"),
+                },
+            });
+        }
+        Ok(RemoteEntry::Absent)
     }
 
     async fn existing_sha(&self, final_path: &str) -> Result<Option<String>, PublishError> {

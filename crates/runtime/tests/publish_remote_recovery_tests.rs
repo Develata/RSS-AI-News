@@ -24,10 +24,10 @@ use rss_ai_news_runtime::{
 };
 use rss_ai_news_storage::{
     AuthorizeOutcome, ClaimRequest, ClaimedPublishRecord, ConfirmFoundOutcome, FailedUnknownRecord,
-    LocalPathReservation, NewPublishRecord, PublishAdvanceExtras, PublishRecord,
-    PublishRecordRepository, PublishState, PublishTimestampField, ReleaseFailureOutcome,
-    SettleCandidate, SettleScope, StorageError, TerminalAdvanceOutcome, UnverifiedWriteUpdate,
-    WriteAuthorization,
+    LocalStoreCommit, LocalStoreOutcome, NewPublishRecord, PendingRename, PublishAdvanceExtras,
+    PublishRecord, PublishRecordRepository, PublishState, PublishTimestampField,
+    ReleaseFailureOutcome, SettleCandidate, SettleConfirmation, SettleScope, StorageError,
+    TerminalAdvanceOutcome, UnverifiedWriteUpdate, WriteAuthorization,
 };
 use sqlx::SqlitePool;
 use time::OffsetDateTime;
@@ -1122,9 +1122,17 @@ impl PublishRecordRepository for UnrecordedReceipts {
     async fn list_settle_legacy(
         &self,
         scope: &SettleScope<'_>,
+        after_id: i64,
         limit: u32,
     ) -> Result<Vec<SettleCandidate>, StorageError> {
-        self.inner.list_settle_legacy(scope, limit).await
+        self.inner.list_settle_legacy(scope, after_id, limit).await
+    }
+    async fn count_settle_legacy(
+        &self,
+        scope: &SettleScope<'_>,
+        after_id: i64,
+    ) -> Result<u64, StorageError> {
+        self.inner.count_settle_legacy(scope, after_id).await
     }
     async fn list_settle_skipped(
         &self,
@@ -1133,45 +1141,55 @@ impl PublishRecordRepository for UnrecordedReceipts {
     ) -> Result<Vec<SettleCandidate>, StorageError> {
         self.inner.list_settle_skipped(scope, limit).await
     }
-    async fn reserve_local_path(
+    async fn commit_local_store(
         &self,
-        id: i64,
-        owner: &str,
-        category_key: &str,
-        local_path: &str,
-        now: OffsetDateTime,
-    ) -> Result<LocalPathReservation, StorageError> {
+        commit: &LocalStoreCommit<'_>,
+    ) -> Result<LocalStoreOutcome, StorageError> {
+        self.inner.commit_local_store(commit).await
+    }
+    async fn list_pending_renames(
+        &self,
+        committed_before: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<PendingRename>, StorageError> {
         self.inner
-            .reserve_local_path(id, owner, category_key, local_path, now)
+            .list_pending_renames(committed_before, limit)
             .await
+    }
+    async fn clear_pending_rename(&self, id: i64, temp_path: &str) -> Result<bool, StorageError> {
+        self.inner.clear_pending_rename(id, temp_path).await
     }
     async fn list_failed_unknown(
         &self,
         category_key: Option<&str>,
+        now: OffsetDateTime,
     ) -> Result<Vec<FailedUnknownRecord>, StorageError> {
-        self.inner.list_failed_unknown(category_key).await
+        self.inner.list_failed_unknown(category_key, now).await
     }
     async fn confirm_settle_found(
         &self,
-        id: i64,
-        destination: &WriteAuthorization<'_>,
-        receipt: &PublishAdvanceExtras,
-        now: OffsetDateTime,
+        confirmation: &SettleConfirmation<'_>,
     ) -> Result<ConfirmFoundOutcome, StorageError> {
-        self.inner
-            .confirm_settle_found(id, destination, receipt, now)
-            .await
+        self.inner.confirm_settle_found(confirmation).await
     }
     async fn settle_found(
         &self,
         id: i64,
+        category_key: &str,
         receipt: &PublishAdvanceExtras,
         now: OffsetDateTime,
     ) -> Result<bool, StorageError> {
-        self.inner.settle_found(id, receipt, now).await
+        self.inner
+            .settle_found(id, category_key, receipt, now)
+            .await
     }
-    async fn settle_absent(&self, id: i64, now: OffsetDateTime) -> Result<bool, StorageError> {
-        self.inner.settle_absent(id, now).await
+    async fn settle_absent(
+        &self,
+        id: i64,
+        category_key: Option<&str>,
+        now: OffsetDateTime,
+    ) -> Result<bool, StorageError> {
+        self.inner.settle_absent(id, category_key, now).await
     }
     async fn touch_settle_attempt(
         &self,
@@ -2137,7 +2155,15 @@ async fn batch_with_a_repeated_record_id_claims_and_sends_nothing() {
         })
         .await;
 
-    assert_eq!(outcome.items.len(), 2);
+    assert_eq!(
+        outcome
+            .items
+            .iter()
+            .map(|item| item.publish_record_id)
+            .collect::<Vec<_>>(),
+        vec![id, id],
+        "both inputs reported"
+    );
     assert!(outcome.items.iter().all(|item| matches!(
         &item.status,
         PublishRemoteStatus::Failed { error_kind } if error_kind == "duplicate_publish_record"
@@ -2925,7 +2951,7 @@ async fn permanent_failure_with_candidates_is_failed_unknown_and_keeps_its_artic
     // same query selects them.
     assert!(
         rss_ai_news_storage::PublishRecordRepo::new(pool.clone())
-            .settle_absent(id, OffsetDateTime::now_utc())
+            .settle_absent(id, None, OffsetDateTime::now_utc())
             .await
             .unwrap()
     );
@@ -3596,21 +3622,33 @@ impl PublishTarget for SettleTarget {
         Some("owner/repo:main".to_string())
     }
 
-    async fn find_remote_blobs(
+    fn receipt_target(&self, path: &str) -> Option<String> {
+        Some(format!("github://owner/repo/main/{path}"))
+    }
+
+    /// The head is `settle-commit`.
+    async fn head_commit(&self) -> Result<String, PublishError> {
+        Ok("settle-commit".to_string())
+    }
+
+    /// A found path holds [`EARLIER_BLOB`]; every lookup is remembered.
+    async fn remote_blob_at(
         &self,
         path: &str,
-        candidates: &[String],
-    ) -> Result<Option<(PublishedArtifact, String)>, PublishError> {
-        Ok(self.answer(path)?.then(|| {
-            (
-                PublishedArtifact {
-                    local_path: None,
-                    commit_sha: Some("settle-commit".to_string()),
-                    remote_target: Some(format!("github://owner/repo/main/{path}")),
-                },
-                candidates[0].clone(),
-            )
-        }))
+        _commit: &str,
+    ) -> Result<Option<String>, PublishError> {
+        Ok(self.answer(path)?.then(|| EARLIER_BLOB.to_string()))
+    }
+
+    /// No history: only the head counts.
+    async fn path_history(
+        &self,
+        _path: &str,
+        _at_commit: &str,
+        _since: Option<OffsetDateTime>,
+        _limit: u32,
+    ) -> Result<rss_ai_news_publish::PathHistory, PublishError> {
+        Ok(rss_ai_news_publish::PathHistory::default())
     }
 }
 
@@ -3698,36 +3736,54 @@ async fn settle_finds_a_recorded_write_and_publishes_the_record() {
     assert_eq!(events[0]["outcome"], "found");
 }
 
-/// B1: the earlier write is confirmed absent: `remote_write_absent`, and the
-/// articles are selected by the same run's freeze.
+/// R8 D1: a recorded write the destination does not hold (not at the head,
+/// not in the path's history) is not ruled absent by the settle: the record
+/// stays failed-unknown with its recorded write, touched, its articles held
+/// (the same run's freeze does not select them), and the event says
+/// `operator_required`, naming `publish-audit`.
 #[tokio::test]
-async fn settle_absent_releases_the_articles_to_the_same_freeze() {
+async fn settle_leaves_a_write_it_does_not_find_to_the_operator() {
     let (_dir, pool) = make_test_pool().await;
     let id = seed_stored_local(&pool).await;
     make_failed_unknown(&pool, id, Some("dest/ai.md"), Some(EARLIER_BLOB)).await;
-    let released = snapshot_articles(&pool, id).await;
+    let held = snapshot_articles(&pool, id).await;
     let next = pending_record(&pool, id).await;
+    let target = SettleTarget::new(vec![], vec![]);
 
-    let frozen = flow_for(&pool, SettleTarget::new(vec![], vec![]), None, 3, 30)
+    let frozen = flow_for(&pool, target.clone(), None, 3, 30)
         .freeze_record(next, settle_freeze_opts())
         .await;
 
-    assert_eq!(
+    assert_ne!(
         frozen.status,
-        rss_ai_news_runtime::PublishFreezeStatus::Frozen
+        rss_ai_news_runtime::PublishFreezeStatus::Frozen,
+        "its articles are the only candidates and stay held"
     );
+    assert_eq!(target.lookups(), vec!["dest/ai.md".to_string()]);
     let (state, kind, _, _) = settled_row(&pool, id).await;
     assert_eq!(
         (state.as_str(), kind.as_deref()),
-        ("failed", Some("remote_write_absent"))
+        ("failed", Some(UNVERIFIED))
     );
-    assert_eq!(recorded_write(&pool, id).await, (None, None));
+    assert_eq!(
+        recorded_write(&pool, id).await,
+        (
+            Some("dest/ai.md".to_string()),
+            Some(EARLIER_BLOB.to_string())
+        )
+    );
     let selected = snapshot_articles(&pool, next).await;
+    assert!(held.iter().all(|article| !selected.contains(article)));
+    let events = settle_events(&pool).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["outcome"], "operator_required");
     assert!(
-        released.iter().all(|article| selected.contains(article)),
-        "{released:?} in {selected:?}"
+        events[0]["reason"].as_str().is_some_and(
+            |reason| reason.contains("publish-audit") && reason.contains("settle-commit")
+        ),
+        "{}",
+        events[0]
     );
-    assert_eq!(settle_events(&pool).await[0]["outcome"], "absent");
 }
 
 /// B1: a lookup error leaves the record as it is, touched; ten such records
@@ -3794,9 +3850,16 @@ async fn settle_error_touches_the_record_and_others_get_their_turn() {
     flow.freeze(settle_freeze_opts()).await;
     assert_eq!(
         settled_row(&pool, good).await.1.as_deref(),
-        Some("remote_write_absent"),
-        "its turn came"
+        Some(UNVERIFIED),
+        "R8 D1: never ruled absent by the settle"
     );
+    let good_events = settle_events(&pool)
+        .await
+        .into_iter()
+        .filter(|event| event["recorded_path"] == "dest/ai.md")
+        .map(|event| event["outcome"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(good_events, vec!["operator_required"], "its turn came");
 }
 
 /// B1: a failed-unknown record initialised for another destination is not
@@ -3886,6 +3949,10 @@ impl PublishTarget for HangingLookups {
         _path: &str,
         _candidates: &[String],
     ) -> Result<Option<(PublishedArtifact, String)>, PublishError> {
+        std::future::pending().await
+    }
+
+    async fn head_commit(&self) -> Result<String, PublishError> {
         std::future::pending().await
     }
 }
@@ -4002,6 +4069,80 @@ async fn settle_reports_a_legacy_record_as_operator_required() {
     );
 }
 
+/// R8 P10: every in-scope legacy record is reported, page after page (more
+/// than one page of 50 here), up to 500 per settle; the rest are counted in
+/// one more `operator_required` event.
+#[tokio::test]
+async fn settle_reports_every_legacy_record_and_counts_what_it_caps() {
+    let (_dir, pool) = make_test_pool().await;
+    let first = seed_stored_local(&pool).await;
+    make_failed_unknown(&pool, first, None, None).await;
+    let copy = |n: i64| {
+        let pool = pool.clone();
+        async move {
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO publish_records (idempotency_key, category_key, report_date, \
+                 target_timezone, render_version, selection_policy_version, state, remote_target, \
+                 last_error_kind, local_stored_at) SELECT 'legacy-copy-' || ?, category_key, \
+                 report_date, target_timezone, render_version, selection_policy_version, 'failed', \
+                 remote_target, last_error_kind, local_stored_at FROM publish_records WHERE id = ? \
+                 RETURNING id",
+            )
+            .bind(n)
+            .bind(first)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO publish_items (publish_record_id, position, article_id, \
+                 article_ai_result_id, frozen_title, frozen_summary, frozen_tags_json, frozen_score, \
+                 frozen_canonical_link, frozen_source_display_name) SELECT ?, position, article_id, \
+                 article_ai_result_id, frozen_title, frozen_summary, frozen_tags_json, frozen_score, \
+                 frozen_canonical_link, frozen_source_display_name FROM publish_items \
+                 WHERE publish_record_id = ?",
+            )
+            .bind(id)
+            .bind(first)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    for n in 0..60 {
+        copy(n).await;
+    }
+    let target = SettleTarget::new(vec![], vec![]);
+
+    flow_for(&pool, target.clone(), None, 3, 30)
+        .freeze(settle_freeze_opts())
+        .await;
+
+    let events = settle_events(&pool).await;
+    assert_eq!(events.len(), 61, "every one of the 61, past the first page");
+    assert!(
+        events
+            .iter()
+            .all(|event| event["outcome"] == "operator_required")
+    );
+    assert!(target.lookups().is_empty());
+
+    for n in 60..520 {
+        copy(n).await;
+    }
+    sqlx::query("DELETE FROM run_events")
+        .execute(&pool)
+        .await
+        .unwrap();
+    flow_for(&pool, target, None, 3, 30)
+        .freeze(settle_freeze_opts())
+        .await;
+    let events = settle_events(&pool).await;
+    assert_eq!(events.len(), 501, "500 reported, one count");
+    let last = events.last().unwrap();
+    assert_eq!(last["outcome"], "operator_required");
+    assert_eq!(last["not_reported"], 21, "{last}");
+}
+
 /// R7 L2: when the current path of a legacy record cannot be rendered, the
 /// `operator_required` event says why in its reason instead of silently
 /// leaving the path out.
@@ -4035,52 +4176,278 @@ async fn settle_reports_why_a_legacy_current_path_is_missing() {
     );
 }
 
-/// R7 N2: an absent write authorised within the quiet period (the lease
-/// plus an hour) may still be on its way: unsettled (`quiet_period`),
-/// touched, the articles held. After the quiet period the same lookup rules
-/// it absent.
+/// A blob no record wrote: a maintainer's edit of a landed report.
+const EDITED_BLOB: &str = "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0";
+
+/// A GitHub destination over `server` (`owner/repo:main`, prefix `reports`)
+/// whose head `h0` holds `head_blob` at `dest/ai.md` (`None`: nothing),
+/// and whose commits touching that path (newest first, from `h0`) held the
+/// blobs of `history` there (`None`: deleted).
+async fn history_github(
+    server: &MockServer,
+    head_blob: Option<&str>,
+    history: &[(&str, Option<&str>)],
+) -> Arc<dyn PublishTarget> {
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/git/ref/heads/main"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"object": {"sha": "h0"}})),
+        )
+        .mount(server)
+        .await;
+    let contents = |blob: Option<&str>| match blob {
+        Some(blob) => ResponseTemplate::new(200).set_body_json(serde_json::json!({"sha": blob})),
+        None => {
+            ResponseTemplate::new(404).set_body_json(serde_json::json!({"message": "Not Found"}))
+        }
+    };
+    for (commit, blob) in std::iter::once(("h0", head_blob)).chain(history.iter().copied()) {
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/contents/dest/ai.md"))
+            .and(query_param("ref", commit))
+            .respond_with(contents(blob))
+            .mount(server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/commits"))
+        .and(query_param("sha", "h0"))
+        .and(query_param("path", "dest/ai.md"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::Value::Array(
+            history
+                .iter()
+                .map(|(commit, _)| {
+                    serde_json::json!({"sha": commit, "commit": {"message": "touch", "committer": {"date": null}}})
+                })
+                .collect(),
+        )))
+        .mount(server)
+        .await;
+    Arc::new(
+        GitHubTarget::with_base_uri(
+            GitHubTargetConfig {
+                token: rss_ai_news_domain::SecretString::from("settle-history-token"),
+                owner: "owner".to_string(),
+                repo: "repo".to_string(),
+                branch: "main".to_string(),
+                path_prefix: "reports".to_string(),
+                commit_message_prefix: "auto: publish".to_string(),
+            },
+            &server.uri(),
+        )
+        .unwrap(),
+    )
+}
+
+/// R8 D1, the dry run's case: the last remote attempt's report landed, the
+/// receipt was lost, then a maintainer fixed a typo in it. The head holds an
+/// edited blob, none of the candidates; the path's history since the first
+/// authorisation shows the landed one: found, with that commit's receipt,
+/// the articles published — not released to be published again.
 #[tokio::test]
-async fn settle_absent_waits_out_the_quiet_period() {
+async fn settle_finds_a_landed_report_that_was_edited_since() {
     let (_dir, pool) = make_test_pool().await;
     let id = seed_stored_local(&pool).await;
     make_failed_unknown(&pool, id, Some("dest/ai.md"), Some(EARLIER_BLOB)).await;
-    let set_authorized = |at: OffsetDateTime| {
-        let pool = pool.clone();
-        async move {
-            sqlx::query(
-                "UPDATE publish_records SET unverified_write_authorized_at = ? WHERE id = ?",
-            )
-            .bind(at)
-            .bind(id)
-            .execute(&pool)
-            .await
-            .unwrap();
-        }
-    };
-    // Lease 30 s: the quiet period is 30 s + 1 h.
-    set_authorized(OffsetDateTime::now_utc() - time::Duration::minutes(50)).await;
-    let flow = flow_for(&pool, SettleTarget::new(vec![], vec![]), None, 3, 30);
+    let server = MockServer::start().await;
+    let target = history_github(
+        &server,
+        Some(EDITED_BLOB),
+        &[("c2", Some(EDITED_BLOB)), ("c1", Some(EARLIER_BLOB))],
+    )
+    .await;
 
-    flow.freeze(settle_freeze_opts()).await;
+    flow_for(&pool, target, None, 3, 30)
+        .freeze(settle_freeze_opts())
+        .await;
 
-    assert_eq!(settled_row(&pool, id).await.1.as_deref(), Some(UNVERIFIED));
     assert_eq!(
-        recorded_write(&pool, id).await.1.as_deref(),
-        Some(EARLIER_BLOB)
+        settled_row(&pool, id).await,
+        (
+            "published_remote".to_string(),
+            None,
+            Some("github://owner/repo/main/dest/ai.md".to_string()),
+            Some("c1".to_string())
+        )
+    );
+    assert!(
+        article_states(&pool, id)
+            .await
+            .iter()
+            .all(|state| state == "published")
     );
     let events = settle_events(&pool).await;
-    assert_eq!(events.len(), 1);
-    assert_eq!(
-        (events[0]["outcome"].as_str(), events[0]["reason"].as_str()),
-        (Some("unsettled"), Some("quiet_period"))
+    assert_eq!(events[0]["outcome"], "found");
+    assert!(
+        events[0]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("in commit c1")),
+        "{}",
+        events[0]
     );
+}
 
-    set_authorized(OffsetDateTime::now_utc() - time::Duration::minutes(61)).await;
-    flow.freeze(settle_freeze_opts()).await;
+/// R8 D1: a landed report that was deleted since is found the same way (the
+/// head has nothing, a commit of the history held a candidate).
+#[tokio::test]
+async fn settle_finds_a_landed_report_that_was_deleted_since() {
+    let (_dir, pool) = make_test_pool().await;
+    let id = seed_stored_local(&pool).await;
+    make_failed_unknown(&pool, id, Some("dest/ai.md"), Some(EARLIER_BLOB)).await;
+    let server = MockServer::start().await;
+    let target = history_github(&server, None, &[("c2", None), ("c1", Some(EARLIER_BLOB))]).await;
+
+    flow_for(&pool, target, None, 3, 30)
+        .freeze(settle_freeze_opts())
+        .await;
+
+    assert_eq!(settled_row(&pool, id).await.3.as_deref(), Some("c1"));
+    assert_eq!(settled_row(&pool, id).await.0, "published_remote");
+}
+
+/// R8 D1: more commits than the history limit touched the path and none of
+/// those read held a candidate: the record is the operator's, held, and the
+/// event says the history was cut.
+#[tokio::test]
+async fn settle_leaves_a_record_with_a_long_history_to_the_operator() {
+    let (_dir, pool) = make_test_pool().await;
+    let id = seed_stored_local(&pool).await;
+    make_failed_unknown(&pool, id, Some("dest/ai.md"), Some(EARLIER_BLOB)).await;
+    let server = MockServer::start().await;
+    let names = (0..11).map(|n| format!("e{n}")).collect::<Vec<_>>();
+    let history = names
+        .iter()
+        .map(|name| (name.as_str(), Some(EDITED_BLOB)))
+        .collect::<Vec<_>>();
+    let target = history_github(&server, Some(EDITED_BLOB), &history).await;
+
+    flow_for(&pool, target, None, 3, 30)
+        .freeze(settle_freeze_opts())
+        .await;
+
+    assert_eq!(settled_row(&pool, id).await.1.as_deref(), Some(UNVERIFIED));
+    let events = settle_events(&pool).await;
+    assert_eq!(events[0]["outcome"], "operator_required");
+    assert!(
+        events[0]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("more than 10 commits")),
+        "{}",
+        events[0]
+    );
+    let read = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.path() == "/repos/owner/repo/contents/dest/ai.md")
+        .count();
+    assert_eq!(read, 11, "the head and the 10 commits within the limit");
+}
+
+/// R8 P4: a marked stored_local record whose lease expired (an attempt that
+/// died, or an old `--force` record no claim picks again) is settled
+/// read-only: found → published with the receipt; not found → left as it is
+/// for its remote stage or the operator (never released, never sent).
+#[tokio::test]
+async fn settle_advances_a_dead_stored_local_record_it_finds_and_leaves_the_rest() {
+    let (_dir, pool) = make_test_pool().await;
+    let found = seed_stored_local(&pool).await;
+    let missing = seed_stored_local(&pool).await;
+    for (id, path) in [(found, "dest/ai.md"), (missing, "lost/ai.md")] {
+        sqlx::query(
+            "UPDATE publish_records SET last_error_kind = ?, report_date = ?, \
+             unverified_write_path = ?, unverified_write_blob_shas = ?, \
+             unverified_write_authorized_at = ?, lease_owner = 'gone', lease_expires_at = ? \
+             WHERE id = ?",
+        )
+        .bind(UNVERIFIED)
+        .bind(today())
+        .bind(path)
+        .bind(EARLIER_BLOB)
+        .bind(OffsetDateTime::now_utc() - time::Duration::hours(3))
+        .bind(OffsetDateTime::now_utc() - time::Duration::hours(2))
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let target = SettleTarget::new(vec!["dest/ai.md"], vec![]);
+
+    flow_for(&pool, target.clone(), None, 3, 30)
+        .freeze(settle_freeze_opts())
+        .await;
+
     assert_eq!(
-        settled_row(&pool, id).await.1.as_deref(),
-        Some("remote_write_absent"),
-        "past the quiet period"
+        settled_row(&pool, found).await,
+        (
+            "published_remote".to_string(),
+            None,
+            Some("github://owner/repo/main/dest/ai.md".to_string()),
+            Some("settle-commit".to_string())
+        )
+    );
+    assert!(
+        article_states(&pool, found)
+            .await
+            .iter()
+            .all(|state| state == "published")
+    );
+    let (state, kind, _, _) = settled_row(&pool, missing).await;
+    assert_eq!(
+        (state.as_str(), kind.as_deref()),
+        ("stored_local", Some(UNVERIFIED))
+    );
+    assert!(
+        article_states(&pool, missing)
+            .await
+            .iter()
+            .all(|state| state == "ready_for_publish")
+    );
+    let outcomes = settle_events(&pool)
+        .await
+        .iter()
+        .map(|event| {
+            (
+                event["recorded_path"].as_str().unwrap().to_string(),
+                event["outcome"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        outcomes.contains(&("dest/ai.md".to_string(), "found".to_string())),
+        "{outcomes:?}"
+    );
+    assert!(
+        outcomes.contains(&("lost/ai.md".to_string(), "unsettled".to_string())),
+        "{outcomes:?}"
+    );
+    // A live lease: its worker decides, the settle does not look.
+    let live = seed_stored_local(&pool).await;
+    sqlx::query(
+        "UPDATE publish_records SET last_error_kind = ?, report_date = ?, \
+         unverified_write_path = 'dest/ai.md', unverified_write_blob_shas = ?, \
+         lease_owner = 'w', lease_expires_at = ? WHERE id = ?",
+    )
+    .bind(UNVERIFIED)
+    .bind(today())
+    .bind(EARLIER_BLOB)
+    .bind(OffsetDateTime::now_utc() + time::Duration::minutes(5))
+    .bind(live)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let lookups = target.lookups().len();
+    flow_for(&pool, target.clone(), None, 3, 30)
+        .freeze(settle_freeze_opts())
+        .await;
+    assert_eq!(settled_row(&pool, live).await.0, "stored_local");
+    assert!(
+        target.lookups()[lookups..]
+            .iter()
+            .all(|path| path == "lost/ai.md"),
+        "{:?}",
+        target.lookups()
     );
 }
 
@@ -4128,7 +4495,9 @@ async fn rate_limited_settle_stops_and_waits_for_the_reset() {
     assert_eq!(outcomes, vec!["unsettled", "skipped"]);
 
     // The next run skips the waiting record and asks about the other one.
-    flow.freeze(settle_freeze_opts()).await;
+    flow_for(&pool, target.clone(), None, 3, 30)
+        .freeze(settle_freeze_opts())
+        .await;
     assert_eq!(
         target.lookups(),
         vec!["limited/ai.md".to_string(), "dest/ai.md".to_string()]
@@ -4136,6 +4505,65 @@ async fn rate_limited_settle_stops_and_waits_for_the_reset() {
     assert_eq!(
         settled_row(&pool, first).await.1.as_deref(),
         Some(UNVERIFIED)
+    );
+}
+
+/// R8 P9, the reviewers' case: within one top-level run (one flow), a rate
+/// limit met by one category's settle stops the settle of that target in
+/// every later category too; the next run asks again.
+#[tokio::test]
+async fn rate_limit_stops_the_settle_of_every_category_in_the_run() {
+    let (_dir, pool) = make_test_pool().await;
+    let limited = seed_stored_local(&pool).await;
+    let other = seed_stored_local(&pool).await;
+    make_failed_unknown(&pool, limited, Some("limited/ai.md"), Some(EARLIER_BLOB)).await;
+    make_failed_unknown(&pool, other, Some("dest/ml.md"), Some(EARLIER_BLOB)).await;
+    sqlx::query("UPDATE publish_records SET category_key = 'ml' WHERE id = ?")
+        .bind(other)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ml = || rss_ai_news_runtime::PublishFreezeOptions {
+        category_key: "ml".to_string(),
+        ..settle_freeze_opts()
+    };
+    let target = SettleTarget {
+        found: vec!["dest/"],
+        failing: Vec::new(),
+        rate_limited: vec!["limited/"],
+        lookups: Mutex::new(Vec::new()),
+    };
+    let target = Arc::new(target);
+    let flow = flow_for(&pool, target.clone(), None, 3, 30);
+
+    flow.freeze(settle_freeze_opts()).await;
+    flow.freeze(ml()).await;
+
+    assert_eq!(target.lookups(), vec!["limited/ai.md".to_string()]);
+    let events = settle_events(&pool).await;
+    let last = events.last().unwrap();
+    assert_eq!(
+        (last["category"].as_str(), last["outcome"].as_str()),
+        (Some("ml"), Some("skipped"))
+    );
+    assert!(
+        last["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("rate limited until")),
+        "{last}"
+    );
+    assert_eq!(
+        settled_row(&pool, other).await.1.as_deref(),
+        Some(UNVERIFIED)
+    );
+
+    flow_for(&pool, target.clone(), None, 3, 30)
+        .freeze(ml())
+        .await;
+    assert_eq!(
+        settled_row(&pool, other).await.0,
+        "published_remote",
+        "the next run"
     );
 }
 
@@ -4721,7 +5149,7 @@ async fn snapshot_sharing_an_article_with_a_quarantined_record_waits() {
 
     assert!(
         rss_ai_news_storage::PublishRecordRepo::new(pool.clone())
-            .settle_absent(quarantined, OffsetDateTime::now_utc())
+            .settle_absent(quarantined, None, OffsetDateTime::now_utc())
             .await
             .unwrap()
     );

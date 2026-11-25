@@ -9,7 +9,7 @@ use tokio::fs;
 use tokio::io::AsyncWriteExt;
 
 use crate::error::PublishError;
-use crate::target::{PublishTarget, PublishedArtifact};
+use crate::target::{PublishTarget, PublishedArtifact, StagedLocalWrite, StagedRename};
 
 #[derive(Debug, Clone)]
 pub struct LocalFsTarget {
@@ -37,6 +37,89 @@ impl PublishTarget for LocalFsTarget {
     }
 
     async fn publish(&self, report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
+        let staged = self.stage(report).await?;
+        commit_temp(&staged.temp, &staged.dest, &staged.dir).await?;
+        Ok(PublishedArtifact {
+            local_path: Some(staged.local_path),
+            commit_sha: None,
+            remote_target: None,
+        })
+    }
+
+    /// R8 D2: the report in a temp file in its destination's directory,
+    /// with the final permissions; the destination is untouched.
+    async fn stage_local(
+        &self,
+        report: &RenderedReport,
+    ) -> Result<Option<StagedLocalWrite>, PublishError> {
+        let staged = self.stage(report).await?;
+        Ok(Some(StagedLocalWrite {
+            temp_path: staged.temp.to_string_lossy().into_owned(),
+            local_path: staged.local_path,
+        }))
+    }
+
+    /// R8 D2: renames `temp_path` (a temp file this target staged) to the
+    /// file name of `local_path` in the temp file's directory — the
+    /// destination's canonical directory — and syncs that directory. A
+    /// failed rename keeps the temp file for the next attempt; a missing
+    /// temp file was renamed already.
+    async fn commit_staged_local(
+        &self,
+        temp_path: &str,
+        local_path: &str,
+    ) -> Result<StagedRename, PublishError> {
+        let temp = Path::new(temp_path);
+        let (Some(dir), Some(file_name)) = (temp.parent(), Path::new(local_path).file_name())
+        else {
+            return Err(PublishError::InvalidPath(local_path.to_string()));
+        };
+        if !temp
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_temp_name)
+        {
+            return Err(PublishError::InvalidPath(format!(
+                "{temp_path}: not a publish temp file"
+            )));
+        }
+        match fs::rename(temp, dir.join(file_name)).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound && !temp.exists() => {
+                return Ok(StagedRename::TempMissing);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        sync_dir(dir).await;
+        Ok(StagedRename::Renamed)
+    }
+
+    async fn discard_staged_local(&self, temp_path: &str) {
+        let temp = Path::new(temp_path);
+        if temp
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_temp_name)
+        {
+            remove_temp(temp).await;
+        }
+    }
+}
+
+/// A report written to a temp file next to its destination.
+struct Staged {
+    temp: PathBuf,
+    dest: PathBuf,
+    dir: PathBuf,
+    /// The destination, spelled as configured (not canonical).
+    local_path: String,
+}
+
+impl LocalFsTarget {
+    /// Validates the path, resolves the destination below the root and
+    /// writes the report to a temp file in the destination's directory with
+    /// the final permissions.
+    async fn stage(&self, report: &RenderedReport) -> Result<Staged, PublishError> {
         let relative = Path::new(&report.relative_path);
         if relative.is_absolute()
             || relative
@@ -78,14 +161,13 @@ impl PublishTarget for LocalFsTarget {
             remove_temp(&temp).await;
             return Err(error.into());
         }
-        commit_temp(&temp, &dest, &dir).await?;
-
         // Reported path keeps the configured (non-canonical) spelling.
-        let absolute = self.base_dir.join(relative);
-        Ok(PublishedArtifact {
-            local_path: Some(absolute.to_string_lossy().into_owned()),
-            commit_sha: None,
-            remote_target: None,
+        let local_path = self.base_dir.join(relative).to_string_lossy().into_owned();
+        Ok(Staged {
+            temp,
+            dest,
+            dir,
+            local_path,
         })
     }
 }
@@ -177,6 +259,11 @@ async fn reject_escaping_symlink(
 const TEMP_NAME_ATTEMPTS: usize = 8;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Whether `name` has the shape [`next_temp_name`] gives.
+fn is_temp_name(name: &str) -> bool {
+    name.starts_with(".rss-ai-news.") && name.ends_with(".tmp")
+}
 
 /// A short hidden temp name, independent of the report's own name (a name
 /// near the volume's 255-byte limit plus a suffix would not fit, R1-P-S8):
@@ -301,18 +388,22 @@ async fn commit_temp(temp: &Path, dest: &Path, dir: &Path) -> Result<(), Publish
         remove_temp(temp).await;
         return Err(error.into());
     }
+    sync_dir(dir).await;
+    Ok(())
+}
+
+/// Fsyncs `dir` so a rename in it survives a crash (Unix; best effort: the
+/// report is already in place, only the rename's durability is at stake).
+async fn sync_dir(dir: &Path) {
     #[cfg(unix)]
     {
         let synced = async { fs::File::open(dir).await?.sync_all().await }.await;
         if let Err(error) = synced {
-            // The report is already in place; only rename durability is at
-            // stake, which is not worth failing the publish over.
             tracing::warn!(dir = %dir.display(), %error, "fsync of publish directory failed");
         }
     }
     #[cfg(not(unix))]
     let _ = dir;
-    Ok(())
 }
 
 async fn remove_temp(temp: &Path) {
@@ -394,6 +485,61 @@ mod tests {
 
         let mode = std::fs::metadata(&temp).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode, 0o600, "{mode:o}");
+    }
+
+    /// R8 D2: a staged write leaves the destination untouched; the rename
+    /// puts it in place, a second rename finds the temp file gone, and a
+    /// file that is not a publish temp file is never renamed or removed.
+    #[tokio::test]
+    async fn staged_write_is_renamed_into_place_only_on_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = LocalFsTarget::new(dir.path().to_path_buf());
+        let report = RenderedReport {
+            publish_record_id: 1,
+            category_key: "ai".to_string(),
+            report_date: "2026-11-25".to_string(),
+            relative_path: "ai/report.md".to_string(),
+            markdown_content: "new report".to_string(),
+        };
+        std::fs::create_dir_all(dir.path().join("ai")).unwrap();
+        let dest = dir.path().join("ai/report.md");
+        std::fs::write(&dest, "old report").unwrap();
+
+        let staged = target.stage_local(&report).await.unwrap().unwrap();
+        assert_eq!(staged.local_path, dest.to_string_lossy());
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "old report");
+        assert_eq!(
+            std::fs::read_to_string(&staged.temp_path).unwrap(),
+            "new report"
+        );
+        assert_eq!(
+            target
+                .commit_staged_local(&staged.temp_path, &staged.local_path)
+                .await
+                .unwrap(),
+            StagedRename::Renamed
+        );
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new report");
+        assert_eq!(
+            target
+                .commit_staged_local(&staged.temp_path, &staged.local_path)
+                .await
+                .unwrap(),
+            StagedRename::TempMissing
+        );
+
+        let foreign = dir.path().join("ai/notes.md");
+        std::fs::write(&foreign, "keep").unwrap();
+        let foreign = foreign.to_string_lossy().into_owned();
+        assert!(
+            target
+                .commit_staged_local(&foreign, &staged.local_path)
+                .await
+                .is_err()
+        );
+        target.discard_staged_local(&foreign).await;
+        assert_eq!(std::fs::read_to_string(&foreign).unwrap(), "keep");
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new report");
     }
 
     #[test]

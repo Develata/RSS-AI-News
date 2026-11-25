@@ -328,6 +328,15 @@ async fn store_local_refuses_a_path_another_category_stored_on_another_date() {
     );
     assert_eq!(refused.local_path, None);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "ai report");
+    let left = std::fs::read_dir(file.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        left,
+        vec!["02.md".to_string()],
+        "R8 D2: the staged file is discarded"
+    );
     let (state, kind, message, local_path, lease): (
         String,
         Option<String>,
@@ -399,40 +408,121 @@ async fn set_category_and_date(pool: &SqlitePool, id: i64, category: &str, date:
         .unwrap();
 }
 
-/// R7 N3: a local target that writes the report, then fails as a process
-/// that died between the file replace and the advance would leave it.
-struct WritesThenFails(LocalFsTarget);
+/// R8 D2: a local target that stages the report (a temp file next to its
+/// path) and then dies, as a process killed before its commit would; with
+/// `fail_renames`, it stages and commits as [`LocalFsTarget`] but that many
+/// renames into place fail first.
+struct Interrupted {
+    inner: LocalFsTarget,
+    die_after_staging: bool,
+    fail_renames: std::sync::atomic::AtomicUsize,
+}
+
+impl Interrupted {
+    fn dies_after_staging(dir: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            inner: LocalFsTarget::new(dir.to_path_buf()),
+            die_after_staging: true,
+            fail_renames: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn fails_renames(dir: &Path, times: usize) -> Arc<Self> {
+        Arc::new(Self {
+            inner: LocalFsTarget::new(dir.to_path_buf()),
+            die_after_staging: false,
+            fail_renames: std::sync::atomic::AtomicUsize::new(times),
+        })
+    }
+}
 
 #[async_trait::async_trait]
-impl rss_ai_news_publish::PublishTarget for WritesThenFails {
+impl rss_ai_news_publish::PublishTarget for Interrupted {
     fn local_path(
         &self,
         report: &rss_ai_news_domain::dto::publish::RenderedReport,
     ) -> Option<String> {
-        self.0.local_path(report)
+        self.inner.local_path(report)
     }
 
     async fn publish(
         &self,
         report: &rss_ai_news_domain::dto::publish::RenderedReport,
     ) -> Result<rss_ai_news_publish::PublishedArtifact, rss_ai_news_publish::PublishError> {
-        rss_ai_news_publish::PublishTarget::publish(&self.0, report).await?;
-        Err(rss_ai_news_publish::PublishError::LocalIoError(
-            std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "injected: died after the replace, before the advance",
-            ),
-        ))
+        rss_ai_news_publish::PublishTarget::publish(&self.inner, report).await
+    }
+
+    async fn stage_local(
+        &self,
+        report: &rss_ai_news_domain::dto::publish::RenderedReport,
+    ) -> Result<Option<rss_ai_news_publish::StagedLocalWrite>, rss_ai_news_publish::PublishError>
+    {
+        let staged = self.inner.stage_local(report).await?;
+        if self.die_after_staging {
+            return Err(rss_ai_news_publish::PublishError::LocalIoError(
+                std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "injected: died after staging, before the commit",
+                ),
+            ));
+        }
+        Ok(staged)
+    }
+
+    async fn commit_staged_local(
+        &self,
+        temp_path: &str,
+        local_path: &str,
+    ) -> Result<rss_ai_news_publish::StagedRename, rss_ai_news_publish::PublishError> {
+        use std::sync::atomic::Ordering;
+        if self
+            .fail_renames
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(rss_ai_news_publish::PublishError::LocalIoError(
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected: rename refused",
+                ),
+            ));
+        }
+        self.inner.commit_staged_local(temp_path, local_path).await
+    }
+
+    async fn discard_staged_local(&self, temp_path: &str) {
+        self.inner.discard_staged_local(temp_path).await
     }
 }
 
-/// R7 N3, the reviewer's sequence: category ai writes `01/02.md` but its
-/// advance never records it (here an injected failure after the replace).
-/// Because the path was reserved before the write, category math on a later
-/// date — `{DD}/{MM}` naming the same file — is still refused and the file
-/// keeps ai's report.
+/// A flow whose publish lease is one second (so a pending rename is the
+/// maintenance's business a second after its commit).
+fn short_lease_flow(
+    pool: SqlitePool,
+    target: Arc<dyn rss_ai_news_publish::PublishTarget>,
+) -> PublishFlow {
+    let mut app = app_config(RetentionPolicy::Always, 1);
+    app.lease.publish_duration_seconds = 1;
+    PublishFlow::new(Arc::new(publish_deps(pool, Arc::new(app), target, None)))
+}
+
+async fn pending_rename(pool: &SqlitePool, id: i64) -> Option<String> {
+    sqlx::query_scalar("SELECT local_pending_rename FROM publish_records WHERE id = ?")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// R8 D2, the reviewer's sequence made impossible: the report is renamed
+/// into place only after its commit, so a store that dies before the commit
+/// leaves no report at the path and the articles unpublished. The path is
+/// then free (nothing of ai's is there): math on a later date — `{DD}/{MM}`
+/// naming the same file — stores it, and ai's retry is refused.
 #[tokio::test]
-async fn a_written_but_unrecorded_local_file_is_still_held_against_another_category() {
+async fn a_store_that_dies_before_its_commit_leaves_no_report_at_the_path() {
     let (_dir, pool) = make_test_pool().await;
     let rendered_at = fixed_time();
     let ai = seed_rendered_publish_record(&pool, None, rendered_at).await;
@@ -440,23 +530,25 @@ async fn a_written_but_unrecorded_local_file_is_still_held_against_another_categ
     set_category_and_date(&pool, ai, "ai", "2026-01-02").await;
     set_category_and_date(&pool, math, "math", "2026-02-01").await;
     let output_dir = tempfile::tempdir().unwrap();
-    let crashing = flow(
-        pool.clone(),
-        Arc::new(WritesThenFails(LocalFsTarget::new(
-            output_dir.path().to_path_buf(),
-        ))),
-    );
     let mut ai_opts = store_opts(rendered_at);
     ai_opts.path_template = Some("{MM}/{DD}.md".to_string());
-    let crashed = crashing.store_local_record(ai, ai_opts).await;
+
+    let crashed = flow(
+        pool.clone(),
+        Interrupted::dies_after_staging(output_dir.path()),
+    )
+    .store_local_record(ai, ai_opts.clone())
+    .await;
+
     assert!(
         matches!(crashed.status, PublishStoreLocalStatus::Failed { .. }),
         "{:?}",
         crashed.status
     );
     let file = output_dir.path().join("01").join("02.md");
-    assert!(file.exists(), "the replace happened");
-    std::fs::write(&file, "ai report").unwrap();
+    assert!(!file.exists(), "no report at the path before a commit");
+    assert_record_state(&pool, ai, "rendered").await;
+    assert_referenced_articles_state(&pool, ai, "ready_for_publish").await;
 
     let flow = flow(
         pool.clone(),
@@ -464,20 +556,112 @@ async fn a_written_but_unrecorded_local_file_is_still_held_against_another_categ
     );
     let mut math_opts = store_opts(rendered_at);
     math_opts.path_template = Some("{DD}/{MM}.md".to_string());
-    let refused = flow.store_local_record(math, math_opts).await;
-
+    let stored = flow.store_local_record(math, math_opts).await;
+    assert_eq!(stored.status, PublishStoreLocalStatus::PublishedLocal);
+    let retried = flow.store_local_record(ai, ai_opts).await;
     assert_eq!(
-        refused.status,
+        retried.status,
         PublishStoreLocalStatus::Failed {
             error_kind: "local_path_conflict".to_string()
         }
     );
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "ai report");
-    // The same record retrying its own path is allowed.
-    let mut retry_opts = store_opts(rendered_at);
-    retry_opts.path_template = Some("{MM}/{DD}.md".to_string());
-    let retried = flow.store_local_record(ai, retry_opts).await;
-    assert_eq!(retried.status, PublishStoreLocalStatus::PublishedLocal);
+    assert_referenced_articles_state(&pool, ai, "ready_for_publish").await;
+}
+
+/// R8 D2, Develata's case: the commit landed (record published, articles
+/// promoted, the pending rename recorded) and the rename failed while an
+/// old report is at the path. The old file stays until the next run's
+/// maintenance renames the committed report into place; the articles are
+/// never selected again in between, so nothing is published twice.
+#[tokio::test]
+async fn a_rename_that_fails_after_the_commit_is_completed_by_the_next_run() {
+    let (_dir, pool) = make_test_pool().await;
+    let rendered_at = fixed_time();
+    let id = seed_rendered_publish_record(&pool, None, rendered_at).await;
+    let output_dir = tempfile::tempdir().unwrap();
+    let mut opts = store_opts(rendered_at);
+    opts.path_template = Some("{category_key}/latest.md".to_string());
+    let file = output_dir.path().join("ai").join("latest.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "old report").unwrap();
+    let target = Interrupted::fails_renames(output_dir.path(), 2);
+    let flow = short_lease_flow(pool.clone(), target.clone());
+
+    let stored = flow.store_local_record(id, opts.clone()).await;
+
+    assert_eq!(stored.status, PublishStoreLocalStatus::PublishedLocal);
+    assert_record_state(&pool, id, "published_local").await;
+    assert_referenced_articles_state(&pool, id, "published").await;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "old report");
+    let temp = pending_rename(&pool, id)
+        .await
+        .expect("the rename is pending");
+    assert!(Path::new(&temp).exists(), "the committed report is kept");
+    let warned: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM run_events WHERE event_kind = 'publish_local_rename_pending'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(warned, 1);
+
+    // The next run, within the lease: the maintenance leaves it to its owner.
+    flow.store_local(opts.clone()).await;
+    assert_eq!(
+        pending_rename(&pool, id).await.as_deref(),
+        Some(temp.as_str())
+    );
+    // After the lease, the next run's maintenance renames it (its first
+    // attempt still fails, the one after succeeds).
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    flow.store_local(opts.clone()).await;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "old report");
+    flow.store_local(opts).await;
+    let report = std::fs::read_to_string(&file).unwrap();
+    assert_ne!(report, "old report");
+    assert!(report.contains("Daily AI"), "{report}");
+    assert_eq!(pending_rename(&pool, id).await, None);
+    assert!(!Path::new(&temp).exists());
+}
+
+/// R8 D2: a pending rename whose path a later store recorded is discarded,
+/// never renamed over the newer report.
+#[tokio::test]
+async fn a_superseded_pending_rename_is_discarded() {
+    let (_dir, pool) = make_test_pool().await;
+    let rendered_at = fixed_time();
+    let older = seed_rendered_publish_record(&pool, None, rendered_at).await;
+    let newer = seed_rendered_publish_record(&pool, None, rendered_at).await;
+    let output_dir = tempfile::tempdir().unwrap();
+    let mut opts = store_opts(rendered_at);
+    opts.path_template = Some("{category_key}/latest.md".to_string());
+    let file = output_dir.path().join("ai").join("latest.md");
+    let failing = short_lease_flow(
+        pool.clone(),
+        Interrupted::fails_renames(output_dir.path(), 1),
+    );
+    assert_eq!(
+        failing.store_local_record(older, opts.clone()).await.status,
+        PublishStoreLocalStatus::PublishedLocal
+    );
+    let temp = pending_rename(&pool, older).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let flow = short_lease_flow(
+        pool.clone(),
+        Arc::new(LocalFsTarget::new(output_dir.path().to_path_buf())),
+    );
+    assert_eq!(
+        flow.store_local_record(newer, opts.clone()).await.status,
+        PublishStoreLocalStatus::PublishedLocal
+    );
+    std::fs::write(&file, "newer report").unwrap();
+
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    flow.store_local(opts).await;
+
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "newer report");
+    assert_eq!(pending_rename(&pool, older).await, None);
+    assert!(!Path::new(&temp).exists(), "discarded");
 }
 
 fn flow(pool: SqlitePool, target: Arc<dyn rss_ai_news_publish::PublishTarget>) -> PublishFlow {

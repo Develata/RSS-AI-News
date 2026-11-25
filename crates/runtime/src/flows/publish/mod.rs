@@ -32,7 +32,10 @@ mod rule_versions;
 mod settle;
 mod store_local;
 
-pub use audit::{AuditConfirm, AuditConfirmation, AuditEvidence, AuditRecord, AuditRefusal};
+pub use audit::{
+    AuditAction, AuditConfirm, AuditConfirmation, AuditEvidence, AuditPlan, AuditRecord,
+    AuditRefusal, AuditRequest, CandidateSighting, PathEvidence, PreparedAudit,
+};
 pub use dto::*;
 pub use paths::{ReportPathSpec, check_report_path_collisions};
 pub use report_date::default_report_date;
@@ -40,6 +43,10 @@ pub use rule_versions::{ForceRenderTrace, PublishRuleVersions, bootstrap_publish
 
 pub struct PublishFlow {
     ctx: Arc<PublishDeps>,
+    /// R8 P9: per target identity, when the settle may look again after a
+    /// rate limit — shared by every category of this flow (one top-level
+    /// run).
+    settle_cooldowns: std::sync::Mutex<std::collections::HashMap<String, time::OffsetDateTime>>,
 }
 
 /// `last_error_kind` of an article held by another active snapshot, shared by
@@ -94,7 +101,10 @@ fn rendered_timestamp(
 
 impl PublishFlow {
     pub fn new(ctx: Arc<PublishDeps>) -> Self {
-        Self { ctx }
+        Self {
+            ctx,
+            settle_cooldowns: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
     }
 
     pub fn build_idempotency_key(
@@ -166,6 +176,8 @@ impl PublishFlow {
             .terminalize_exhausted(self.ctx.retry.publish_max_attempts, now)
             .await;
         emit_maintenance_outcome(emitter, "publish_records", reclaimed, Some(swept)).await;
+        // R8 D2: local stores whose rename was cut off.
+        self.complete_pending_renames(emitter).await;
     }
 
     /// Releases a claimed record after a stage failure, by classification:

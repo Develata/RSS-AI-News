@@ -742,7 +742,7 @@ async fn pre_upgrade_frozen_snapshot_waits_for_its_failed_unknown_owner() {
     );
 
     // Absent: B may send.
-    assert!(records.settle_absent(a, now()).await.unwrap());
+    assert!(records.settle_absent(a, None, now()).await.unwrap());
     assert_eq!(
         repo.find_snapshot_ownership_conflict(b).await.unwrap(),
         None
@@ -755,7 +755,12 @@ async fn pre_upgrade_frozen_snapshot_waits_for_its_failed_unknown_owner() {
         remote_target: Some("github://o/r/main/p.md".to_string()),
         commit_sha: Some("c0ffee".to_string()),
     };
-    assert!(records.settle_found(a, &receipt, now()).await.unwrap());
+    assert!(
+        records
+            .settle_found(a, "ai", &receipt, now())
+            .await
+            .unwrap()
+    );
     assert_eq!(
         repo.find_snapshot_ownership_conflict(b)
             .await
@@ -818,6 +823,7 @@ async fn settle_candidates_are_scoped_by_the_selection_window_and_least_recently
     let plain = frozen_record(&pool, &items, &[article("sc-plain").await]).await;
     let pending = frozen_record(&pool, &items, &[article("sc-pending").await]).await;
     let waiting = frozen_record(&pool, &items, &[article("sc-waiting").await]).await;
+    let dead = frozen_record(&pool, &items, &[article("sc-dead").await]).await;
     age_article(&pool, old_article, 10).await;
     age_article(&pool, mixed_old, 10).await;
     for id in [first, second, old, mixed, legacy, waiting] {
@@ -832,11 +838,26 @@ async fn settle_candidates_are_scoped_by_the_selection_window_and_least_recently
     .await
     .unwrap();
     set_failed(&pool, plain, "github_api_error").await;
+    // A live marked stored_local record: its worker decides, not the settle.
     sqlx::query(
-        "UPDATE publish_records SET state = 'stored_local', \
-         last_error_kind = 'remote_write_unverified', remote_target = 'o/r:main' WHERE id = ?",
+        "UPDATE publish_records SET state = 'stored_local', lease_owner = 'w', lease_expires_at = ?, \
+         last_error_kind = 'remote_write_unverified', remote_target = 'o/r:main', \
+         unverified_write_path = 'p.md', unverified_write_blob_shas = 'a1' WHERE id = ?",
     )
+    .bind(now() + Duration::minutes(5))
     .bind(pending)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // R8 P4: a marked stored_local record whose lease expired (its attempt
+    // died, or no claim will pick it again) is settled like failed-unknown.
+    sqlx::query(
+        "UPDATE publish_records SET state = 'stored_local', lease_owner = 'gone', lease_expires_at = ?, \
+         last_error_kind = 'remote_write_unverified', remote_target = 'o/r:main', \
+         unverified_write_path = 'p.md', unverified_write_blob_shas = 'a1' WHERE id = ?",
+    )
+    .bind(now() - Duration::minutes(5))
+    .bind(dead)
     .execute(&pool)
     .await
     .unwrap();
@@ -848,6 +869,7 @@ async fn settle_candidates_are_scoped_by_the_selection_window_and_least_recently
         (second, whole + Duration::milliseconds(500)),
         (mixed, whole + Duration::seconds(1)),
         (waiting, whole + Duration::seconds(2)),
+        (dead, whole + Duration::seconds(3)),
     ] {
         sqlx::query("UPDATE publish_records SET updated_at = ? WHERE id = ?")
             .bind(at)
@@ -876,7 +898,7 @@ async fn settle_candidates_are_scoped_by_the_selection_window_and_least_recently
     };
     assert_eq!(
         list(scope("ai", "o/r:main"), 10).await,
-        vec![first, second, mixed],
+        vec![first, second, mixed, dead],
         "in window (one article suffices), fair order; not the old, legacy, plain, \
          live or waiting record"
     );
@@ -889,7 +911,7 @@ async fn settle_candidates_are_scoped_by_the_selection_window_and_least_recently
     };
     assert_eq!(
         list(wide, 10).await,
-        vec![first, second, mixed, old],
+        vec![first, second, mixed, dead, old],
         "the old record joins once the window covers its article"
     );
     let later = rss_ai_news_storage::SettleScope {
@@ -908,7 +930,7 @@ async fn settle_candidates_are_scoped_by_the_selection_window_and_least_recently
     assert_eq!(candidate.unverified_candidates(), vec!["a1"]);
     assert_eq!(
         ids(records
-            .list_settle_legacy(&scope("ai", "o/r:main"), 10)
+            .list_settle_legacy(&scope("ai", "o/r:main"), 0, 10)
             .await
             .unwrap()),
         vec![legacy]
@@ -922,7 +944,32 @@ async fn settle_candidates_are_scoped_by_the_selection_window_and_least_recently
     );
     assert_eq!(
         list(scope("ai", "o/r:main"), 10).await,
-        vec![second, mixed, first]
+        vec![second, mixed, dead, first]
+    );
+    // R8 P9: a plain touch never shortens a wait another run persisted.
+    assert!(
+        records
+            .touch_settle_attempt(waiting, now(), None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !list(scope("ai", "o/r:main"), 10).await.contains(&waiting),
+        "the wait is kept"
+    );
+    assert!(
+        records
+            .touch_settle_attempt(waiting, now(), Some(now() + Duration::minutes(1)))
+            .await
+            .unwrap()
+    );
+    let shorter = rss_ai_news_storage::SettleScope {
+        now: now() + Duration::minutes(30),
+        ..scope("ai", "o/r:main")
+    };
+    assert!(
+        !list(shorter, 10).await.contains(&waiting),
+        "an earlier reset does not move the wait forward"
     );
     for id in [plain, pending] {
         assert!(
@@ -961,7 +1008,23 @@ async fn settle_found_and_absent_are_guarded_by_failed_unknown() {
         commit_sha: Some("c0ffee".to_string()),
     };
     let at = now();
-    assert!(records.settle_found(found, &receipt, at).await.unwrap());
+    assert!(
+        !records
+            .settle_found(found, "ml", &receipt, at)
+            .await
+            .unwrap(),
+        "R8 P6: another category's settle writes nothing"
+    );
+    assert_eq!(
+        records.find_by_id(found).await.unwrap().unwrap().state,
+        "failed"
+    );
+    assert!(
+        records
+            .settle_found(found, "ai", &receipt, at)
+            .await
+            .unwrap()
+    );
     let record = records.find_by_id(found).await.unwrap().unwrap();
     assert_eq!(record.state, "published_remote");
     assert_eq!(
@@ -997,8 +1060,13 @@ async fn settle_found_and_absent_are_guarded_by_failed_unknown() {
         ("published".to_string(), taken_at),
         "already published elsewhere: skipped"
     );
-    assert!(!records.settle_found(found, &receipt, at).await.unwrap());
-    assert!(!records.settle_absent(found, at).await.unwrap());
+    assert!(
+        !records
+            .settle_found(found, "ai", &receipt, at)
+            .await
+            .unwrap()
+    );
+    assert!(!records.settle_absent(found, None, at).await.unwrap());
 
     let released = seed_article(&pool, "settle-released", "ready_for_publish").await;
     let absent = frozen_record(&pool, &items, &[released]).await;
@@ -1007,7 +1075,12 @@ async fn settle_found_and_absent_are_guarded_by_failed_unknown() {
         ai_off_candidates(&items).await.is_empty(),
         "held while unknown"
     );
-    assert!(records.settle_absent(absent, at).await.unwrap());
+    assert!(
+        !records.settle_absent(absent, Some("ml"), at).await.unwrap(),
+        "R8 P6: refused for another category"
+    );
+    assert!(ai_off_candidates(&items).await.is_empty(), "still held");
+    assert!(records.settle_absent(absent, Some("ai"), at).await.unwrap());
     let row: (String, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
         "SELECT state, last_error_kind, unverified_write_path, unverified_write_blob_shas \
          FROM publish_records WHERE id = ?",
@@ -1027,8 +1100,13 @@ async fn settle_found_and_absent_are_guarded_by_failed_unknown() {
     );
     assert_eq!(ai_off_candidates(&items).await, vec![released]);
     assert_eq!(article(released).await.0, "ready_for_publish");
-    assert!(!records.settle_found(absent, &receipt, at).await.unwrap());
-    assert!(!records.settle_absent(absent, at).await.unwrap());
+    assert!(
+        !records
+            .settle_found(absent, "ai", &receipt, at)
+            .await
+            .unwrap()
+    );
+    assert!(!records.settle_absent(absent, None, at).await.unwrap());
     assert!(
         !records
             .touch_settle_attempt(absent, at, None)
@@ -1036,28 +1114,89 @@ async fn settle_found_and_absent_are_guarded_by_failed_unknown() {
             .unwrap()
     );
 
-    // Neither a plain failure nor a live marked record is failed-unknown.
+    // Neither a plain failure nor a marked record with a live lease is an
+    // unsettled write.
     let plain = frozen_record(&pool, &items, &[]).await;
     set_failed(&pool, plain, "github_api_error").await;
     let live = frozen_record(&pool, &items, &[]).await;
     sqlx::query(
-        "UPDATE publish_records SET state = 'stored_local', \
+        "UPDATE publish_records SET state = 'stored_local', lease_owner = 'w', lease_expires_at = ?, \
          last_error_kind = 'remote_write_unverified' WHERE id = ?",
     )
+    .bind(now() + Duration::minutes(5))
     .bind(live)
     .execute(&pool)
     .await
     .unwrap();
     for id in [plain, live] {
         assert!(
-            !records.settle_found(id, &receipt, at).await.unwrap(),
+            !records.settle_found(id, "ai", &receipt, at).await.unwrap(),
             "{id}"
         );
-        assert!(!records.settle_absent(id, at).await.unwrap(), "{id}");
+        assert!(!records.settle_absent(id, None, at).await.unwrap(), "{id}");
+        assert!(
+            !records.touch_settle_attempt(id, at, None).await.unwrap(),
+            "{id}"
+        );
     }
     assert_eq!(
         records.find_by_id(plain).await.unwrap().unwrap().state,
         "failed"
+    );
+    assert_eq!(
+        records
+            .find_by_id(live)
+            .await
+            .unwrap()
+            .unwrap()
+            .lease_owner
+            .as_deref(),
+        Some("w")
+    );
+
+    // R8 P4: once the lease expired, a marked stored_local record is found
+    // (published, lease cleared) — or ruled absent by an operator, which is
+    // terminal (failed, never sent again).
+    let dead_article = seed_article(&pool, "settle-dead", "ready_for_publish").await;
+    let dead = frozen_record(&pool, &items, &[dead_article]).await;
+    let ruled_out = frozen_record(&pool, &items, &[]).await;
+    for id in [dead, ruled_out] {
+        sqlx::query(
+            "UPDATE publish_records SET state = 'stored_local', lease_owner = 'gone', \
+             lease_expires_at = ?, last_error_kind = 'remote_write_unverified', \
+             unverified_write_path = 'p.md', unverified_write_blob_shas = 'a1' WHERE id = ?",
+        )
+        .bind(now() - Duration::seconds(1))
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    assert!(
+        records
+            .settle_found(dead, "ai", &receipt, at)
+            .await
+            .unwrap()
+    );
+    let record = records.find_by_id(dead).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            record.state.as_str(),
+            record.lease_owner,
+            record.lease_expires_at
+        ),
+        ("published_remote", None, None)
+    );
+    assert_eq!(article(dead_article).await.0, "published");
+    assert!(records.settle_absent(ruled_out, None, at).await.unwrap());
+    let record = records.find_by_id(ruled_out).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            record.state.as_str(),
+            record.last_error_kind.as_deref(),
+            record.lease_owner
+        ),
+        ("failed", Some("remote_write_absent"), None)
     );
 }
 
@@ -1137,7 +1276,7 @@ async fn settle_skipped_lists_failed_unknown_records_of_other_destinations() {
 async fn operator_confirmation_rechecks_the_destination_holder() {
     use rss_ai_news_storage::{
         AuthorizeOutcome, ConfirmFoundOutcome, PublishAdvanceExtras, PublishRecordRepo,
-        PublishRecordRepository, WriteAuthorization,
+        PublishRecordRepository, SettleConfirmation, WriteAuthorization,
     };
     let (_dir, pool) = make_test_pool().await;
     let items = PublishItemRepo::new(pool.clone());
@@ -1169,6 +1308,23 @@ async fn operator_confirmation_rechecks_the_destination_holder() {
         remote_target: Some(receipt_target.to_string()),
         commit_sha: Some("c0ffee".to_string()),
     };
+    let confirm = |category: Option<&'static str>| {
+        let records = records.clone();
+        let receipt = receipt.clone();
+        async move {
+            records
+                .confirm_settle_found(&SettleConfirmation {
+                    id: legacy,
+                    category_key: category,
+                    destination,
+                    receipt: &receipt,
+                    note: Some("confirmed by publish-audit"),
+                    now: now(),
+                })
+                .await
+                .unwrap()
+        }
+    };
     let state_of = |id: i64| {
         let records = records.clone();
         async move { records.find_by_id(id).await.unwrap().unwrap().state }
@@ -1186,10 +1342,7 @@ async fn operator_confirmation_rechecks_the_destination_holder() {
     ] {
         sqlx::query(setup).bind(other).execute(&pool).await.unwrap();
         assert_eq!(
-            records
-                .confirm_settle_found(legacy, &destination, &receipt, now())
-                .await
-                .unwrap(),
+            confirm(None).await,
             ConfirmFoundOutcome::HeldBy { holder_id: other }
         );
         assert_eq!(state_of(legacy).await, "failed", "nothing written");
@@ -1203,14 +1356,19 @@ async fn operator_confirmation_rechecks_the_destination_holder() {
         .await
         .unwrap();
     assert_eq!(
-        records
-            .confirm_settle_found(legacy, &destination, &receipt, now())
-            .await
-            .unwrap(),
-        ConfirmFoundOutcome::Settled
+        confirm(Some("ml")).await,
+        ConfirmFoundOutcome::NotFailedUnknown,
+        "R8 P6: the final guard checks the category"
     );
+    assert_eq!(state_of(legacy).await, "failed", "nothing written");
+    assert_eq!(confirm(Some("ai")).await, ConfirmFoundOutcome::Settled);
     let record = records.find_by_id(legacy).await.unwrap().unwrap();
     assert_eq!(record.state, "published_remote");
+    assert_eq!(
+        record.last_error.as_deref(),
+        Some("confirmed by publish-audit"),
+        "R8 P5: the note is kept"
+    );
     assert_eq!(record.remote_target.as_deref(), Some(receipt_target));
     assert_eq!(record.commit_sha.as_deref(), Some("c0ffee"));
     let article_state: String = sqlx::query_scalar("SELECT state FROM articles WHERE id = ?")
@@ -1219,13 +1377,7 @@ async fn operator_confirmation_rechecks_the_destination_holder() {
         .await
         .unwrap();
     assert_eq!(article_state, "published");
-    assert_eq!(
-        records
-            .confirm_settle_found(legacy, &destination, &receipt, now())
-            .await
-            .unwrap(),
-        ConfirmFoundOutcome::NotFailedUnknown
-    );
+    assert_eq!(confirm(None).await, ConfirmFoundOutcome::NotFailedUnknown);
 
     // The settled record now holds the destination against another
     // category's send authorisation.
@@ -1271,8 +1423,26 @@ async fn failed_unknown_records_are_listed_for_the_audit() {
     let legacy = frozen_record(&pool, &items, &[]).await;
     let plain = frozen_record(&pool, &items, &[]).await;
     let other_category = frozen_record(&pool, &items, &[]).await;
+    let dead = frozen_record(&pool, &items, &[]).await;
+    let live = frozen_record(&pool, &items, &[]).await;
     for id in [recorded, legacy, other_category] {
         set_failed(&pool, id, "remote_write_unverified").await;
+    }
+    // R8 P4: a marked stored_local record is listed once its lease expired.
+    for (id, expires) in [
+        (dead, now() - Duration::minutes(1)),
+        (live, now() + Duration::minutes(5)),
+    ] {
+        sqlx::query(
+            "UPDATE publish_records SET state = 'stored_local', lease_owner = 'w', \
+             lease_expires_at = ?, last_error_kind = 'remote_write_unverified', \
+             unverified_write_path = 'p.md', unverified_write_blob_shas = 'a1' WHERE id = ?",
+        )
+        .bind(expires)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
     }
     set_failed(&pool, plain, "github_api_error").await;
     sqlx::query(
@@ -1288,15 +1458,19 @@ async fn failed_unknown_records_are_listed_for_the_audit() {
         .execute(&pool)
         .await
         .unwrap();
-    let all = records.list_failed_unknown(None).await.unwrap();
+    let all = records.list_failed_unknown(None, now()).await.unwrap();
     assert_eq!(
         all.iter().map(|record| record.id).collect::<Vec<_>>(),
-        vec![recorded, legacy, other_category]
+        vec![recorded, legacy, other_category, dead]
     );
-    let ai = records.list_failed_unknown(Some("ai")).await.unwrap();
+    assert!(all[3].is_stored_local() && !all[0].is_stored_local());
+    let ai = records
+        .list_failed_unknown(Some("ai"), now())
+        .await
+        .unwrap();
     assert_eq!(
         ai.iter().map(|record| record.id).collect::<Vec<_>>(),
-        vec![recorded, legacy]
+        vec![recorded, legacy, dead]
     );
     assert!(!ai[0].is_legacy());
     assert_eq!(ai[0].unverified_write_path.as_deref(), Some("p.md"));
@@ -1305,4 +1479,57 @@ async fn failed_unknown_records_are_listed_for_the_audit() {
     assert_eq!(ai[1].last_error.as_deref(), Some("quarantined at upgrade"));
     assert_eq!(ai[1].remote_target.as_deref(), Some("o/r:main"));
     assert_eq!(ai[1].report_date, "2026-04-28");
+}
+
+/// R8 P10: the legacy report pages by id, so every in-scope legacy record
+/// is reported however many there are, and counts what a capped report
+/// left out.
+#[tokio::test]
+async fn legacy_records_page_by_id_and_count_the_rest() {
+    use rss_ai_news_storage::{PublishRecordRepo, PublishRecordRepository};
+    let (_dir, pool) = make_test_pool().await;
+    let items = PublishItemRepo::new(pool.clone());
+    let records = PublishRecordRepo::new(pool.clone());
+    let mut legacy = Vec::new();
+    for key in ["lg-1", "lg-2", "lg-3"] {
+        let article = seed_article(&pool, key, "ready_for_publish").await;
+        let id = frozen_record(&pool, &items, &[article]).await;
+        set_failed(&pool, id, "remote_write_unverified").await;
+        sqlx::query(
+            "UPDATE publish_records SET unverified_write_path = NULL, \
+             unverified_write_blob_shas = NULL WHERE id = ?",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        legacy.push(id);
+    }
+    let page = |after: i64| {
+        let records = records.clone();
+        async move {
+            records
+                .list_settle_legacy(&scope("ai", "o/r:main"), after, 2)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(page(0).await, legacy[..2].to_vec());
+    assert_eq!(page(legacy[1]).await, legacy[2..].to_vec());
+    assert_eq!(page(legacy[2]).await, Vec::<i64>::new());
+    let count = |after: i64| {
+        let records = records.clone();
+        async move {
+            records
+                .count_settle_legacy(&scope("ai", "o/r:main"), after)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(count(0).await, 3);
+    assert_eq!(count(legacy[1]).await, 1);
+    assert_eq!(count(legacy[2]).await, 0);
 }

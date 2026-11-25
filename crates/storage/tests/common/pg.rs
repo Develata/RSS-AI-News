@@ -129,6 +129,18 @@ impl PgTestContext {
             .expect("build per-test read-only pg pool")
     }
 
+    /// A second business pool on the same schema whose connections start
+    /// with the server setting `name = value` (e.g. `synchronous_commit` =
+    /// `off`, R8 P7): what a role or session default would give them.
+    pub async fn storage_pool_with_setting(&self, name: &str, value: &str) -> StoragePool {
+        let url = format!("{}%20-c%20{name}%3D{value}", self.database_url);
+        StoragePool::Postgres(
+            build_pg_pool(&url, 2)
+                .await
+                .expect("build per-test pg pool with a setting"),
+        )
+    }
+
     /// 拿底层 `PgPool` 引用（断言 variant）；用于需要直接执行原生 SQL 的测试。
     pub fn pg_pool(&self) -> &PgPool {
         match &self.pool {

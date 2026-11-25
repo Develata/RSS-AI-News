@@ -663,7 +663,15 @@ async fn sqlite_authorize_checks_ownership_then_appends_deduplicated_capped_cand
     assert_eq!(
         authorized_at(&pool, id).await,
         Some(now()),
-        "R7 N2: the authorisation time"
+        "the authorisation time"
+    );
+    repo.authorize_remote_write("w1", &one("a2"), now() + Duration::minutes(5))
+        .await
+        .unwrap();
+    assert_eq!(
+        authorized_at(&pool, id).await,
+        Some(now()),
+        "R8 D1: the first authorisation of the current set, not the latest"
     );
     authorize(one("a2"), "w1").await.unwrap();
     assert_eq!(
@@ -826,7 +834,7 @@ async fn sqlite_authorize_is_held_by_another_categorys_destination() {
     let path = "报告/AI/É.md";
     let receipt = receipt(path);
     let mut round = 0;
-    let cases: [HolderCase; 10] = [
+    let cases: [HolderCase; 12] = [
         (
             "published_remote",
             "mine",
@@ -834,7 +842,25 @@ async fn sqlite_authorize_is_held_by_another_categorys_destination() {
             None,
             None,
             false,
-            "same category",
+            "same category published: a republish replaces it",
+        ),
+        (
+            "stored_local",
+            "mine",
+            "O/R:main",
+            Some(MARK),
+            Some(path),
+            true,
+            "R8 P1: the same category's unsettled write",
+        ),
+        (
+            "failed",
+            "mine",
+            "o/r:main",
+            Some(MARK),
+            Some(path),
+            true,
+            "R8 P1: the same category's failed-unknown write",
         ),
         (
             "stored_local",
@@ -1120,13 +1146,16 @@ async fn sqlite_releases_apply_the_candidate_update_and_the_final_kind_rule() {
     async fn arm(repo: &PublishRecordRepo, id: i64, owner: &str, receipt: &str, blobs: &[&str]) {
         claim_stored(repo, id, owner).await;
         for blob in blobs {
-            repo.authorize_remote_write(
-                owner,
-                &[member(id, "ai", receipt, "reports/ai.md", blob)],
-                now(),
-            )
-            .await
-            .unwrap();
+            assert_eq!(
+                repo.authorize_remote_write(
+                    owner,
+                    &[member(id, "ai", receipt, "reports/ai.md", blob)],
+                    now(),
+                )
+                .await
+                .unwrap(),
+                rss_ai_news_storage::AuthorizeOutcome::Authorized
+            );
         }
     }
     let defer = |owner: String, update: UnverifiedWriteUpdate<'static>| {
@@ -1348,6 +1377,17 @@ async fn sqlite_releases_apply_the_candidate_update_and_the_final_kind_rule() {
         let (state, kind, _, row_path, candidates) = candidate_row(&pool, record).await;
         assert_eq!(state, "failed", "{key}");
         assert_eq!((kind, row_path, candidates), expected, "{key}");
+        // A failed-unknown record holds the path against every other
+        // record (R8 P1): settle it before the next one is armed there.
+        sqlx::query(
+            "UPDATE publish_records SET last_error_kind = 'remote_write_absent', \
+             unverified_write_path = NULL, unverified_write_blob_shas = NULL \
+             WHERE id = ? AND last_error_kind = 'remote_write_unverified'",
+        )
+        .bind(record)
+        .execute(&pool)
+        .await
+        .unwrap();
     }
 
     // The exhaustion sweep keeps the set and with it the mark.
@@ -1503,144 +1543,4 @@ async fn sqlite_deferred_retry_keeps_state_refunds_the_claim_and_persists_the_wa
             .await
             .unwrap();
     assert_eq!(wait, None, "None clears the wait");
-}
-
-/// `local_path` of `id`.
-async fn local_path_of(pool: &SqlitePool, id: i64) -> Option<String> {
-    sqlx::query_scalar("SELECT local_path FROM publish_records WHERE id = ?")
-        .bind(id)
-        .fetch_one(pool)
-        .await
-        .unwrap()
-}
-
-/// B2 / R7 N3: reserving a local path checks the holders — the lowest-id
-/// record of another category whose `local_path` (stored or reserved) is
-/// that exact spelling, in any state — and, with none, records the path on
-/// the asking record, guarded by its owner and `rendered`. A held or lost
-/// reservation writes nothing; a reserved path holds it for the others.
-#[tokio::test]
-async fn sqlite_reserve_local_path_checks_other_categories_then_reserves() {
-    use rss_ai_news_storage::{LocalPathHolder, LocalPathReservation, PublishState};
-    let (_dir, pool) = make_test_pool().await;
-    let repo = PublishRecordRepo::new(pool.clone());
-    let path = "/out/01/02.md";
-    let mut ids = Vec::new();
-    for (key, category, state, local_path) in [
-        ("lp-1", "ai", "published_local", Some(path)),
-        ("lp-2", "math", "failed", Some(path)),
-        ("lp-3", "news", "stored_local", None),
-    ] {
-        let id = seed_record(&pool, key, state, 0, None).await;
-        sqlx::query("UPDATE publish_records SET category_key = ?, local_path = ? WHERE id = ?")
-            .bind(category)
-            .bind(local_path)
-            .bind(id)
-            .execute(&pool)
-            .await
-            .unwrap();
-        ids.push(id);
-    }
-    // A `rendered` record of `category`, claimed by `owner`.
-    let rendered = |key: String, category: &'static str, owner: String| {
-        let (pool, repo) = (pool.clone(), repo.clone());
-        async move {
-            let id = seed_record(&pool, &key, "rendered", 0, None).await;
-            sqlx::query("UPDATE publish_records SET category_key = ? WHERE id = ?")
-                .bind(category)
-                .bind(id)
-                .execute(&pool)
-                .await
-                .unwrap();
-            let claimed = repo
-                .claim_publish_by_ids(&claim_at(now(), &owner), PublishState::Rendered, &[id])
-                .await
-                .unwrap();
-            assert_eq!(claimed.len(), 1);
-            id
-        }
-    };
-    let held = |id: i64, category: &str| {
-        LocalPathReservation::HeldBy(LocalPathHolder {
-            id,
-            category_key: category.to_string(),
-        })
-    };
-    let mut reserved = Vec::new();
-    for (round, (category, local_path, expected, why)) in [
-        ("news", path, held(ids[0], "ai"), "lowest id of the others"),
-        ("ai", path, held(ids[1], "math"), "own category skipped"),
-        ("math", path, held(ids[0], "ai"), "any state holds"),
-        (
-            "news",
-            "/out/./01/02.md",
-            LocalPathReservation::Reserved,
-            "compared as stored",
-        ),
-        (
-            "news",
-            "/out/01/03.md",
-            LocalPathReservation::Reserved,
-            "other path",
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let owner = format!("lp-w{round}");
-        let me = rendered(format!("lp-me-{round}"), category, owner.clone()).await;
-        let is_reserved = expected == LocalPathReservation::Reserved;
-        assert_eq!(
-            repo.reserve_local_path(me, &owner, category, local_path, now())
-                .await
-                .unwrap(),
-            expected,
-            "{why}"
-        );
-        assert_eq!(
-            local_path_of(&pool, me).await.as_deref(),
-            is_reserved.then_some(local_path),
-            "{why}: the path is written only when reserved"
-        );
-        if is_reserved {
-            reserved.push((me, owner));
-        }
-    }
-    let (news_record, news_owner) = reserved.pop().unwrap();
-
-    // The reservation holds the path for another category (R7 N3).
-    let ai = rendered("lp-ai".to_string(), "ai", "lp-wai".to_string()).await;
-    assert_eq!(
-        repo.reserve_local_path(ai, "lp-wai", "ai", "/out/01/03.md", now())
-            .await
-            .unwrap(),
-        held(news_record, "news")
-    );
-    // The same record may reserve its path again (a retry).
-    assert_eq!(
-        repo.reserve_local_path(news_record, &news_owner, "news", "/out/01/03.md", now())
-            .await
-            .unwrap(),
-        LocalPathReservation::Reserved
-    );
-    // Another owner, or a record no longer `rendered`: lost, nothing written.
-    let other = rendered("lp-other".to_string(), "ai", "lp-wo".to_string()).await;
-    assert_eq!(
-        repo.reserve_local_path(other, "someone-else", "ai", "/out/09.md", now())
-            .await
-            .unwrap(),
-        LocalPathReservation::LeaseLost
-    );
-    sqlx::query("UPDATE publish_records SET state = 'stored_local' WHERE id = ?")
-        .bind(other)
-        .execute(&pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        repo.reserve_local_path(other, "lp-wo", "ai", "/out/09.md", now())
-            .await
-            .unwrap(),
-        LocalPathReservation::LeaseLost
-    );
-    assert_eq!(local_path_of(&pool, other).await, None);
 }

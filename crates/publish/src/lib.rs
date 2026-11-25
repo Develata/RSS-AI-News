@@ -11,6 +11,6 @@ pub use error::{GitHubRequestContext, PublishError, REMOTE_WRITE_UNVERIFIED_KIND
 pub use github::{GitHubTarget, GitHubTargetConfig};
 pub use local::LocalFsTarget;
 pub use target::{
-    PublishTarget, PublishedArtifact, PublishedBatchArtifact, RemoteCommit, RemotePathState,
-    WriteGuard,
+    PathHistory, PublishTarget, PublishedArtifact, PublishedBatchArtifact, RemoteCommit,
+    RemoteEntry, RemotePathState, StagedLocalWrite, StagedRename, WriteGuard,
 };
