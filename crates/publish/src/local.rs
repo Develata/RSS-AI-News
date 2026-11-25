@@ -146,7 +146,7 @@ impl LocalFsTarget {
 
         // The output root itself is operator-configured and may be a symlink;
         // everything below it must stay inside its canonical location.
-        fs::create_dir_all(&self.base_dir).await?;
+        create_dir_all_synced(&self.base_dir).await?;
         let root = fs::canonicalize(&self.base_dir).await?;
         let parent = relative.parent().unwrap_or(Path::new(""));
         let dir = resolve_dir_under_root(&root, parent, &report.relative_path).await?;
@@ -456,6 +456,36 @@ async fn commit_temp(temp: &Path, dest: &Path, dir: &Path) -> Result<(), Publish
     sync_dir(dir).await
 }
 
+/// R9 Q5: `fs::create_dir_all(dir)`, then each directory it created is
+/// synced into its parent (outermost first), so the output root created on
+/// a first run survives a crash after the commit too.
+async fn create_dir_all_synced(dir: &Path) -> Result<(), PublishError> {
+    let mut missing = Vec::new();
+    let mut current = dir;
+    loop {
+        match fs::symlink_metadata(current).await {
+            Ok(_) => break,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                missing.push(current.to_path_buf());
+                match current.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => current = parent,
+                    _ => break,
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    fs::create_dir_all(dir).await?;
+    for created in missing.iter().rev() {
+        let parent = created
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        sync_dir(parent).await?;
+    }
+    Ok(())
+}
+
 /// Fsyncs `dir` so an entry created or renamed in it survives a crash
 /// (Unix). R9 Q5: a failure is returned, never only logged. A no-op off
 /// Unix, where directories cannot be opened for syncing.
@@ -679,6 +709,25 @@ mod tests {
             .await;
 
         set_mode(&sub, 0o700);
+        assert!(staged.is_err(), "{staged:?}");
+    }
+
+    /// R9 Q5: an output root created for the report is synced into its
+    /// parent too; a parent that cannot be synced fails the stage.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_output_root_created_for_the_report_is_synced_into_its_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("data");
+        std::fs::create_dir(&parent).unwrap();
+        if !make_unsyncable(&parent) {
+            return;
+        }
+        let target = LocalFsTarget::new(parent.join("output"));
+
+        let staged = target.stage_local(&report_at("ai/report.md", "new")).await;
+
+        set_mode(&parent, 0o700);
         assert!(staged.is_err(), "{staged:?}");
     }
 

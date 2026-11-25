@@ -844,6 +844,7 @@ async fn a_path_that_is_not_canonical_is_refused_before_any_read() {
     }
     assert!(server.received_requests().await.unwrap().is_empty());
     assert_eq!(target(&server).remote_path("tech/./2026-04-29.md"), None);
+    assert_eq!(target(&server).remote_path("tech//2026-04-29.md"), None);
     assert_eq!(
         target(&server).remote_path("tech/2026-04-29.md").as_deref(),
         Some("reports/tech/2026-04-29.md")

@@ -469,3 +469,61 @@ pub async fn run_with_writer(
         AuditConfirm::Refused { record, refusal } => refused(record, refusal.describe(), pretty),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use rss_ai_news_runtime::{AuditEvidence, PathEvidence};
+
+    use super::*;
+
+    /// R9 Q10 (a): a path that could not be read is `unknown`, never
+    /// `absent`, in JSON and in the pretty text; a failed candidate lookup
+    /// is `candidate_unknown` and "unknown (could not check)", not "no".
+    #[test]
+    fn unread_evidence_is_shown_as_unknown() {
+        let record = AuditRecord {
+            id: 7,
+            category_key: "ai".to_string(),
+            report_date: "2026-04-28".to_string(),
+            state: "failed".to_string(),
+            last_error: None,
+            remote_target: Some("owner/repo:main".to_string()),
+            recorded_path: Some("reports/ai.md".to_string()),
+            candidates: vec!["5bd1e5c0a5e6b0f6d7f3c1aa7c84b25f7e5ef1c2".to_string()],
+            authorized_at: None,
+            current_path: Some("reports/ai.md".to_string()),
+            evidence: AuditEvidence {
+                head_commit: Some("1111111111111111111111111111111111111111".to_string()),
+                paths: vec![PathEvidence {
+                    role: "current",
+                    destination: "owner/repo:main".to_string(),
+                    path: "reports/ai.md".to_string(),
+                    commit: "1111111111111111111111111111111111111111".to_string(),
+                    entry: None,
+                    candidate: None,
+                    history: Vec::new(),
+                    history_truncated: false,
+                    history_since: None,
+                }],
+                candidate_seen: None,
+                candidate_unknown: true,
+                errors: vec!["current path reports/ai.md: unavailable".to_string()],
+            },
+        };
+
+        let entry = AuditEntry::from(record);
+        let json = serde_json::to_value(&entry).unwrap();
+        assert_eq!(json["paths"][0]["entry"], "unknown");
+        assert_eq!(json["candidate_unknown"], true);
+        let mut pretty = Vec::new();
+        render_record(&mut pretty, &entry).unwrap();
+        let pretty = String::from_utf8(pretty).unwrap();
+        assert!(pretty.contains(": unknown (could not check)"), "{pretty}");
+        assert!(
+            pretty.contains("candidate seen: unknown (could not check)"),
+            "{pretty}"
+        );
+        assert!(!pretty.contains("absent"), "{pretty}");
+        assert!(!pretty.contains("candidate seen: no"), "{pretty}");
+    }
+}

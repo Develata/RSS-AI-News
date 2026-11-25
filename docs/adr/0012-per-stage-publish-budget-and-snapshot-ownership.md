@@ -438,9 +438,10 @@ maintenance 随之清标记（`a_missing_report_rebuilt_in_place_clears_its_pend
   `publish_local_file_missing`，需运维 `rebuild-report --publish-id <id> --output <P>`（R9 Q5）；maintenance 不自动重新生成。渲染相关的
   配置（显示名、模板）若在提交之后改过，重建的字节与临时文件名里的 blob id 不同，标记与事件会一直保留，直到同一路径上更晚的存储
   使其 `superseded`（丢弃、清标记）；运维接受时可以手工清空该行的 `local_pending_rename`。
-- **规范的远端路径只在发送时检查**（R9 Q2）：`join_path` 拒绝含空段或 `.` 段的最终路径，而 validate-config 只拒绝 `..`、`\` 与绝对
-  路径；`{CATEGORY_KEY}//{date}.md`、`./{date}.md` 这类模板（或前缀中间的 `//`）通过校验，到远端阶段才以 `invalid_path` 失败（发送之前、
-  授权之前，不写任何东西）。只本地发布不受影响。
+- **规范的远端路径只在发送时检查**（R9 Q2）：`join_path` 拒绝含空段或 `.` 段的最终路径（`render_relative_path` 不做规范化，空段与
+  `.` 段原样到达 `join_path`；`a_path_that_is_not_canonical_is_refused_before_any_read` 覆盖 `//` 与 `/./`），而 validate-config 只拒绝
+  `..`、`\`、绝对路径与盘符（据 `validate_path_template` 的代码，未另加测试）；因此 `{CATEGORY_KEY}//{date}.md`、`./{date}.md` 这类模板
+  （或前缀中间的 `//`）通过校验，到远端阶段才以 `invalid_path` 失败（发送之前、授权之前，不写任何东西）。只本地发布不受影响。
 - **持久提交的范围**（R8 P7）：PostgreSQL 只在发送授权与本地提交两处强制 `synchronous_commit = on`；其余事务在 `off` 下仍可能在服务器
   崩溃时丢失已确认的提交——丢失的 settle 找到 / 终态推进只会让下一次运行再核对一次，不会重复发布。
 - **限流冷却的范围**（R8 P9）：同一次顶层运行内的各分类共享；不同进程之间只靠单调的 `next_attempt_at`（逐行），远端阶段自身的限流
@@ -449,8 +450,9 @@ maintenance 随之清标记（`a_missing_report_rebuilt_in_place_clears_its_pend
 - 公开的 `GitHubTarget::with_client` 接受调用方的 Octocrab：文档要求它不重试（默认 `Simple(3)` 会重发 5xx / 429 与传输失败的请求），
   但 Octocrab 不暴露其重试配置，构造器无法检查；仓库自身只用关闭重试的构造器。
 - 回执串无法区分分支与路径的边界（`release` + `2026/x.md` 与 `release/2026` + `x.md` 同串），R5-5 可能误判占用。
-- 远端路径已规范（R9 Q2）：`join_path` 拒绝含空段、`.`、`..` 的最终路径，手写的 `--path` 同样检查，因此占用比较与回执不再有
-  `news/./day.md` 这类别名；本地路径仍按存储的拼写比较（见下文 B2 一条）。
+- 远端路径已规范（R9 Q2）：`join_path` 拒绝含空段、`.`、`..` 的最终路径，手写的 `--path` 同样检查，因此本版本**新写入**的 P 与
+  回执不再有 `news/./day.md` 这类别名；更早版本存下的回执保留其拼写，与规范拼写在占用比较中仍是不同的键。本地路径仍按存储的拼写
+  比较（见下文 B2 一条）。
 - 0010 与 0011 的 down 只做存在性与配对检查，未像 up 一样钉内容哈希。
 - 非 GitHub 目标的默认 `find_published` 返回 `Ok(None)`，被当作缺失（默认的 `find_remote_blobs` / `head_commit` / `remote_blob_at` /
   `inspect_remote_path` / `path_history` 返回可重试错误，不出结论）。
