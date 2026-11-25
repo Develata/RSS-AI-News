@@ -379,8 +379,14 @@ WHERE target_kind = 'article' AND target_id = ?;
       - `not_taken`：一次至多处理 500 条，本次没轮到：再运行一次；
       - `report_missing`：临时文件已不在，`P` 上也不是提交的那份报告（或不是普通文件）。按下一行的 `hint:`，在同一服务里（同上的
         `docker compose … run`）运行 `rss-ai-news --config-dir /app/configs rebuild-report --publish-id <ID> --output <P>`，再运行
-        `publish-maintenance`；
+        `publish-maintenance`。重建之后仍是 `report_missing`，说明提交之后改过渲染相关的配置（显示名、模板），重建的字节与提交时
+        不同（ADR 0012 §3 B2）：先把配置恢复成提交时的那份再重建；做不到时，确认重建的报告就是这条记录的快照（`rebuild-report`
+        按记录的快照渲染，文章相同），再按 ADR 接受它——写进 handoff，并在升级后的库上手工清掉这一条的标记
+        （`UPDATE publish_records SET local_pending_rename = NULL WHERE id = <ID> AND local_pending_rename = '<temp_path>';`，`temp_path`
+        取自 `--output-format json` 输出的 `pending_renames_left[]`），然后再运行 `publish-maintenance`；
       - `failed`：附错误（权限、磁盘等），排除之后再运行。
+
+      排除不了的 `report_missing` 或 `failed`：停下，不要继续回滚，不要绕过导出的拒绝。
 
       不要手工 `mv` 临时文件：临时文件提交前一直是 0600，手工改名得到的报告别的 uid 读不了，原来的权限也丢了（DR-R10-1）。
    2. 再从升级后的库导出升级以来发布过的记录，以及仍结果未知的记录：记录 id、分类、日期、远端回执
