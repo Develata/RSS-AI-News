@@ -211,12 +211,14 @@ retryable 失败**不**作为独立状态。语义上"暂时失败、稍后再�
 各自最多 `retry.publish_max_attempts` 次 claim（`stage_attempt_count`），阶段推进成功即清零；
 某阶段耗尽才转 `failed`。`attempt_count` 为跨阶段累计值，仅供审计。
 
-**failed-unknown（2026-11-24，R6；2026-11-25 R7，ADR 0012 §3）**：`failed` 且 `last_error_kind = remote_write_unverified` 的
+**failed-unknown（2026-11-24，R6；2026-11-25 R7 / R8，ADR 0012 §3）**：`failed` 且 `last_error_kind = remote_write_unverified` 的
 记录——候选集合非空时的永久失败与预算耗尽，或 migration 0011 隔离的旧行（无记录路径）——报告是否已在远端未知。它在选稿、freeze
-事务内的复查与发送前的归属检查中都持有快照的文章（R7 L4），直到被判定：有记录写入的行由该分类下一次 freeze 之前的 settle 只读判定
-（缺失要过静默期），旧行只由运维 `publish-audit --found` / `--absent` 判定。找到 → `failed → published_remote`（写回执、晋升仍为
-`ready_for_publish` 的文章；这是唯一一条离开 `failed` 的转移，守卫要求行仍是 failed-unknown）；缺失 → 保持 `failed`、kind 改为
-`remote_write_absent`，文章释放。
+事务内的复查与发送前的归属检查中都持有快照的文章（R7 L4），直到被判定：有记录写入的行由该分类下一次 freeze 之前的 settle 只读
+**查找**（HEAD 与该路径自首次授权以来的历史），找到即判定；没有找到的行与旧行只由运维 `publish-audit --found` / `--absent` 判定
+（R8 D1：缺失只由运维判定）。找到 → `failed → published_remote`（写回执、晋升仍为 `ready_for_publish` 的文章；这是唯一一条离开
+`failed` 的转移，守卫要求行仍是 failed-unknown）；运维确认缺失 → 保持 `failed`、kind 改为 `remote_write_absent`，文章释放。
+带恢复标记、lease 已过期的 `stored_local`（R8 P4）同样由 settle 只读查找（找到 → `stored_local → published_remote`）与
+`publish-audit` 处理；`--absent` 使其成为终态 `stored_local → failed`（`remote_write_absent`），从不重新发送。
 
 **退还 claim 的释放**（不是一次发布尝试，两个计数都退、清 lease、保持阶段态，2026-11-22）：远端写入歧义且只读核对未完成
 （`remote_write_unverified`，R3F-B2；远端已有报告、回执落库失败同此，R5-1）与所有限流（`github_rate_limit`，R3F-S12 / R4-4，期限在未来时同时写 `next_attempt_at`）；空快照（`snapshot_empty`）；
