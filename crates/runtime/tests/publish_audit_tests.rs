@@ -910,93 +910,108 @@ async fn a_confirmation_prepared_before_a_new_send_is_refused_as_stale() {
         AuthorizeOutcome, ClaimRequest, PublishRecordRepo, PublishRecordRepository, PublishState,
         UnverifiedWriteUpdate, WriteAuthorization,
     };
-    let (_dir, pool) = make_test_pool().await;
-    let id = dead_stored_local(&pool).await;
-    let server = MockServer::start().await;
-    mount_repo(&server, "owner/repo", "main", HEAD, None, &[(HEAD, &[])]).await;
-    mount_history(&server, "owner/repo", CURRENT_PATH, &[]).await;
-    let flow = flow(&pool, Some(github(&server)));
-    let AuditPlan::Ready(prepared) = flow
-        .audit_prepare(
-            &AuditRequest {
-                id,
-                category_key: Some("ai"),
-                action: AuditAction::Absent,
+    // `--absent` (nothing at P) and `--found` (the candidate at P) alike.
+    for found in [false, true] {
+        let (_dir, pool) = make_test_pool().await;
+        let id = dead_stored_local(&pool).await;
+        let server = MockServer::start().await;
+        let files: &[RepoFile<'_>] = match found {
+            true => &[(CURRENT_PATH, REGULAR, CANDIDATE)],
+            false => &[],
+        };
+        mount_repo(&server, "owner/repo", "main", HEAD, None, &[(HEAD, files)]).await;
+        mount_history(&server, "owner/repo", CURRENT_PATH, &[]).await;
+        let flow = flow(&pool, Some(github(&server)));
+        let action = match found {
+            true => AuditAction::Found {
+                path: None,
+                target: None,
+                commit: None,
             },
-            &HashMap::new(),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("ready");
-    };
+            false => AuditAction::Absent,
+        };
+        let AuditPlan::Ready(prepared) = flow
+            .audit_prepare(
+                &AuditRequest {
+                    id,
+                    category_key: Some("ai"),
+                    action,
+                },
+                &HashMap::new(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("ready ({found})");
+        };
 
-    // Meanwhile a worker claims, is cleared to send the same blob, and its
-    // receipt is lost.
-    let repo = PublishRecordRepo::new(pool.clone());
-    let now = OffsetDateTime::now_utc();
-    let claimed = repo
-        .claim_local_for_remote_publish_by_ids(
-            &ClaimRequest {
-                owner: "w2".to_string(),
-                now,
-                lease_expires_at: now + time::Duration::minutes(5),
-                batch_size: 1,
-                max_attempts: 5,
-            },
-            &[id],
-        )
-        .await
-        .unwrap();
-    assert_eq!(claimed.len(), 1);
-    assert_eq!(
-        repo.authorize_remote_write(
-            "w2",
-            &[WriteAuthorization {
+        // Meanwhile a worker claims, is cleared to send the same blob, and its
+        // receipt is lost.
+        let repo = PublishRecordRepo::new(pool.clone());
+        let now = OffsetDateTime::now_utc();
+        let claimed = repo
+            .claim_local_for_remote_publish_by_ids(
+                &ClaimRequest {
+                    owner: "w2".to_string(),
+                    now,
+                    lease_expires_at: now + time::Duration::minutes(5),
+                    batch_size: 1,
+                    max_attempts: 5,
+                },
+                &[id],
+            )
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(
+            repo.authorize_remote_write(
+                "w2",
+                &[WriteAuthorization {
+                    id,
+                    category_key: "ai",
+                    target_identity: "owner/repo:main",
+                    receipt_target: RECEIPT,
+                    path: CURRENT_PATH,
+                    blob_sha: CANDIDATE,
+                }],
+                now + time::Duration::seconds(1),
+            )
+            .await
+            .unwrap(),
+            AuthorizeOutcome::Authorized
+        );
+        assert!(
+            repo.release_deferred_retry(
                 id,
-                category_key: "ai",
-                target_identity: "owner/repo:main",
-                receipt_target: RECEIPT,
-                path: CURRENT_PATH,
-                blob_sha: CANDIDATE,
-            }],
-            now + time::Duration::seconds(1),
-        )
-        .await
-        .unwrap(),
-        AuthorizeOutcome::Authorized
-    );
-    assert!(
-        repo.release_deferred_retry(
-            id,
-            "w2",
-            PublishState::StoredLocal,
-            "receipt not recorded",
-            MARK,
-            None,
-            UnverifiedWriteUpdate::Keep,
-            now + time::Duration::seconds(2),
-        )
-        .await
-        .unwrap()
-    );
+                "w2",
+                PublishState::StoredLocal,
+                "receipt not recorded",
+                MARK,
+                None,
+                UnverifiedWriteUpdate::Keep,
+                now + time::Duration::seconds(2),
+            )
+            .await
+            .unwrap()
+        );
 
-    let outcome = flow.audit_commit(*prepared).await.unwrap();
+        let outcome = flow.audit_commit(*prepared).await.unwrap();
 
-    assert_eq!(
-        refusal(&outcome),
-        &AuditRefusal::Stale { id },
-        "the decision predates a new send"
-    );
-    assert_eq!(
-        row(&pool, id).await,
-        (
-            "stored_local".to_string(),
-            Some(MARK.to_string()),
-            Some("owner/repo:main".to_string())
-        ),
-        "nothing written"
-    );
+        assert_eq!(
+            refusal(&outcome),
+            &AuditRefusal::Stale { id },
+            "the decision predates a new send ({found})"
+        );
+        assert_eq!(
+            row(&pool, id).await,
+            (
+                "stored_local".to_string(),
+                Some(MARK.to_string()),
+                Some("owner/repo:main".to_string())
+            ),
+            "nothing written ({found})"
+        );
+    }
 }
 
 /// R9 Q2, review B2 = dry run #6: a manual `--path` with an empty segment
@@ -1207,6 +1222,19 @@ async fn found_when_the_recorded_path_was_deleted_at_head_uses_the_history() {
     };
     assert_eq!(confirmation.commit_sha.as_deref(), Some(OLDER));
     assert_eq!(row(&pool, id).await.0, "published_remote");
+    // R9 Q10: the decision keeps its evidence with it.
+    let note = last_error(&pool, id).await.unwrap_or_default();
+    for needle in [
+        "publish-audit",
+        "found",
+        OLDER,
+        HEAD,
+        CURRENT_PATH,
+        CANDIDATE,
+        "row version",
+    ] {
+        assert!(note.contains(needle), "{needle} in {note}");
+    }
 }
 
 /// R9 Q4 (E2): the landed commit is older than the ten history commits read;

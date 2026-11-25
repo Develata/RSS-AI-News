@@ -101,9 +101,9 @@ pub struct LocalPathHolder {
 /// with `local_path` and the receipt in `extras`, and `pending_rename` =
 /// the temp file that holds the report and is renamed to `local_path` after
 /// the commit (`None` = the file is already in place). `now` is sampled
-/// after the claim; the record's `local_stored_at` is `now`, or 1 ms after
-/// the path's latest other store when that is not earlier (R9 Q7: the
-/// order of the commits, which the pending renames' `superseded` follows).
+/// after the claim; the record's `local_stored_at` is max(`now`, the path's
+/// latest other store + 1 ms) (R9 Q7: the order of the commits, which the
+/// pending renames' `superseded` follows).
 #[derive(Debug, Clone)]
 pub struct LocalStoreCommit<'a> {
     pub id: i64,

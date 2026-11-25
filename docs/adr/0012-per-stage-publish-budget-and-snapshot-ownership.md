@@ -335,9 +335,10 @@ R5-6 写回规则、R5-7 原子登记与 R5-9 发送前复核（演变过程见 
    `local_output_dir` 与相对路径的拼接，不规范化），有则回滚；否则以 owner 与 `rendered` 为守卫推进记录（本地发布 → `published_local`
    并晋升文章；远端模式 → `stored_local`），写入 `local_path` 与 `local_pending_rename`（临时文件的路径）。SQLite 先执行推进 UPDATE 取得
    写锁；PostgreSQL 先 `READ COMMITTED`、`SET LOCAL synchronous_commit = on`、取该路径的事务级 advisory lock，两个分类并发提交同一路径
-   因此串行。`local_stored_at` 在这个事务里赋值（R9 Q7，审查 B7）：取提交时刻（claim 之后才取，不是 claim 之前的时刻），若同一路径
-   其它记录最晚的 `local_stored_at` 不早于它，则取那个时刻 + 1 ms（两方言都保留的最粗精度）；读取发生在上述写锁 / advisory lock
-   之下，所以同一路径上 `local_stored_at` 的顺序就是提交的顺序，`superseded` 与 maintenance 的"超过一个 lease"都从提交时刻起算；
+   因此串行。`local_stored_at` 在这个事务里赋值（R9 Q7，审查 B7）：max(提交时刻, 同一路径其它记录最晚的 `local_stored_at` + 1 ms)
+   （提交时刻在 claim 之后才取，不是 claim 之前的时刻；1 ms 是两方言比较时最粗的精度，SQLite 的 `julianday`，所以一毫秒内的两次提交
+   也不会落到同一时刻、退回按 id 判定）；读取发生在上述写锁 / advisory lock 之下，所以同一路径上 `local_stored_at` 的顺序就是提交的
+   顺序，`superseded` 与 maintenance 的"超过一个 lease"都从提交时刻起算；
 3. 提交之后把临时文件改为最终权限（已有文件的权限，否则按目录的默认创建权限）、改名到目标路径、fsync 目录，再清空
    `local_pending_rename`；改名或目录 fsync 失败 → 保留 `local_pending_rename`（R9 Q5）。
 提交之前崩溃：目标路径上没有本次的报告、文章未发布，不会重复（审查 #2 / #3、DR3 #3 的反例因此不再可能）；路径也没有被持有（没有写下
@@ -346,7 +347,8 @@ R5-6 写回规则、R5-7 原子登记与 R5-9 发送前复核（演变过程见 
 报告改名失败。之后每次运行的 maintenance（`run_publish_maintenance`）处理提交已超过一个发布 lease 的待改名记录：临时文件仍在 → 改名
 就位（就是那次提交的内容，不需重渲染）；已有更晚提交的记录登记了同一路径（`superseded`，按提交顺序，R9 Q7）→ 丢弃临时文件、不覆盖
 更新的报告；临时文件已不在 → 目标文件的 git blob id 等于临时文件名里的 id（先前的改名已完成）才 fsync 目录、清标记；否则保留标记、
-报告 `publish_local_file_missing`，以 `rebuild-report --publish-id <id>` 重建之后的下一次 maintenance 清标记（R9 Q5）。每次至多取 500
+报告 `publish_local_file_missing`（R9 Q5）；配置未变时，`rebuild-report --publish-id <id> --output <P>` 写回的就是提交的字节，下一次
+maintenance 随之清标记（`a_missing_report_rebuilt_in_place_clears_its_pending_rename`）。每次至多取 500
 条，单条失败不中断其余（R9 Q8：此前每次 20 条，20 条永久失败会饿死第 21 条）；超过时以一个 `publish_local_rename_pending` 事件报告
 未处理的条数（`not_processed`）。maintenance 在每个阶段入口运行，`publish` / `publish-all` 还在 init 与终态短路之前先运行一次（R9 Q6，
 审查 B6 = dry run #7：当天重跑一条已终态的记录不进入任何阶段，此前因此永远不改名）。
@@ -432,8 +434,13 @@ R5-6 写回规则、R5-7 原子登记与 R5-9 发送前复核（演变过程见 
   改写的历史（force push）不在其中，结果是不出结论（交给运维，运维可用 `--found <ID> --commit <SHA>` 指定该提交，R9 E2），不会误判
   找到。
 - **D2 的临时文件**：提交之前崩溃留下的临时文件（含报告内容、0600 隐藏文件）不自动清理；提交之后的临时文件由 maintenance 改名或丢弃。
-- **D2 的外部删除**：临时文件被外部删除、目标路径上不是提交的内容时，保留待改名标记并每次报告 `publish_local_file_missing`，需运维
-  `rebuild-report --publish-id <id>`（R9 Q5）；maintenance 不自动重新生成。
+- **D2 的外部删除**：临时文件被外部删除、目标路径上不是提交的内容时，保留待改名标记并在每个阶段入口的 maintenance 报告
+  `publish_local_file_missing`，需运维 `rebuild-report --publish-id <id> --output <P>`（R9 Q5）；maintenance 不自动重新生成。渲染相关的
+  配置（显示名、模板）若在提交之后改过，重建的字节与临时文件名里的 blob id 不同，标记与事件会一直保留，直到同一路径上更晚的存储
+  使其 `superseded`（丢弃、清标记）；运维接受时可以手工清空该行的 `local_pending_rename`。
+- **规范的远端路径只在发送时检查**（R9 Q2）：`join_path` 拒绝含空段或 `.` 段的最终路径，而 validate-config 只拒绝 `..`、`\` 与绝对
+  路径；`{CATEGORY_KEY}//{date}.md`、`./{date}.md` 这类模板（或前缀中间的 `//`）通过校验，到远端阶段才以 `invalid_path` 失败（发送之前、
+  授权之前，不写任何东西）。只本地发布不受影响。
 - **持久提交的范围**（R8 P7）：PostgreSQL 只在发送授权与本地提交两处强制 `synchronous_commit = on`；其余事务在 `off` 下仍可能在服务器
   崩溃时丢失已确认的提交——丢失的 settle 找到 / 终态推进只会让下一次运行再核对一次，不会重复发布。
 - **限流冷却的范围**（R8 P9）：同一次顶层运行内的各分类共享；不同进程之间只靠单调的 `next_attempt_at`（逐行），远端阶段自身的限流

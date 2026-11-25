@@ -1175,18 +1175,19 @@ struct FoundSettle<'a> {
     destination: Option<&'a FoldedMember<'a>>,
 }
 
-/// R9 Q7: the commit time of a local store of `local_path` by record `id`:
-/// `now`, or 1 ms after the latest other store of the path when that is not
-/// earlier (the stores of one path are serialised by the caller's lock, so
-/// the commit order is the order of these times; 1 ms is the coarsest
-/// precision either dialect keeps).
+/// R9 Q7: the commit time of a local store of a path: max(`now`, the latest
+/// other store of the path + 1 ms). The stores of one path are serialised
+/// by the caller's lock, so the commit order is the order of these times,
+/// at least 1 ms apart: 1 ms is the coarsest precision either dialect
+/// compares (SQLite's `julianday`), so two commits within one millisecond
+/// still order by commit, never by id.
 fn ordered_commit_time(
     now: OffsetDateTime,
     latest_other: Option<OffsetDateTime>,
 ) -> OffsetDateTime {
     match latest_other {
-        Some(latest) if latest >= now => latest + time::Duration::milliseconds(1),
-        _ => now,
+        Some(latest) => now.max(latest + time::Duration::milliseconds(1)),
+        None => now,
     }
 }
 

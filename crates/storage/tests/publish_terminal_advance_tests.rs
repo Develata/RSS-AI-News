@@ -728,3 +728,67 @@ async fn superseded_follows_the_commit_order_not_the_claim_time() {
     assert_eq!(pending[0].id, a);
     assert!(!pending[0].superseded, "A committed last: {pending:?}");
 }
+
+/// R9 Q7, the same within one millisecond: B (the higher id) commits at T,
+/// then A (the lower id) at T + 0.4 ms. SQLite compares `julianday`
+/// (milliseconds), so equal times would fall back to the id and list A as
+/// superseded; the commit time is at least 1 ms after B's, so A, committed
+/// last, is the newer store. The count matches the listing.
+#[tokio::test]
+async fn superseded_follows_the_commit_order_within_one_millisecond() {
+    use rss_ai_news_storage::{LocalStoreCommit, LocalStoreOutcome};
+    let (_dir, pool) = make_test_pool().await;
+    let repo = PublishRecordRepo::new(pool.clone());
+    let at = now().replace_nanosecond(0).unwrap() - Duration::seconds(5);
+    let (a, a_owner) = rendered_of(&pool, "ai").await;
+    let (b, b_owner) = rendered_of(&pool, "ai").await;
+    assert!(a < b);
+    for (id, owner, pending, at) in [
+        (b, b_owner, None, at),
+        (
+            a,
+            a_owner,
+            Some("/out/.rss-ai-news.a.tmp"),
+            at + Duration::microseconds(400),
+        ),
+    ] {
+        assert_eq!(
+            repo.commit_local_store(&LocalStoreCommit {
+                id,
+                owner: &owner,
+                category_key: "ai",
+                local_path: "/out/latest.md",
+                pending_rename: pending,
+                to: PublishState::PublishedLocal,
+                promote_article_ids: Vec::new(),
+                extras: PublishAdvanceExtras::default(),
+                now: at,
+            })
+            .await
+            .unwrap(),
+            LocalStoreOutcome::Committed
+        );
+    }
+
+    let pending = repo
+        .list_pending_renames(now() + Duration::hours(1), 10)
+        .await
+        .unwrap();
+
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, a);
+    assert!(!pending[0].superseded, "A committed last: {pending:?}");
+    assert_eq!(
+        repo.count_pending_renames(now() + Duration::hours(1))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        repo.count_pending_renames(at - Duration::seconds(1))
+            .await
+            .unwrap(),
+        0,
+        "committed after the cutoff"
+    );
+}

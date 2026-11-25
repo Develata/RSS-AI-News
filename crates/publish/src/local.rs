@@ -621,6 +621,21 @@ mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
+    /// Makes directory `path` impossible to open (so to sync) while entries
+    /// can still be created in it: write and search permission only. `false`
+    /// (mode restored, the caller skips) where that does not hold, e.g. as
+    /// root.
+    #[cfg(unix)]
+    fn make_unsyncable(path: &std::path::Path) -> bool {
+        set_mode(path, 0o300);
+        if std::fs::File::open(path).is_ok() {
+            set_mode(path, 0o700);
+            eprintln!("skipped: {} can still be opened (root?)", path.display());
+            return false;
+        }
+        true
+    }
+
     /// R9 Q5, review B5: the directory of the staged file cannot be synced
     /// (here it cannot be opened: write and search permission only). The
     /// stage fails, so nothing is committed, and no temp file is left.
@@ -630,7 +645,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join("ai");
         std::fs::create_dir(&sub).unwrap();
-        set_mode(&sub, 0o300);
+        if !make_unsyncable(&sub) {
+            return;
+        }
         let target = LocalFsTarget::new(dir.path().to_path_buf());
 
         let staged = target.stage_local(&report_at("ai/report.md", "new")).await;
@@ -652,7 +669,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join("ai");
         std::fs::create_dir(&sub).unwrap();
-        set_mode(&sub, 0o300);
+        if !make_unsyncable(&sub) {
+            return;
+        }
         let target = LocalFsTarget::new(dir.path().to_path_buf());
 
         let staged = target
@@ -676,14 +695,29 @@ mod tests {
             .unwrap()
             .unwrap();
         let sub = dir.path().join("ai");
-        set_mode(&sub, 0o300);
+        if !make_unsyncable(&sub) {
+            return;
+        }
 
         let renamed = target
+            .commit_staged_local(&staged.temp_path, &staged.local_path)
+            .await;
+        // The next attempt finds the report in place: the directory is
+        // synced before that is reported (the caller then clears the mark).
+        let retried = target
             .commit_staged_local(&staged.temp_path, &staged.local_path)
             .await;
 
         set_mode(&sub, 0o700);
         assert!(renamed.is_err(), "{renamed:?}");
+        assert!(retried.is_err(), "{retried:?}");
+        assert_eq!(
+            target
+                .commit_staged_local(&staged.temp_path, &staged.local_path)
+                .await
+                .unwrap(),
+            StagedRename::AlreadyInPlace
+        );
     }
 
     /// R9 Q9: a staged report stays 0600 until its commit (a crash before

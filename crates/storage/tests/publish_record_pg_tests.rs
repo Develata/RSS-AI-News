@@ -3367,5 +3367,79 @@ async fn pg_superseded_follows_the_commit_order_not_the_claim_time() {
             .unwrap(),
         1
     );
+
+    // Within one millisecond: B (the higher id) commits at T, A (the lower
+    // id) at T + 0.4 ms; A's commit time is still at least 1 ms after B's.
+    let mut fresh = Vec::new();
+    for n in 2..4 {
+        let id = repo
+            .create_if_new(&new_record(
+                &format!("idem-co-me-{n}"),
+                "ai",
+                render,
+                policy,
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query(
+            "UPDATE publish_records SET state = 'rendered', lease_owner = 'co', \
+             lease_expires_at = now() + interval '5 minutes' WHERE id = $1",
+        )
+        .bind(id)
+        .execute(ctx.pg_pool())
+        .await
+        .unwrap();
+        fresh.push(id);
+    }
+    let (a, b) = (fresh[0], fresh[1]);
+    let t = at.replace_nanosecond(0).unwrap() - time::Duration::seconds(3);
+    for (id, pending, now) in [
+        (b, None, t),
+        (
+            a,
+            Some("/out/.rss-ai-news.a2.tmp"),
+            t + time::Duration::microseconds(400),
+        ),
+    ] {
+        assert_eq!(
+            repo.commit_local_store(&LocalStoreCommit {
+                id,
+                owner: "co",
+                category_key: "ai",
+                local_path: "/out/co-ms.md",
+                pending_rename: pending,
+                to: PublishState::PublishedLocal,
+                promote_article_ids: Vec::new(),
+                extras: PublishAdvanceExtras::default(),
+                now,
+            })
+            .await
+            .unwrap(),
+            LocalStoreOutcome::Committed
+        );
+    }
+    let stored: Vec<OffsetDateTime> = sqlx::query_scalar(
+        "SELECT local_stored_at FROM publish_records WHERE id IN ($1, $2) ORDER BY id",
+    )
+    .bind(a)
+    .bind(b)
+    .fetch_all(ctx.pg_pool())
+    .await
+    .unwrap();
+    assert!(
+        stored[0] >= stored[1] + time::Duration::milliseconds(1),
+        "{stored:?}"
+    );
+    let pending = repo
+        .list_pending_renames(at + time::Duration::hours(1), 10)
+        .await
+        .unwrap();
+    assert!(
+        pending
+            .iter()
+            .any(|rename| rename.id == a && !rename.superseded),
+        "{pending:?}"
+    );
     ctx.cleanup().await;
 }

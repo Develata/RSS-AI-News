@@ -814,3 +814,52 @@ async fn failing_pending_renames_do_not_starve_the_others() {
     assert_eq!(std::fs::read_to_string(&dest).unwrap(), "good report");
     assert_eq!(pending_rename(&pool, good).await, None);
 }
+
+/// R9 Q8: one pass takes at most 500 pending renames; the rest are counted
+/// in one `publish_local_rename_pending` event (no record named).
+#[tokio::test]
+async fn pending_renames_beyond_one_pass_are_counted() {
+    let (_dir, pool) = make_test_pool().await;
+    let rendered_at = fixed_time();
+    let output_dir = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(output_dir.path()).unwrap();
+    let old = OffsetDateTime::now_utc() - time::Duration::hours(1);
+    for n in 0..502 {
+        let id = seed_rendered_publish_record(&pool, None, rendered_at).await;
+        sqlx::query(
+            "UPDATE publish_records SET state = 'published_local', local_path = ?, \
+             local_pending_rename = ?, local_stored_at = ? WHERE id = ?",
+        )
+        .bind(
+            dir.join(format!("bad-{n}.md"))
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .bind(
+            dir.join(format!("not-a-temp-{n}"))
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .bind(old)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let flow = short_lease_flow(
+        pool.clone(),
+        Arc::new(LocalFsTarget::new(output_dir.path().to_path_buf())),
+    );
+
+    flow.store_local(store_opts(rendered_at)).await;
+
+    let counted: Vec<String> = sqlx::query_scalar(
+        "SELECT context_json FROM run_events \
+         WHERE event_kind = 'publish_local_rename_pending' AND target_id IS NULL",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(counted.len(), 1, "{counted:?}");
+    assert!(counted[0].contains("\"not_processed\":2"), "{}", counted[0]);
+}

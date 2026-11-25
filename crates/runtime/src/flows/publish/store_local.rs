@@ -380,8 +380,9 @@ impl PublishFlow {
                         &format!(
                             "the report of publish record {publish_record_id} is not in place at \
                              {local_path} and its temp file is gone; regenerate it with \
-                             `rss-ai-news rebuild-report --publish-id {publish_record_id}` (the \
-                             pending rename is kept until the report is in place)"
+                             `rss-ai-news rebuild-report --publish-id {publish_record_id} --output \
+                             {local_path}` (the pending rename is kept until the report is in \
+                             place)"
                         ),
                         Some(json!({
                             "phase": "store_local",

@@ -6,12 +6,13 @@ use std::{fs, path::Path};
 
 use rss_ai_news_cli::{
     args::{
-        AiRunArgs, Cli, Command, LogFormat, OutputFormat, PublishArgs, PublishAuditArgs, RunArgs,
+        AiRunArgs, Cli, Command, LogFormat, OutputFormat, PublishArgs, PublishAuditArgs,
+        RebuildReportArgs, RunArgs,
     },
     commands::{
         ai_run,
         publish::{self, StageVerdict},
-        publish_all, publish_audit, run,
+        publish_all, publish_audit, rebuild_report, run,
     },
     error::CliError,
     exit_code::ExitCode,
@@ -1008,6 +1009,90 @@ async fn a_same_day_plain_publish_completes_a_pending_local_rename() {
         .await
         .expect("publish-all runs");
     completed().await;
+}
+
+/// R9 Q5 through the real CLI: the temp file of a committed store is gone
+/// and P still holds an old report. The pending rename is kept and
+/// `publish_local_file_missing` reported; `rebuild-report --publish-id <id>
+/// --output <P>` (same configuration) writes the committed bytes, and the
+/// next run's maintenance clears the mark.
+#[tokio::test]
+async fn a_missing_report_rebuilt_in_place_clears_its_pending_rename() {
+    let temp = TempDir::new().expect("temp dir");
+    let db_path = temp.path().join("rss.sqlite");
+    write_config(temp.path(), &db_path, &temp.path().join("output"));
+    let pool = migrated_pool(&db_path).await;
+    seed_persisted_article(&pool, "ai").await;
+    pool.close().await;
+    let cli = cli_for(temp.path(), "ai");
+    let first = publish::run(&cli, publish_args(&cli))
+        .await
+        .expect("publish runs");
+    let local_path = first.local_path.clone().expect("local path");
+    let committed = fs::read(&local_path).expect("report");
+    let dir = fs::canonicalize(Path::new(&local_path).parent().unwrap()).unwrap();
+    let gone = dir.join(format!(
+        ".rss-ai-news.{}.0.0.0.tmp",
+        rss_ai_news_publish::git_blob_sha(&committed)
+    ));
+    fs::write(&local_path, b"old report").unwrap();
+    let pool = build_sqlite_pool(&db_path, 1, 5_000).await.expect("pool");
+    sqlx::query(
+        "UPDATE publish_records SET local_pending_rename = ?, local_stored_at = ? WHERE id = ?",
+    )
+    .bind(gone.to_string_lossy().into_owned())
+    .bind(OffsetDateTime::now_utc() - Duration::hours(1))
+    .bind(first.publish_record_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let state = || async {
+        let pool = build_sqlite_pool(&db_path, 1, 5_000).await.expect("pool");
+        let pending: Option<String> =
+            sqlx::query_scalar("SELECT local_pending_rename FROM publish_records WHERE id = ?")
+                .bind(first.publish_record_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let missing: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM run_events WHERE event_kind = 'publish_local_file_missing'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        (pending, missing)
+    };
+
+    publish::run(&cli, publish_args(&cli))
+        .await
+        .expect("publish runs");
+    let (pending, missing) = state().await;
+    assert!(pending.is_some(), "kept while the report is not in place");
+    assert_eq!(missing, 1);
+    assert_eq!(fs::read(&local_path).unwrap(), b"old report");
+
+    let mut rebuild = cli_for(temp.path(), "ai");
+    let args = RebuildReportArgs {
+        publish_id: Some(first.publish_record_id),
+        date: None,
+        output: Some(Path::new(&local_path).to_path_buf()),
+    };
+    rebuild.command = Command::RebuildReport(args.clone());
+    rebuild_report::run(&rebuild, &args)
+        .await
+        .expect("rebuild-report runs");
+    assert_eq!(fs::read(&local_path).unwrap(), committed, "same bytes");
+    publish::run(&cli, publish_args(&cli))
+        .await
+        .expect("publish runs");
+
+    assert_eq!(
+        state().await,
+        (None, 1),
+        "mark cleared, nothing new missing"
+    );
 }
 
 /// R9 Q10 (b): the `publish-audit` listing opens storage read-only: no
