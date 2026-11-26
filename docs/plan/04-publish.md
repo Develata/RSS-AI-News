@@ -208,6 +208,13 @@ path_template = "zh-news/{category_key}/{YYYY}/{YYYYMMDD}.md"  # 覆盖全局；
 从不含报告内容。store_local 的分步写入（下文 B2 / R8 D2）同样以 0600 创建临时文件，但**直到记录提交之后、改名之前**才设最终权限
 （R9 Q9）；其临时文件名另带报告内容的 git blob id（`.rss-ai-news.<blob>.<pid>.<纳秒>.<计数>.tmp`，R9 Q5），临时文件不见时据此判断
 目标路径上是否就是提交的内容；写入后 fsync 临时文件、其目录与为它新建的每一级目录，任何失败都返回错误、不提交（R9 Q5）。
+**Linux 上替换时的访问 ACL**（2026-11-27 R13-1，J1；ADR 0012 §3）：设最终权限之前、临时文件仍为 0600 时处理。P（跟随链接）有
+`system.posix_acl_access` 时，只在 P 按 `lstat` 是普通文件、属主与属组都与临时文件（写入者）相同时把它装到临时文件上；否则拒绝、
+不改名，P 保持原样并保留 ACL：`local IO failure: cannot keep the access ACL of <P>: <it is a symbolic link | owner <uid> ≠ <写入者
+uid> | group <gid> ≠ <写入者 gid>，以 ", " 连接>; <P> keeps its ACL and is left as it is`。P 没有 ACL（`ENODATA`，也可能是对调用者
+不可见）时移除临时文件从目录默认 ACL 继承的访问 ACL，P 的权限位即全部权限；不支持 ACL（`ENOTSUP`）时不处理。其它失败（读 / 装 /
+移除 ACL、读属主）报错并写明 P 与 errno，`ERANGE` 重试用尽时报最后一次的 `ERANGE`。拒绝与失败都在 chmod 之前，所以分步发布保留
+的临时文件仍为 0600、标记保留；新报告（没有 P）不变。只有权限位的 P 替换后属主与属组是写入者的（ADR 0012 残留）。
 **Windows 限制**：临时文件继承目录 ACL，`set_permissions` 只能复制只读位，被替换文件的显式 DACL 不会保留，
 写入期间临时文件的可读范围也由目录 ACL 决定；需要时应收紧输出目录本身的 ACL。
 

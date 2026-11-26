@@ -16,7 +16,10 @@
   一项在代码中，R10-4）；2026-11-26 R11：H1（R11 的范围：R10 引入的三项 BLOCKER、两项 R10 的部分修复、原子的
   `rebuild-report --output` 与两处文字修正，其余第 6 轮发现列入残留）、H2（第 7 轮为收尾审查）；2026-11-26 R12：I1（Linux 上替换
   时复制被替换文件的访问 ACL，失败即关闭）、I2（运维从不改指向链接，当前目标为准；R11-1 拒绝的目录不一致走 G2 的手工出口）、I3（R12
-  的范围）、I4（第 8 轮为收尾审查））
+  的范围）、I4（第 8 轮为收尾审查）；2026-11-27 R13：J1（Linux 上替换时只在 P 按 `lstat` 是普通文件、属主与属组都与写入者相同
+  时复制访问 ACL，否则拒绝、P 保持原样；P 没有 ACL 时移除临时文件继承的访问 ACL；所有可能失败的 ACL 操作都在临时文件仍为 0600 时
+  进行）、J2（回滚在 R11-1 的目录不一致与暂存目录解析不出时停止：不改指链接、不重建、不清标记；G2 收回到 `report_missing`，撤回
+  I2 对目录情形的扩大））
 - 来源：RSS-AI-News 审计报告 2026-11-21（main `f420d95`），§2 P1 第 5、6、7 项与 §2 表格"多报告重试会重复建 commit"；
   Codex 盲审与对抗核查均判 BLOCKER / SHOULD_FIX，复核后机制全部成立
 
@@ -391,6 +394,8 @@ nothing was renamed`），不改名、保留标记，`publish-maintenance` 以 `
 核查结论：暂存时的临时文件目录相对链接与 `.` 段是规范的（`resolve_dir_under_root` 从规范化的输出根逐段拼接、只对链接取规范路径），
 但普通目录保留配置里的拼写；大小写不敏感的卷上 `fs::canonicalize` 给出磁盘上的拼写，所以比较的是两边的规范形式
 （`a_report_directory_spelled_in_another_case_is_the_same_directory`）。
+（J2 注记，2026-11-27：上文"链接改回之后照常完成"只描述代码的行为。回滚 runbook 不再为这两类情形改指链接，也不重建报告——
+"now resolves to the directory …"与暂存目录"cannot be resolved"都停在第 3 步，等人工处理，见下文 J2。）
 R11-2（第 6 轮，Windows 上的 BLOCKER）：`AlreadyInPlace` 分支对 P 的 `sync_all` 只在 Unix 上做；Windows 的 `FlushFileBuffers` 要求可写
 句柄，而这里是只读句柄，同步失败会让已经就位的报告永远清不掉标记。Windows 上回到 e32581d 的行为（不 sync P 的数据，见残留）。
 R11-4（R10-3 的部分修复）：`publish-maintenance` 的最终清单不再借用 `LIST_PENDING_RENAMES`（它过滤 `local_path` 为空的行、读不出
@@ -410,13 +415,45 @@ R12-1（I1，第 7 轮代码审查 BLOCKER）：替换（发布写本地报告�
 没有 ACL（`ENODATA`）或文件系统不支持（`ENOTSUP`）= 无需复制；其它任何错误（读或写）都报错、不改名，临时文件由调用方删除，消息写明
 P 与 errno（`local IO failure: cannot read the access ACL of <P>: …` / `cannot copy the access ACL of <P>: …`）；大小在探测与读取之间
 变化（`ERANGE`）时有限次重试（`a_report_replaced_by_a_publish_keeps_its_access_acl`、`a_report_replaced_atomically_keeps_its_access_acl`、
-`a_report_without_an_acl_gets_none`，只在 Linux 上编译运行）。
+`a_report_without_an_acl_gets_none`，只在 Linux 上编译运行）。R13-1 取代了这里的复制条件与顺序（复制在 chmod 之后、不核对属主
+与属组），见下；"临时文件由调用方删除"只对 `rebuild-report --output` 成立，分步发布在改名失败时保留临时文件与标记。
 R12-2（I3，第 7 轮两份报告的部分修复）：待改名的处理列表与计数（两种方言）排除 `local_stored_at` 为空的行：它与同一路径其它存储的先后
 未知，从不会被判 `superseded`，此前处理会把它的临时文件改名盖过 P 上更新的报告、清掉标记，最终清单也就看不到它。唯一写标记的
 `COMMIT_LOCAL_STORE_SQL` 在同一条 UPDATE 里写提交时刻，空值只可能来自手工修改；最终清单不变，照旧列为 `failed`
 （`publish_maintenance_does_not_rename_a_store_without_a_commit_time`，storage：`a_pending_rename_without_a_commit_time_is_not_due`，
 PG 同名 `pg_…`）。
-I2（G2 的范围扩大，仅文档）：运维从不改指向链接，链接当前的目标为准。R11-1 拒绝的记录（"now resolves to the directory …"）与
+R13-1（J1，第 8 轮代码审查的两项 BLOCKER 与 dry run 的 BLOCKER）：R12-1 无条件复制会改变谁能读：P 属组 G1、写入者属组 G2
+时，复制来的 `group::r--` 在新文件上指 G2，G2 的成员得到读权，而 ACL 字节与 `0640` 都与旧 P 相同；属主不同时 `user::` 同理；P 是
+指向 Q 的链接时，Q 的 ACL 被装到 P 处新的普通文件上（可能在更开放的目录里）；且复制在 chmod 之后，ACL 失败时分步发布保留的临时
+文件已是最终权限（例如 `0640`，或放开了继承的掩码）。现在 Linux 上替换（`existing_permissions` 返回 `Some`）时，在 chmod 之前、
+临时文件仍为 0600 时处理访问 ACL（`settle_access_acl`）：
+- 读 P 的 `system.posix_acl_access`（`getxattr`，跟随链接，不打开 P）。大小在探测与读取之间变化（`ERANGE`）时最多试 4 次，用尽时
+  报最后一次的 `ERANGE`（不再是没有 errno 的自造消息）。
+- P 有 ACL：只在 P 按 `lstat` 是普通文件、且 P（跟随链接）的 uid 与 gid 都等于临时文件的 uid 与 gid（写入者；setgid 目录里的
+  临时文件取目录的属组）时，以 `setxattr` 装到临时文件上（同时设好权限位）。否则拒绝、不改名，P 保持原样并保留它的 ACL：
+  `local IO failure: cannot keep the access ACL of <P>: <不符之处>; <P> keeps its ACL and is left as it is`。不符之处按顺序列出、
+  以 `, ` 连接：`it is a symbolic link`（P 处既不是链接也不是普通文件时为 `it is not a regular file`）、`owner <P 的 uid> ≠ <写入者
+  uid>`、`group <P 的 gid> ≠ <写入者 gid>`；P 是链接时属主与属组取链接目标的。
+- P 没有 ACL（`ENODATA`）：以 `removexattr` 移除临时文件从目录默认 ACL 继承的访问 ACL（`ENODATA`、`ENOTSUP` 视为无事），P 的
+  权限位就是全部权限。这关闭了既有的放宽：P 只有权限位、目录之后才加了带具名项的默认 ACL 时，chmod 曾放开继承来的掩码。
+  `ENODATA` 也可能表示该属性对调用者不可见（getxattr(2)），此时同样按没有 ACL 处理（见残留）。
+- 文件系统不支持 ACL（`ENOTSUP`）：不处理 ACL，chmod 照常。
+- 之后 chmod 到 P 的权限（ACL 已装上时与之一致），改名，fsync 目录。
+
+其它失败都报错、不改名，消息写明 P（或临时文件）与 errno：`cannot read the access ACL of <P>: …`、`cannot copy the access ACL of
+<P>: …`、`cannot read the owner of <路径>: …`、`cannot remove the access ACL the temp file <T> inherited (it replaces <P>, which has
+none): …`。拒绝与失败都发生在 chmod 之前：分步发布保留的临时文件仍为 0600（继承的掩码不给具名项任何权限），标记保留，下一次运行
+再遇到同样的拒绝，直到运维处理 P（runbook 由实现者 B 维护）；`rebuild-report --output` 删除临时文件、exit 1。新报告（没有 P）不变：
+目录默认的创建权限，并继承默认 ACL。测试只在 Linux 上编译运行；改属主、属组的用例需要 root，否则跳过：
+`a_report_whose_group_differs_is_not_replaced`、`a_report_whose_owner_differs_is_not_replaced`、
+`a_link_to_a_report_with_an_acl_is_not_replaced`、`a_link_to_a_report_without_an_acl_is_replaced_with_its_mode`、
+`a_report_without_an_acl_does_not_inherit_one`、`a_refused_commit_keeps_the_staged_temp_private`、
+`a_size_that_keeps_changing_keeps_the_last_errno`；经 runtime 的真实暂存路径：`a_refused_acl_copy_keeps_the_mark_and_the_temp_private`。
+J2（2026-11-27，仅文档；回滚 runbook 由实现者 B 维护）：撤回 I2 对目录情形的扩大，G2 的手工出口收回到 `report_missing`。R11-1 的
+"now resolves to the directory …"与"the directory <暂存目录> the report of <P> was staged in cannot be resolved"在回滚第 3 步都是
+停止：不改指链接、不重建、不清标记，回滚等人工处理。"the directory <P 所在目录> of the report path <P> cannot be resolved"按消息里的
+OS 错误处理：`No such file or directory` → 重建该目录后重跑；其它错误 → 排除原因后重跑；重跑出现 R11-1 的不一致时停止。
+I2（G2 的范围扩大，仅文档；目录情形已由 J2 撤回）：运维从不改指向链接，链接当前的目标为准。R11-1 拒绝的记录（"now resolves to the directory …"）与
 `report_missing` 一样走 G2 的手工出口：经当前链接 `rebuild-report --output <P>` → 核对快照 → 守卫式 UPDATE 恰好影响 1 行 → 重跑
 maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的其它报告（第 7 轮 dry run BLOCKER；回滚步骤由实现者 B 维护）。
 **与决定的差异（待 Develata 签认）**：D2 写的是"下一次运行从快照重新生成缺失或过期的文件"。实现改为把提交时已持久的临时文件
@@ -474,8 +511,21 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
 需运维处理（恢复凭据 / 分支，或按 §Consequences 的人工核对步骤）。比对之前的永久错误不在此列：目标漂移（`remote_target_mismatch`）
 与永久的渲染错误仍直接 `failed`（C 非空时为 failed-unknown：永久渲染错误的行由 settle 查找、运维判定，目标漂移的行属于上文
 "settle 够不到的行"）。
-**残留（2026-11-25，R9 之后仍未处理；2026-11-26 R10、R11、R12 增补，每条待 Develata 的 D3 签认；D3：本版本引入的问题与承诺修复而未修复的问题
+**残留（2026-11-25，R9 之后仍未处理；2026-11-26 R10、R11、R12 与 2026-11-27 R13 增补，每条待 Develata 的 D3 签认；D3：本版本引入的问题与承诺修复而未修复的问题
 之外，v0.10.4 既有的问题一并列于此）**：
+- **只有权限位的 P 换了属主或属组**（R13，取代 R11 的"`0640` 的读者"，待 Develata 的 D3 签认）：P 没有扩展 ACL 时，替换复制权限位，
+  属主与属组却是写入者的（自 B6 起改名替换即如此）。替换之后组权限位作用于写入者的属组，而不是 P 原来的属组；P 原来的属主不再是
+  属主，按组或其他人的权限位访问。不在 setgid 目录里时，依赖旧属组或旧属主的读者会失去访问，写入者属组的成员可能得到访问。
+- **R11-1 的不一致与解析不出的暂存目录没有脚本化的出口**（R13 / J2，待 Develata 的 D3 签认）：回滚第 3 步遇到"now resolves to the
+  directory …"或暂存目录"cannot be resolved"时停止，回滚等人工处理；`publish-maintenance` 持续 exit 1，导出保持失败关闭。
+- **删除共享的年份目录会丢失只存在其中的报告**（R13，PRE_EXISTING_R11，待 Develata 的 D3 签认）：P 所在的共享目录（例如链接当前
+  目标下的 `2026/`）被删除后，按 OS 错误重建该目录、重跑只恢复仍有标记的记录；已清标、唯一副本在该目录里的其它记录的报告随之
+  消失，盘点与导出只看标记，不会发现。
+- **`ENODATA` 可能表示"对调用者不可见"**（R13，待 Develata 的 D3 签认）：getxattr(2) 允许以 `ENODATA` 表示属性对调用者不可见
+  （例如安全策略或跨文件系统）；R13-1 把它当作 P 没有 ACL，移除临时文件继承的访问 ACL、只设权限位。
+- **Linux 宿主的 bind mount 未验证**（R13，待 Develata 的 D3 签认）：R13-1 的测试在 Docker 管理的 ext4 卷上以 root 运行（另在
+  macOS 宿主的 bind mount 上确认不支持 ACL 时跳过）；scheduler 实际使用的 `./output:/app/output` 在 Linux 宿主上的 ACL 行为（文件
+  系统、挂载选项、UID 10001）没有实测。
 - **macOS 等非 Linux Unix 上不复制 ACL**（R12，待 Develata 的 D3 签认）：R12-1 只在 Linux 上复制访问 ACL；macOS 与其它 Unix 的替换
   仍只带权限位（Windows 见 plan/04 §4.1）。缓解：在报告目录上设默认 ACL，新文件按它继承。
 - **挂载别名的误拒**（R12，fail-safe，待 Develata 的 D3 签认）：R11-1 比较的是规范路径字符串，经两个挂载别名（macOS firmlink、Linux
@@ -490,8 +540,6 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
   P 处若是设备节点，以 `O_NONBLOCK` 打开它在核对描述符类型之前就可能有副作用。
 - **lease 的起点**（R11，PRE_EXISTING_R9 或更早，待 Develata 的 D3 签认）：两种方言的提交时刻都在晋升文章之前取样；行锁等待超过一个
   lease 时，一次新鲜的提交可能已经越过 maintenance 的截止时刻。回滚在停写之后等满一个 lease，仍然成立。
-- **`0640` 的读者**（R11，PRE_EXISTING_R9 或更早，待 Develata 的 D3 签认）：替换时复制权限位，不复制属组；不在 setgid 目录里时，依赖
-  旧文件属组的读者会失去访问。
 - **未发送的本地副本**（R11，PRE_EXISTING_R9 或更早，待 Develata 的 D3 签认）：没有发送候选的 `stored_local` 记录不在导出之列；回滚
   之后 v0.10.4 可能为该日期选中有重叠的文章。
 - **Windows 上 `AlreadyInPlace` 不 fsync P**（R11-2，待 Develata 的 D3 签认）：只读句柄不能 `FlushFileBuffers`，该分支在 Windows 上
