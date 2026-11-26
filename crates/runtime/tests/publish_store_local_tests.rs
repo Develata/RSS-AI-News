@@ -1003,3 +1003,114 @@ async fn a_temp_that_cannot_be_checked_keeps_its_mark() {
         1
     );
 }
+
+/// Runs `setfacl <args> <path>`; `false` (skip, with a message) when
+/// `setfacl` is not installed or the file system has no ACL support.
+#[cfg(target_os = "linux")]
+fn setfacl_or_skip(args: &[&str], path: &Path) -> bool {
+    let ran = match std::process::Command::new("setfacl")
+        .args(args)
+        .arg(path)
+        .output()
+    {
+        Ok(ran) => ran,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipped: no setfacl ({error})");
+            return false;
+        }
+        Err(error) => panic!("setfacl: {error}"),
+    };
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    if stderr.contains("Operation not supported") {
+        eprintln!("skipped: no ACL support at {} ({stderr})", path.display());
+        return false;
+    }
+    assert!(ran.status.success(), "setfacl {args:?}: {stderr}");
+    true
+}
+
+/// `getfacl -n --omit-header <path>`: the ACL entries, numeric.
+#[cfg(target_os = "linux")]
+fn getfacl(path: &Path) -> String {
+    let ran = std::process::Command::new("getfacl")
+        .args(["-n", "--omit-header"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    String::from_utf8(ran.stdout).unwrap()
+}
+
+/// R13-1 (J1), round 8 dry run B4, through the real staged path: the old
+/// report P carries an access ACL and is in another group than the writer's
+/// (copying `group::` would grant the writer's group), and its directory
+/// has a default ACL with a named entry, which the staged temp file
+/// inherits. The store commits; the rename is refused: P is as it was, the
+/// mark is kept with one `publish_local_rename_pending` naming the group,
+/// and the kept temp file is private (0600, so the mask grants the
+/// inherited named entry nothing).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_refused_acl_copy_keeps_the_mark_and_the_temp_private() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let (_dir, pool) = make_test_pool().await;
+    let rendered_at = fixed_time();
+    let id = seed_rendered_publish_record(&pool, None, rendered_at).await;
+    let output_dir = tempfile::tempdir().unwrap();
+    let mut opts = store_opts(rendered_at);
+    opts.path_template = Some("{category_key}/latest.md".to_string());
+    let dir = output_dir.path().join("ai");
+    let file = dir.join("latest.md");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(&file, "old report").unwrap();
+    let (uid, gid) = {
+        let metadata = std::fs::metadata(&file).unwrap();
+        (metadata.uid(), metadata.gid())
+    };
+    let named = format!("u:{}:r", uid.wrapping_add(4242));
+    if !setfacl_or_skip(&["-m", &named], &file) || !setfacl_or_skip(&["-d", "-m", &named], &dir) {
+        return;
+    }
+    match std::os::unix::fs::chown(&file, None, Some(gid.wrapping_add(4242))) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            eprintln!("skipped: cannot chown {} ({error})", file.display());
+            return;
+        }
+        Err(error) => panic!("chown: {error}"),
+    }
+    let acl = getfacl(&file);
+    let flow = flow(
+        pool.clone(),
+        Arc::new(LocalFsTarget::new(output_dir.path().to_path_buf())),
+    );
+
+    let stored = flow.store_local_record(id, opts).await;
+
+    assert_eq!(stored.status, PublishStoreLocalStatus::PublishedLocal);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "old report");
+    assert_eq!(getfacl(&file), acl);
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().gid(),
+        gid.wrapping_add(4242)
+    );
+    let temp = pending_rename(&pool, id).await.expect("the mark is kept");
+    let temp = Path::new(&temp);
+    let mode = std::fs::metadata(temp).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o600, "the kept temp file is private");
+    let temp_acl = getfacl(temp);
+    assert!(temp_acl.contains("mask::---"), "{temp_acl}");
+    let messages: Vec<String> = sqlx::query_scalar(
+        "SELECT message FROM run_events WHERE event_kind = 'publish_local_rename_pending'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    let group = format!("group {} \u{2260} {gid}", gid.wrapping_add(4242));
+    assert!(messages[0].contains(&group), "{}", messages[0]);
+}
