@@ -362,6 +362,9 @@ WHERE target_kind = 'article' AND target_id = ?;
 还在：跳过第 3、7、8 步，旧版会把这些文章再选进别的日报，或为同一天重新生成报告并覆盖它。所用脚本在 [rollback/](./rollback/)，
 取**升级后版本**对应 tag 里的那一份。镜像里没有数据库客户端：SQLite 用宿主上的 `sqlite3`（库在挂载的 `./data`）；PostgreSQL 的
 `psql` / `createdb` / `pg_restore` 用本机的，或临时容器（例如 `docker run --rm -it -v "$PWD:/work" -w /work postgres:16 psql …`）。
+所有命令都在 compose 目录（`docker-compose.scheduler.yml`、`data/` 与升级第 5 步的备份所在的目录）里执行；第 3、7、8 步读写
+`rollback-export/` 的命令写成子 shell `(cd rollback-export && …)`，当前 shell 不离开 compose 目录，第 4 步起的相对路径
+（`data`、`backup-pre-<version>/`、`rss-ai-news-pre-<version>.dump`、`data-restored`、compose 文件）因此都能找到（DR-R11-2）。
 
 1. 停 scheduler、宿主 cron 和所有手工 writer，确认没有 job 在跑（同升级第 4 步）
 2. 仍用**升级后**的镜像处理结果未知的记录：writer 已在第 1 步停下，先 `publish-audit` 列表，再逐条 `--found <ID>` /
@@ -396,9 +399,11 @@ WHERE target_kind = 'article' AND target_id = ?;
    2. 再从升级后的库导出升级以来发布过的记录，以及仍结果未知的记录：记录 id、分类、日期、远端回执
       （`remote_target` / `commit_sha` / `remote_published_at`）、本地回执（`local_path` / `local_stored_at`）、未决写入的证据
       （`unverified_write_path` / `unverified_write_blob_shas` / `unverified_write_authorized_at`）和快照文章 id。在 compose
-      目录里新建一个空目录（例如 `rollback-export/`），把 [rollback/](./rollback/) 的四个 SQL 脚本复制进去，进入这个目录运行（只读）：
-      - SQLite：`sqlite3 -readonly -bail ../data/rss-ai-news.db < rollback-export.sqlite.sql`
-      - PostgreSQL：`psql "<升级后的库 URL>" -X -v ON_ERROR_STOP=1 -f rollback-export.pg.sql`（只建临时视图）
+      目录里新建一个空目录（例如 `rollback-export/`），把 [rollback/](./rollback/) 的四个 SQL 脚本复制进去，在子 shell 里进入这个目录
+      运行（只读；当前 shell 留在 compose 目录）：
+      - SQLite：`(cd rollback-export && sqlite3 -readonly -bail ../data/rss-ai-news.db < rollback-export.sqlite.sql)`
+      - PostgreSQL：`(cd rollback-export && psql "<升级后的库 URL>" -X -v ON_ERROR_STOP=1 -f rollback-export.pg.sql)`（只建临时
+        视图；用临时容器时同样放进子 shell，`-v "$PWD:/work"` 挂的就是 `rollback-export/`）
 
       仍有任何记录带 `local_pending_rename`（不论状态）时导出拒绝，不写任何输出文件：SQLite 先逐条列出
       `pending local rename: record <ID> …`，再报 `CHECK constraint failed: run_publish_maintenance_until_it_exits_0`，exit 1；
@@ -460,10 +465,10 @@ WHERE target_kind = 'article' AND target_id = ?;
 6. 切换：PostgreSQL 把 `DATABASE_URL` 改到恢复出的库；SQLite 换掉 compose 挂载的整个 `./data`：
    `mv data data-upgraded && mv data-restored data`，升级后的库文件连同它的 `-wal` / `-shm` 一起留在 `data-upgraded`。`data/` 里
    若还有别的文件，单独搬过去，或改 `[database].sqlite_path` 指向恢复出的目录。再用旧镜像跑 `migrate check`（应 exit 0）
-7. **启动任何旧版 writer 之前**（第 5 步的写事务探针是唯一的例外：它不重置条目、不发布），在恢复出的库上运行标记脚本（在
-   `rollback-data.sql` 所在目录）：
-   - SQLite：`sqlite3 -bail ../data/rss-ai-news.db < rollback-mark.sqlite.sql`
-   - PostgreSQL：`psql "<恢复库 URL>" -X -v ON_ERROR_STOP=1 -f rollback-mark.pg.sql`
+7. **启动任何旧版 writer 之前**（第 5 步的写事务探针是唯一的例外：它不重置条目、不发布），在恢复出的库上运行标记脚本，同样在
+   子 shell 里进入 `rollback-export/`（`rollback-data.sql` 在那里；`../data` 此时是第 6 步换上的恢复目录）：
+   - SQLite：`(cd rollback-export && sqlite3 -bail ../data/rss-ai-news.db < rollback-mark.sqlite.sql)`
+   - PostgreSQL：`(cd rollback-export && psql "<恢复库 URL>" -X -v ON_ERROR_STOP=1 -f rollback-mark.pg.sql)`
 
    脚本在一个事务里：
    - 先把导出的文章**一次性**解析成恢复库里的文章 id：同一 id 且同一 `content_hash`，或同一 `canonical_link`（升级后被 reindex
@@ -484,7 +489,7 @@ WHERE target_kind = 'article' AND target_id = ?;
 
    可以重复执行，第二遍的计数都是 0
 8. 第 7 步列出 `article not in this database` 时：scheduler 仍停着，用旧镜像只跑 `ingest`（不要 `run` / `publish`），旧版会
-   重新抓到这些文章；然后在同一目录再运行一遍第 7 步的脚本，它按 `canonical_link` 把它们标为已发布。
+   重新抓到这些文章；然后照第 7 步（同样的子 shell）再运行一遍标记脚本，它按 `canonical_link` 把它们标为已发布。
 
    **在旧版上恢复发布之前**（启动 scheduler，或恢复 crontab 里的 `run` / `publish` / `publish-all` 行），每一行
    `article not in this database` 都必须处理掉（DR-R9-3）：要么等源再次列出它，再跑一次 `ingest` 和第 7 步的脚本，直到这一行
