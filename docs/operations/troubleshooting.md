@@ -262,7 +262,8 @@ WHERE target_kind = 'article' AND target_id = ?;
         `publish_local_file_missing`，消息给出补救命令 `rss-ai-news rebuild-report --publish-id <ID> --output <P>`：在同一容器挂载里
         照做，改名标记在报告就位之前一直保留。P 不是普通文件（符号链接、FIFO、socket、设备、目录）时这条命令拒绝、什么都不写，
         按回滚第 3 步的同一做法停下检查（DR-R11-3）。`publish_local_rename_pending` 的说明是 `now resolves to the directory …`（路径上
-        的链接在提交之后改指过）时，不要改指链接，按回滚第 3 步的 G2 人工出口处理（DR-R12-1）
+        的链接在提交之后改指过），或 `the directory <暂存> … was staged in cannot be resolved` 时，不要改指链接、不要重建、不要手工清
+        标记：按回滚第 3 步的停下清单记下来，等人决定（DR-R13-1）
       - `path_template` 或 `github_path_prefix` 渲染出空段、`.` 或 `..`（例如含 `//`、`./`）的报告路径：发送时以 `invalid_path` 拒绝，
         不授权、不写 GitHub；但这是永久错误，本地报告已经写出，记录转为 `failed`（DR-R10-4）。改正模板后，同一天的普通重跑只报
         conflict（`publish-all` 记 `record_failed`）。要补发这一天，按下面的同日守卫处理：先跑同日查询，查不到才 `--force`，查得到就留给
@@ -407,10 +408,9 @@ WHERE target_kind = 'article' AND target_id = ?;
         重建之后仍是 `report_missing`，说明提交之后改过渲染相关的配置（显示名、模板），重建的字节与提交时不同（ADR 0012 §3 B2）：先把
         配置恢复成提交时的那份再重建；做不到时走下面的 **G2 人工出口**。
 
-        **G2 人工出口**（ADR 0012 §3 B2；只用于本步点名的两种情形：上面重建后仍是 `report_missing`，以及下面 R11-1 的目录不一致），
-        **按这个顺序**：
-        1. 用上面的 `rebuild-report --publish-id <ID> --output <P>` 重建 P，不要用别的方式写 P。P 是记录里的 `local_path`，经路径上
-           现在的目录与链接写到它当前通向的位置。它原子写入，文件数据已 fsync；目录的 fsync 只在 Unix（包括容器内）上做——原生 Windows
+        **G2 人工出口**（ADR 0012 §3 B2；**只用于**上面重建后仍是 `report_missing` 的情形——目录问题不走 G2，见下面 `failed` 的
+        停下清单，Develata J2），**按这个顺序**：
+        1. 用上面的 `rebuild-report --publish-id <ID> --output <P>` 重建 P，不要用别的方式写 P。它原子写入，文件数据已 fsync；目录的 fsync 只在 Unix（包括容器内）上做——原生 Windows
            上持久性只覆盖文件的数据，不覆盖改名后的目录项（DR-R12-3）；
         2. 确认重建的报告就是这条记录的快照（`rebuild-report` 按记录的快照渲染，文章相同），写进 handoff；
         3. 在升级后的库上手工清掉这一条的标记，**必须恰好影响 1 行**：
@@ -419,25 +419,39 @@ WHERE target_kind = 'article' AND target_id = ?;
            `SELECT changes();` 应为 `1`，PostgreSQL 的 psql 应打印 `UPDATE 1`）。0 行说明 id 或 `temp_path` 不对，或标记已经变了：不要
            换别的值重试，重新运行 `publish-maintenance` 看当前状态；
         4. 然后再运行 `publish-maintenance`；
-      - `failed`：附错误（权限、磁盘等），排除之后再运行。其中几种要特别注意（DR-R11-3、DR-R12-1）：
+      - `failed`：附错误（权限、磁盘等），排除之后再运行。其中几种要特别注意（DR-R11-3、DR-R13-1）：
         - 报告路径现在通向另一个目录（R11-1）：`not completed: invalid path: the report path <P> now resolves to the directory <当前>,
           not <暂存> where its report was staged (a link on the way was changed, or the working directory <cwd> is not the one it was
           staged from); nothing was renamed`。`<当前>` 与 `<暂存>` 都是**报告所在的父目录**（例如 `/app/output/AI/2026`），不是某个链接的
-          目标。什么都没改名，标记保留。**不要改指任何链接**（Develata I2）：路径上的链接现在指向哪里就以哪里为准。链接常被多份报告
-          共用——默认路径模板下，同一分类同一年的日报都在同一个年份目录里——把它改回去，只在当前目标里的报告（例如之后在新目录里正常
-          发布、已清标的另一天的报告）就会从各自的 P 上消失，maintenance 与导出都看不出来（证明里实测复现）。走上面的 **G2 人工出口**：
-          在 P 当前通向的目录重建这条记录的报告、核对快照、带守卫的 UPDATE 恰好 1 行、再运行 `publish-maintenance`。留在 `<暂存>` 里的
-          旧临时文件（0600，别的 uid 读不了）无害：把它的完整路径写进 handoff，整个回滚完成之后再删除。输出根是相对路径时，
-          `publish-maintenance` 必须从 writer 当时的工作目录运行——上面的 `docker compose … run` 用镜像的工作目录 `/app`，与 scheduler
-          相同；
-        - 有一处目录解析不出：两种消息都含 `cannot be resolved`，按它说的是哪一处分开处理（这两种都是 `failed`，**不是**
-          `report_missing`，也没有 `rebuild-report` 提示；除 G2 人工出口之外不要手工清标记）：
-          - `the directory <P 的目录> of the report path <P> cannot be resolved …`：P 自己的目录不存在（被删除，或路径上的链接悬空）。
-            重建这个目录：`mkdir -p`，悬空的链接则修好它的目标（经悬空链接什么都解析不到，修好它不会遮住别的报告）。以 scheduler 的身份
-            建目录，例如 `docker compose -f docker-compose.scheduler.yml run --rm --no-deps --entrypoint /bin/mkdir rss-ai-news-scheduler
-            -p <P 的目录>`；再运行 `publish-maintenance`，按它的新结果处理；
-          - `the directory <暂存> the report of <P> was staged in cannot be resolved …`：暂存目录不在了——走 **G2 人工出口**。P 的目录若也
-            不在，先照上一条重建它（`rebuild-report` 要写进去）；
+          目标。什么都没改名，标记保留。输出根是相对路径时，`publish-maintenance` 必须从 writer 当时的工作目录运行——上面的
+          `docker compose … run` 用镜像的工作目录 `/app`，与 scheduler 相同；确认是这样运行的、仍报不一致，就**停下**（Develata J2）：
+          不要改指任何链接（链接常被多份报告共用，改回去会遮住只在当前目标里的报告），不要重建（经当前路径重建可能写到另一个分类的
+          同名报告、写到输出根之外，或把原来 0600 的报告建成 0644），也不要手工清标记。回滚在这里等人决定；先把下面的**停下清单**写进
+          handoff；
+        - 有一处目录解析不出：两种消息都含 `cannot be resolved`，按它说的是哪一处、以及括号里的操作系统错误处理（这两种都是 `failed`，
+          **不是** `report_missing`，也没有 `rebuild-report` 提示；都不要重建，也不要手工清标记）：
+          - `the directory <暂存> the report of <P> was staged in cannot be resolved (<错误>); …`：暂存目录解析不出——**停下**，同上一条，
+            写停下清单；
+          - `the directory <P 的目录> of the report path <P> cannot be resolved (<错误>; working directory <cwd>); …`：按 `<错误>`：
+            - `No such file or directory (os error 2)`：P 的目录不存在（被删除，或路径上的链接悬空）。以 scheduler 的身份重建它，例如
+              `docker compose -f docker-compose.scheduler.yml run --rm --no-deps --entrypoint /bin/mkdir rss-ai-news-scheduler -p <P 的目录>`，
+              悬空的链接则修好它的目标，再运行 `publish-maintenance`；
+            - 其它错误（`Permission denied`、`Too many levels of symbolic links`、I/O 错误等）：排除原因，再运行 `publish-maintenance`；
+
+            重跑之后若报上面 R11-1 的目录不一致，或暂存目录解析不出，按上面**停下**；
+
+        **停下清单**（DR-R13-1；每条停下的记录都写进 handoff）：
+        - 这条记录：`SELECT id, category_key, report_date, state, local_path, local_pending_rename, local_stored_at FROM publish_records
+          WHERE id = <ID>;`
+        - P（`local_path`）、`temp_path`，以及消息里的两个目录（`<当前>` / `<P 的目录>` 与 `<暂存>`）；
+        - 两个目录各自的 `ls -la`，在同一服务里看（与 maintenance 看到的一样）：`docker compose -f docker-compose.scheduler.yml run --rm
+          --no-deps --entrypoint /bin/ls rss-ai-news-scheduler -la <目录>`；解析不出的目录记下 `ls` 的报错；
+        - P 所在目录下的其他记录：按 `local_path` 的前缀找，`<D>` 是 P 去掉文件名的部分，拼写与 `local_path` 一致（例如
+          `output/AI/2026`），两方言通用：
+          `SELECT id, category_key, report_date, state, local_path, local_pending_rename FROM publish_records WHERE id <> <ID> AND
+          substr(local_path, 1, length('<D>/')) = '<D>/' ORDER BY id;`
+          （它只找到拼写相同的路径；经别的链接、别的拼写到达同一目录的记录不会出现，`ls -la` 里的文件要逐个对上）；
+        - `publish-maintenance --output-format json` 的完整输出（`pending_renames_left[]` 里有 `temp_path` 与 `detail`）。
         - 复制访问 ACL 失败（Linux，R12-1）：`record <ID> <P> (failed): not completed: local IO failure: cannot read the access ACL of
           <P>: …` 或 `… cannot copy the access ACL of <P>: …`。什么都没改名，P 不变，标记保留：修好文件系统或 ACL（消息末尾给出
           errno），再运行 `publish-maintenance`。**不要**手工清标记，也不要走 G2 人工出口；
@@ -570,8 +584,8 @@ WHERE target_kind = 'article' AND target_id = ?;
 9. 第 8 步的两项都处理完以后，启动旧镜像（`docker compose ... up -d`），再恢复宿主 cron。`doctor --deep` 会对第 7、8 步标记的文章报 I5
    （`articles.published => successful publish record`）：它们的发布记录在导出清单里，不在这个库里。这是回滚的预期结果，不要
    "修复"
-10. 写 handoff：回滚原因与时间、第 3 步 `publish-maintenance` 的输出（以及走 G2 人工出口的每条记录、留在暂存目录里待删的旧临时
-    文件）、`rollback-list.txt`、第 7、8 步的输出，以及逐条接受的
+10. 写 handoff：回滚原因与时间、第 3 步 `publish-maintenance` 的输出（以及走 G2 人工出口的每条记录，和按第 3 步停下清单记下的
+    每条记录，DR-R13-1）、`rollback-list.txt`、第 7、8 步的输出，以及逐条接受的
     `article not in this database` 与仍开放的日期
 
 ## 相关文档
