@@ -602,7 +602,8 @@ enum TempPermissions {
 /// R14-1 (round 9 review, K-a … K-e), Linux: gives the temp file T its
 /// final permissions through one descriptor, in this order:
 /// 1. T must be a regular file: checked by `lstat` before it is opened (a
-///    device is never opened), then opened with `O_NOFOLLOW | O_NONBLOCK`
+///    device found there is not opened; one swapped in between the `lstat`
+///    and the open still is), then opened with `O_NOFOLLOW | O_NONBLOCK`
 ///    (and `O_CLOEXEC`, std's default) and checked again on the descriptor
 ///    (`fstat`). Anything else is refused, naming T; T is left as it is
 ///    (K-b: an ACL call by path on a T that became a link changed the
@@ -1707,26 +1708,24 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&dest).unwrap(), "old");
         }
 
-        /// R14-1, round 9 review BLOCKER 3 (K-c): a temp file kept from an
-        /// earlier attempt that already got its final mode and an ACL with an
-        /// effective named reader (set up directly: `0640`, `mask::r--`);
-        /// P has since been tightened to 0600, keeps an ACL, and is in
-        /// another group. The retry is refused, and T is made private first:
-        /// 0600, its mask grants the named entry nothing.
+        /// R14-1, round 9 review BLOCKER 3 (K-c), two commits on the same
+        /// temp file T. The directory has a default ACL with a named entry,
+        /// which T inherits. First commit: a directory stands at P, so T gets
+        /// the default create mode (`0640`, which opens the inherited mask to
+        /// the named entry) and the rename fails; T is kept. Then P becomes a
+        /// report tightened to 0600 with an ACL, in another group. The second
+        /// commit is refused, and T is made private first: 0600, its mask
+        /// grants the named entry nothing.
         #[tokio::test]
         async fn a_reused_temp_is_made_private_before_a_refusal() {
             let dir = tempfile::tempdir().unwrap();
+            if !acls_supported(dir.path()) {
+                return;
+            }
             std::fs::create_dir(dir.path().join("ai")).unwrap();
+            set_default_acl(&dir.path().join("ai"));
             let dest = dir.path().join("ai/report.md");
-            std::fs::write(&dest, "old").unwrap();
-            if !set_crafted_acl(&dest) {
-                return;
-            }
-            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).unwrap();
-            let (_, gid) = ids_of(&dest);
-            if !chown_or_skip(&dest, None, Some(gid.wrapping_add(4242))) {
-                return;
-            }
+            std::fs::create_dir(&dest).unwrap();
             let target = LocalFsTarget::new(dir.path().to_path_buf());
             let staged = target
                 .stage_local(&report_at("ai/report.md", "new"))
@@ -1734,9 +1733,25 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let temp = Path::new(&staged.temp_path);
-            assert!(set_crafted_acl(temp));
-            assert_eq!(mode_of(temp), 0o640);
+
+            let first = target
+                .commit_staged_local(&staged.temp_path, &staged.local_path)
+                .await;
+
+            assert!(
+                first.is_err(),
+                "the rename onto a directory fails: {first:?}"
+            );
+            assert_eq!(mode_of(temp), 0o640, "the default create mode");
             assert!(grants_a_named_entry(&acl_of(temp).unwrap()));
+            std::fs::remove_dir(&dest).unwrap();
+            std::fs::write(&dest, "old").unwrap();
+            assert!(set_crafted_acl(&dest));
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let (_, gid) = ids_of(&dest);
+            if !chown_or_skip(&dest, None, Some(gid.wrapping_add(4242))) {
+                return;
+            }
 
             let refused = target
                 .commit_staged_local(&staged.temp_path, &staged.local_path)
