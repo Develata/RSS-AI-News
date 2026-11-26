@@ -14,7 +14,9 @@
   措辞：HEAD 或前 10 个历史提交中的正匹配即找到）；2026-11-26 R10：F1（未发布构建迁移过的数据库不受支持，见 §3 末）、F2（回滚的
   文件处置并入二进制：`publish-maintenance`）、F3（第 6 轮为收尾审查）、F4（三项高影响的部分修复：两项写入 runbook，`candidate seen`
   一项在代码中，R10-4）；2026-11-26 R11：H1（R11 的范围：R10 引入的三项 BLOCKER、两项 R10 的部分修复、原子的
-  `rebuild-report --output` 与两处文字修正，其余第 6 轮发现列入残留）、H2（第 7 轮为收尾审查））
+  `rebuild-report --output` 与两处文字修正，其余第 6 轮发现列入残留）、H2（第 7 轮为收尾审查）；2026-11-26 R12：I1（Linux 上替换
+  时复制被替换文件的访问 ACL，失败即关闭）、I2（运维从不改指向链接，当前目标为准；R11-1 拒绝的目录不一致走 G2 的手工出口）、I3（R12
+  的范围）、I4（第 8 轮为收尾审查））
 - 来源：RSS-AI-News 审计报告 2026-11-21（main `f420d95`），§2 P1 第 5、6、7 项与 §2 表格"多报告重试会重复建 commit"；
   Codex 盲审与对抗核查均判 BLOCKER / SHOULD_FIX，复核后机制全部成立
 
@@ -401,6 +403,22 @@ R11-5（第 6 轮 dry run BLOCKER 2，PRE_EXISTING_R9；兼补 G2 的持久性�
 最终权限、改名覆盖、fsync 目录）。此前 `std::fs::write` 会穿过 P 处的链接写到目标文件、在无读者的 FIFO 上永远阻塞、原地截断且从不
 sync（`rebuild_report_refuses_an_output_that_is_a_symlink`、`rebuild_report_refuses_an_output_that_is_a_fifo`、
 `rebuild_report_replaces_a_regular_output_atomically_keeping_its_mode`）。
+R12-1（I1，第 7 轮代码审查 BLOCKER）：替换（发布写本地报告与 `rebuild-report --output` 共用的 `commit_temp`）会丢掉 P 的扩展 ACL——
+新 inode 只得到权限位，例如 `u:alice:r--` 消失、`g::---` 被 `m::r--` 换成组可读，读权限可能变宽（v0.10.4 原地写入，ACL 随 inode 保留；
+发布自 B6 起即改名替换）。现在 Linux 上，P 作为普通文件存在时（`existing_permissions` 返回 `Some` 的分支），设好权限之后、改名之前，
+以 `getxattr`（跟随链接，不打开 P）读出 P 的 `system.posix_acl_access`，以 `setxattr` 写到临时文件上（权限之后设，掩码与组位一致）。
+没有 ACL（`ENODATA`）或文件系统不支持（`ENOTSUP`）= 无需复制；其它任何错误（读或写）都报错、不改名，临时文件由调用方删除，消息写明
+P 与 errno（`local IO failure: cannot read the access ACL of <P>: …` / `cannot copy the access ACL of <P>: …`）；大小在探测与读取之间
+变化（`ERANGE`）时有限次重试（`a_report_replaced_by_a_publish_keeps_its_access_acl`、`a_report_replaced_atomically_keeps_its_access_acl`、
+`a_report_without_an_acl_gets_none`，只在 Linux 上编译运行）。
+R12-2（I3，第 7 轮两份报告的部分修复）：待改名的处理列表与计数（两种方言）排除 `local_stored_at` 为空的行：它与同一路径其它存储的先后
+未知，从不会被判 `superseded`，此前处理会把它的临时文件改名盖过 P 上更新的报告、清掉标记，最终清单也就看不到它。唯一写标记的
+`COMMIT_LOCAL_STORE_SQL` 在同一条 UPDATE 里写提交时刻，空值只可能来自手工修改；最终清单不变，照旧列为 `failed`
+（`publish_maintenance_does_not_rename_a_store_without_a_commit_time`，storage：`a_pending_rename_without_a_commit_time_is_not_due`，
+PG 同名 `pg_…`）。
+I2（G2 的范围扩大，仅文档）：运维从不改指向链接，链接当前的目标为准。R11-1 拒绝的记录（"now resolves to the directory …"）与
+`report_missing` 一样走 G2 的手工出口：经当前链接 `rebuild-report --output <P>` → 核对快照 → 守卫式 UPDATE 恰好影响 1 行 → 重跑
+maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的其它报告（第 7 轮 dry run BLOCKER；回滚步骤由实现者 B 维护）。
 **与决定的差异（待 Develata 签认）**：D2 写的是"下一次运行从快照重新生成缺失或过期的文件"。实现改为把提交时已持久的临时文件
 改名就位：它就是该记录提交时的那次渲染（重渲染需要分类显示名与标题，maintenance 拿不到；配置若已改，重渲染的字节也不同），提交
 之后的崩溃或改名失败都由它覆盖；只有临时文件与报告都被外部删除时才退回报告 `publish_local_file_missing` 与 `rebuild-report`，不自动
@@ -456,8 +474,18 @@ sync（`rebuild_report_refuses_an_output_that_is_a_symlink`、`rebuild_report_re
 需运维处理（恢复凭据 / 分支，或按 §Consequences 的人工核对步骤）。比对之前的永久错误不在此列：目标漂移（`remote_target_mismatch`）
 与永久的渲染错误仍直接 `failed`（C 非空时为 failed-unknown：永久渲染错误的行由 settle 查找、运维判定，目标漂移的行属于上文
 "settle 够不到的行"）。
-**残留（2026-11-25，R9 之后仍未处理；2026-11-26 R10、R11 增补，每条待 Develata 的 D3 签认；D3：本版本引入的问题与承诺修复而未修复的问题
+**残留（2026-11-25，R9 之后仍未处理；2026-11-26 R10、R11、R12 增补，每条待 Develata 的 D3 签认；D3：本版本引入的问题与承诺修复而未修复的问题
 之外，v0.10.4 既有的问题一并列于此）**：
+- **macOS 等非 Linux Unix 上不复制 ACL**（R12，待 Develata 的 D3 签认）：R12-1 只在 Linux 上复制访问 ACL；macOS 与其它 Unix 的替换
+  仍只带权限位（Windows 见 plan/04 §4.1）。缓解：在报告目录上设默认 ACL，新文件按它继承。
+- **挂载别名的误拒**（R12，fail-safe，待 Develata 的 D3 签认）：R11-1 比较的是规范路径字符串，经两个挂载别名（macOS firmlink、Linux
+  bind mount）到达同一目录时会被判为不一致而拒绝；标记保留，不会误改名。
+- **`report_missing` 提示不对 P 做 shell 转义**（R12，待 Develata 的 D3 签认）：`hint: rss-ai-news rebuild-report --publish-id <id>
+  --output <P>` 原样拼接 P，路径含空格等字符时不能直接复制执行。
+- **FIFO 测试的析构可能留下阻塞的读线程**（R12，待 Develata 的 D3 签认）：`rebuild_report_refuses_an_output_that_is_a_fifo` 的析构在
+  测试失败时另起线程以读方式打开 FIFO，没有写入者时该线程一直阻塞（只影响测试进程，进程退出时结束）。
+- **Windows 上 `rebuild-report` 不 fsync 目录**（R12，待 Develata 的 D3 签认）：目录 fsync 只在 Unix 上；原生 Windows 上持久性只及于
+  文件数据。
 - **临时文件路径上是特殊文件**（R11，PRE_EXISTING_R9 或更早，待 Develata 的 D3 签认）：临时文件存在时只凭 `symlink_metadata` 就改名；
   P 处若是设备节点，以 `O_NONBLOCK` 打开它在核对描述符类型之前就可能有副作用。
 - **lease 的起点**（R11，PRE_EXISTING_R9 或更早，待 Develata 的 D3 签认）：两种方言的提交时刻都在晋升文章之前取样；行锁等待超过一个

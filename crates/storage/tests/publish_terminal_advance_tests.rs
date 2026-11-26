@@ -989,3 +989,32 @@ async fn every_pending_rename_is_inventoried() {
 
     assert_eq!(repo.list_all_pending_renames().await.unwrap(), expected);
 }
+
+/// R12-2: a pending rename whose commit time is NULL is never due: the work
+/// listing and its count leave it out (the inventory still lists it).
+#[tokio::test]
+async fn a_pending_rename_without_a_commit_time_is_not_due() {
+    let (_dir, pool) = make_test_pool().await;
+    let repo = PublishRecordRepo::new(pool.clone());
+    let (template, _) = claimed_rendered_record(&pool).await;
+    let id = clone_record(
+        &pool,
+        template,
+        "state = 'published_local', lease_owner = NULL, local_path = '/out/null.md', \
+         local_pending_rename = '/out/.null.tmp', local_stored_at = NULL",
+    )
+    .await;
+    let far = OffsetDateTime::from_unix_timestamp(32_503_680_000).unwrap();
+
+    assert!(repo.list_pending_renames(far, 10).await.unwrap().is_empty());
+    assert_eq!(repo.count_pending_renames(far).await.unwrap(), 0);
+    assert_eq!(
+        repo.list_all_pending_renames()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|rename| (rename.id, rename.stored_at_valid))
+            .collect::<Vec<_>>(),
+        vec![(id, false)]
+    );
+}

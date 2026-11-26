@@ -3651,3 +3651,34 @@ async fn pg_every_pending_rename_is_inventoried() {
     assert_eq!(repo.list_all_pending_renames().await.unwrap(), expected);
     ctx.cleanup().await;
 }
+
+/// R12-2 (PG): a pending rename whose commit time is NULL is never due: the
+/// work listing and its count leave it out (the inventory still lists it).
+#[tokio::test]
+#[ignore = "需要 docker daemon"]
+async fn pg_a_pending_rename_without_a_commit_time_is_not_due() {
+    let ctx = make_pg_test_pool().await;
+    let (repo, ids) = pg_destination_records(&ctx, "nulltime").await;
+    sqlx::query(
+        "UPDATE publish_records SET state = 'published_local', local_path = '/out/null.md', \
+         local_pending_rename = '/out/.null.tmp', local_stored_at = NULL WHERE id = $1",
+    )
+    .bind(ids[0])
+    .execute(ctx.pg_pool())
+    .await
+    .unwrap();
+    let far = OffsetDateTime::from_unix_timestamp(32_503_680_000).unwrap();
+
+    assert!(repo.list_pending_renames(far, 10).await.unwrap().is_empty());
+    assert_eq!(repo.count_pending_renames(far).await.unwrap(), 0);
+    assert_eq!(
+        repo.list_all_pending_renames()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|rename| (rename.id, rename.stored_at_valid))
+            .collect::<Vec<_>>(),
+        vec![(ids[0], false)]
+    );
+    ctx.cleanup().await;
+}

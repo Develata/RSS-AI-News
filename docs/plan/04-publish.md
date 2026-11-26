@@ -483,7 +483,7 @@ Markdown **byte-equal**；跨渲染器版本（例如 YAML 引号规则调整）
 | 目标给不出该报告的 blob（`remote_blob` 为 `None`） | `PublishError::InvalidPath`（R7 N5） | 任何发送之前 `failed`（候选非空时为 failed-unknown）；批量中只该成员失败 |
 | 错误状态已到、响应体挂起 | 按状态分类，诊断 `response body unreadable (timeout)`（R7 S-a） | 与同状态码的完整响应相同；读取时限 min(5 s, 阶段 deadline − 250 ms)；422 不当作 non-fast-forward |
 | 本地路径已被另一分类的记录占用（已提交该路径，不同日期渲染到同一文件） | 结果 `local_path_conflict`（B2 / R8 D2） | 临时文件丢弃、目标文件不动；`failed`（终态）；在路径模板中加入 `{category_key}` 后以新 render 版本重发 |
-| 本地提交之后、改名之前崩溃，或改名 / 目录 fsync 失败 | 事件 `publish_local_rename_pending`（R8 D2，R9 Q5） | 记录已推进、文章已晋升、待改名标记保留；下一次运行（含当天重跑的 `publish` / `publish-all`，R9 Q6）的 maintenance 在提交一个发布 lease 之后改名就位（已被更晚提交的记录登记同一路径则丢弃，R9 Q7）；临时文件不在、目标不是提交的内容 → 保留标记、`publish_local_file_missing`，`rebuild-report --publish-id <id>`（R9 Q5） |
+| 本地提交之后、改名之前崩溃，或改名 / 目录 fsync 失败 | 事件 `publish_local_rename_pending`（R8 D2，R9 Q5） | 记录已推进、文章已晋升、待改名标记保留；下一次运行（含当天重跑的 `publish` / `publish-all`，R9 Q6）的 maintenance 在提交一个发布 lease 之后改名就位（已被更晚提交的记录登记同一路径则丢弃，R9 Q7）；临时文件不在、目标不是提交的内容 → 保留标记、`publish_local_file_missing`，`rebuild-report --publish-id <id> --output <P>`（R9 Q5） |
 | 已拿到回执（远端已有报告），终态推进返回存储错误（可重试与否） | `StorageError`（R5-1；结果 `error_kind = remote_write_unverified`，事件 `cause_kind` 为存储错误） | 保持 `stored_local`、**退还**本次 claim、写 `remote_write_unverified`、文章归属保留；下一次 claim 的恢复比对命中即记回执、不写 |
 | 2xx 但超过 16 MiB / 缺必需字段 | `ResponseTooLarge` / `GitHubApiError { status: 502 }` | 前者 `failed`；后者按 5xx 计预算 |
 | 目标漂移：record 的 `remote_target`（init 时写入的 `owner/repo:branch`）≠ 当前配置目标 | `PublishError::RemoteTargetMismatch`（`PublishRemoteStatus::TargetMismatch { stored, current }`） | 发请求前拦截，不重试，state='failed'，`last_error` 含两个目标；恢复配置或 `--force` 由运维决定 |
