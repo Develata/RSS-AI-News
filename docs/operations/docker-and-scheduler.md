@@ -184,7 +184,9 @@ docker run --rm --env-file .env \
    不碰它，`--force` 记录连同一天的普通重跑也命中不了（DR-R10-4）。D 过去之后手工 `--category <K> publish --date <D>` 之前，先跑
    第 8 步的同日查询：除这条记录本身外还查得到已发布或未决的记录（例如同一天 `--found` 确认的 `--force` 记录）就不要发布，按
    `--force` 记录的已知限制人工处理，写进 handoff（DR-R11-1）；`publish_local_file_missing` 按消息里的
-   `rebuild-report --publish-id <ID> --output <P>` 补救（原子写入；P 不是普通文件时它拒绝、什么都不写，停下检查，DR-R11-3）；模板渲染出空段、`.`、`..` 的路径发送时报 `invalid_path`，记录转为 `failed`，
+   `rebuild-report --publish-id <ID> --output <P>` 补救（原子写入；P 不是普通文件时它拒绝、什么都不写，停下检查，DR-R11-3）；
+   `publish_local_rename_pending` 说 `now resolves to the directory …`（路径上的链接在提交之后改指过）时不要改指链接——链接常被
+   同一分类同一年的多份日报共用，改回去会遮住只在当前目标里的报告——按清单回滚第 3 步的 G2 人工出口处理（DR-R12-1）；模板渲染出空段、`.`、`..` 的路径发送时报 `invalid_path`，记录转为 `failed`，
    改正模板后按第 8 步的同日守卫补发（细节见第 8 步）。
    自动核对从不释放文章，未确认的记录
    （failed-unknown，以及带标记、lease 已过期的 `stored_local`）会一直占住其文章，与之重叠的快照也停在发送前等待；
