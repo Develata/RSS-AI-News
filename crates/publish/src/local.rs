@@ -74,7 +74,7 @@ impl PublishTarget for LocalFsTarget {
     /// the destination holds: the committed report (its git blob id is in
     /// the temp file's name) → `AlreadyInPlace`; anything else → `Missing`.
     /// R11-1: on both branches the directory `local_path` resolves to now
-    /// must be the one the report was staged in ([`same_directory_as_staged`]).
+    /// must be the one the report was staged in (both canonicalised).
     async fn commit_staged_local(
         &self,
         temp_path: &str,
