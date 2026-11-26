@@ -1279,8 +1279,11 @@ fn is_commit_id(commit: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-/// What the database holds for `record`, no evidence read yet.
+/// What the database holds for `record`, no evidence read yet: a record
+/// with candidates has its candidate status unknown (R11-3; R10-4's rule
+/// also for a refusal before any read).
 fn unread(record: &FailedUnknownRecord) -> AuditRecord {
+    let candidates = record.unverified_candidates();
     AuditRecord {
         id: record.id,
         category_key: record.category_key.clone(),
@@ -1289,10 +1292,13 @@ fn unread(record: &FailedUnknownRecord) -> AuditRecord {
         last_error: record.last_error.clone(),
         remote_target: record.remote_target.clone(),
         recorded_path: record.unverified_write_path.clone(),
-        candidates: record.unverified_candidates(),
         authorized_at: record.unverified_write_authorized_at,
         current_path: None,
-        evidence: AuditEvidence::default(),
+        evidence: AuditEvidence {
+            candidate_unknown: !candidates.is_empty(),
+            ..AuditEvidence::default()
+        },
+        candidates,
     }
 }
 

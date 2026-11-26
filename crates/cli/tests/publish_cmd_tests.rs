@@ -1326,6 +1326,48 @@ async fn publish_maintenance_refuses_a_repointed_link_with_the_temp_gone() {
     );
 }
 
+/// R11-3 (F4 c, round 6 PARTIAL): `--found <ID> --path <another canonical
+/// path>` on a record with candidates is refused before anything is read;
+/// the record it shows was never looked up, so its candidate status is
+/// unknown — pretty and JSON — not "no" / `not_seen`.
+#[tokio::test]
+async fn a_refusal_before_any_read_shows_the_candidates_as_unknown() {
+    let temp = TempDir::new().expect("temp dir");
+    let db_path = temp.path().join("rss.sqlite");
+    write_config(temp.path(), &db_path, &temp.path().join("output"));
+    let pool = migrated_pool(&db_path).await;
+    let id = insert_pending_record(&pool, "ai").await;
+    sqlx::query(
+        "UPDATE publish_records SET state = 'failed', last_error_kind = 'remote_write_unverified', \
+         remote_target = 'o/r:main', unverified_write_path = 'archive/AI/2026/20260518.md', \
+         unverified_write_blob_shas = '5bd1e5c0a5e6b0f6d7f3c1aa7c84b25f7e5ef1c2' WHERE id = ?",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let args = PublishAuditArgs {
+        found: Some(id),
+        path: Some("archive/AI/2026/copy.md".to_string()),
+        ..PublishAuditArgs::default()
+    };
+    let mut cli = cli_for(temp.path(), "ai");
+    cli.command = Command::PublishAudit(args.clone());
+
+    let refused = publish_audit::run(&cli, &args).await.expect("audit runs");
+
+    assert_eq!(refused.exit_code(), ExitCode::RuntimeError);
+    let record = serde_json::to_value(&refused.records[0]).unwrap();
+    assert_eq!(record["candidate_status"], "unknown", "{record}");
+    assert_eq!(record["candidate_unknown"], true);
+    let mut pretty = Vec::new();
+    refused.render_pretty(&mut pretty).unwrap();
+    let pretty = String::from_utf8(pretty).unwrap();
+    assert!(pretty.contains("candidate seen: unknown"), "{pretty}");
+    assert!(!pretty.contains("candidate seen: no"), "{pretty}");
+}
+
 /// R10-3 (F2) through the real CLI: `publish-maintenance` completes a
 /// rename the crash left (after one lease): exit 0, P holds the committed
 /// bytes, and P keeps the mode of the file it replaced (0644).
