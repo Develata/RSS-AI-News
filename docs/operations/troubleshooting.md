@@ -446,13 +446,18 @@ WHERE target_kind = 'article' AND target_id = ?;
             重跑之后若报上面 R11-1 的目录不一致，或暂存目录解析不出，按上面**停下**；
         - P 的访问 ACL 不能保留（Linux，R13-1，Develata J1）：`record <ID> <P> (failed): not completed: local IO failure: cannot keep
           the access ACL of <P>: <原因>; <P> keeps its ACL and is left as it is`。`<原因>` 按这个顺序、以 `, ` 连接：`it is a symbolic
-          link`（或 `it is not a regular file`）、`owner <uid> ≠ <写入者 uid>`、`group <gid> ≠ <写入者 gid>`；P 是链接时，属主与属组
-          是链接目标的。ACL 只在 P 是普通文件、属主与属组都和写入者（scheduler，uid/gid 10001）相同时才会被复制，否则换上新文件可能
-          让别人读到原来读不到的报告。其它失败：`cannot read the access ACL of <P>: …`（ACL 的大小一直在变时以 `(os error 34)` 结尾）、
+          link`（或 `it is not a regular file`）、`owner <P 的 uid> ≠ <T 的 uid>`、`group <P 的 gid> ≠ <T 的 gid>`；P 是链接时，属主与
+          属组是链接目标的。ACL 只在 P 是普通文件、P 的属主与属组都和临时文件 T 的相同时才会被复制，否则换上新文件可能让别人读到原来
+          读不到的报告。比较的是 T 的数字 uid 与 gid——拒绝消息里 `≠` 右边的值——**不是**固定的 10001:10001：在设了 setgid 的目录里，
+          T 的 gid 是目录的 gid（DR-R14-2）。消息只列出不同的那一项；两项都可以用 `ls -ln <T>` 直接看（T 是 maintenance JSON 输出里的
+          `temp_path`）。其它失败：`cannot read the access ACL of <P>: …`（ACL 的大小一直在变时以 `(os error 34)` 结尾）、
           `cannot copy the access ACL of <P>: …`、`cannot read the owner of <路径>: …`、`cannot remove the access ACL the temp file <T>
           inherited (it replaces <P>, which has none): …`。这几种都是：什么都没改名，P 和它的 ACL 不变，标记保留，留下的临时文件仍是
-          0600。先查看 P：`ls -ln <P>` 和 `getfacl <P>`（P 是链接时也看它的目标），**有意识地**决定怎么办——例如把 P 改成写入者的属主与
-          属组，或去掉它的 ACL（`setfacl -b <P>`，这会改变谁能读它）——把决定和理由写进 handoff，再运行 `publish-maintenance`。
+          0600。先查看 P：`ls -ln <P>`（数字 uid、gid）和 `getfacl <P>`（P 是链接时也看它的目标）。scheduler 镜像里没有 `getfacl` /
+          `setfacl`：在宿主上对同一个挂载运行（标准 compose 的 `./output` 就是宿主目录），具名卷则用一个装了 `acl` 包的辅助容器挂同一个
+          卷来运行（DR-R14-2）。然后**有意识地**决定怎么办——例如把 P 的属主与属组改成 T 的 uid 与 gid（`chown <T 的 uid>:<T 的
+          gid> <P>`），或去掉它的 ACL（`setfacl -b <P>`，这会改变谁能读它）——把决定和理由写进 handoff，再运行
+          `publish-maintenance`。
           **不要**手工清标记，也不要走 G2 人工出口（DR-R13-2）；
         - 没有 `local_path`（`record <ID> (no local_path) (failed): not completed: no local_path is recorded: where its report goes is
           unknown`），或 `local_stored_at` 为空、读不出（`… local_stored_at is missing or unreadable: when it committed is unknown`）
