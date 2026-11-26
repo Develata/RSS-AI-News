@@ -495,10 +495,12 @@ WHERE target_kind = 'article' AND target_id = ?;
    SQLite 在切换之前，用旧镜像以 scheduler 的 uid 10001、在同一个宿主文件系统上对恢复目录做一次写事务，必须 exit 0。它是一次
    普通的 `backfill --target extract`（DR-R10-4）：执行真实的窗口 UPDATE（把窗内 `failed` 条目重置为待抓取），写 `run_started` /
    `run_completed` 两条运行事件；按正常写入路径打开数据库，所以也按当前配置登记配置版本（配置与备份时不同就轮换出一个新版本）。
-   **前提是这个未来窗口里没有条目**，UPDATE 影响 0 行；窗内若有 `failed` 条目，探针会把它们重置（DR-R11-4）。先在宿主上用第 4 步
-   检查恢复库的同一种方式查一次（只读查询），结果必须是 `0`，不是 `0` 就停下排查，不要运行探针：
+   **前提是这个未来窗口里没有条目**，UPDATE 影响 0 行；窗内若有 `failed` 条目，探针会把它们重置（DR-R11-4）。窗口与 v0.10.4 的
+   UPDATE 完全一样：`created_at` 取前 19 个字符、`T` 换成空格之后落在 `[2099-01-01 00:00:00, 2099-01-02 00:00:00)`（v0.10.4
+   `RESET_FAILED_IN_WINDOW_SQLITE_SQL`，`--date-to` 取次日零点、不含）。先在宿主上用第 4 步检查恢复库的同一种方式、用同一个窗口查
+   一次（只读查询；数整个窗口，不论状态），结果必须是 `0`，不是 `0` 就停下排查，不要运行探针（DR-R12-2）：
    ```sh
-   sqlite3 data-restored/rss-ai-news.db "SELECT COUNT(*) FROM feed_entries WHERE created_at >= '2099-01-01'"
+   sqlite3 data-restored/rss-ai-news.db "SELECT COUNT(*) FROM feed_entries WHERE replace(substr(created_at, 1, 19), 'T', ' ') >= '2099-01-01 00:00:00' AND replace(substr(created_at, 1, 19), 'T', ' ') < '2099-01-02 00:00:00'"
    ```
    然后运行探针：
    ```sh

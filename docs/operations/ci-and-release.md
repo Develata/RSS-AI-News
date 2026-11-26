@@ -340,7 +340,8 @@ workflow 发布 GHCR images 并创建 GitHub Release（自 github-release job �
 升级后的镜像跑 `publish-maintenance`，exit 0 之后（仍有待改名的本地报告时导出拒绝，DR-R10-1）再从升级后的库导出升级以来发布过的记录和文章，把备份恢复到
 **新的空库**（`createdb -T template0` 后 `pg_restore --exit-on-error`）或**空目录**（SQLite 整个备份集，目录继承原数据目录的
 属主、组、权限和 ACL，`PRAGMA integrity_check` 为 `ok`，切换前用旧镜像以 uid 10001 对它做一次写事务，DR-R9-5；那次写事务的未来
-窗口必须没有条目，否则会重置它们，DR-R11-4），校验后再切换，启动旧版 writer 前用 [rollback/](./rollback/) 的脚本标记；不要用 `pg_restore --clean` 恢复进升级后的库，
+窗口必须没有条目：它实际重置的是窗口 `[2099-01-01 00:00:00, 2099-01-02 00:00:00)` 里 `failed` 的条目，按 v0.10.4 的规范化比较
+`created_at`，DR-R11-4、DR-R12-2），校验后再切换，启动旧版 writer 前用 [rollback/](./rollback/) 的脚本标记；不要用 `pg_restore --clean` 恢复进升级后的库，
 也不要把 SQLite 备份放回当前 `-wal` / `-shm` 旁边（DR-R8-4）。**逐条执行，任何一步失败就停下**，不要整段粘贴（前一条失败后后面照样会跑）；写成脚本时以 `set -e` 开头，
 并按清单第 6 步用 `if` 包住可能正常非零退出的 `migrate check`。
 
