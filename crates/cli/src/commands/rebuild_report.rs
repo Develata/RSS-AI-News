@@ -114,7 +114,12 @@ pub async fn run(
     let markdown_bytes = u32::try_from(report.markdown_content.len()).unwrap_or(u32::MAX);
     let (output_path, markdown) = match args.output.clone() {
         Some(path) => {
-            std::fs::write(&path, &report.markdown_content)?;
+            // R11-5: atomic and durable, never through a link or into a
+            // FIFO: a path that exists must be a regular file.
+            refuse_non_regular_output(&path)?;
+            rss_ai_news_publish::replace_file_atomically(&path, report.markdown_content.as_bytes())
+                .await
+                .map_err(RuntimeError::from)?;
             (Some(path.display().to_string()), None)
         }
         None => (None, Some(report.markdown_content)),
@@ -128,4 +133,45 @@ pub async fn run(
         items: u32::try_from(items).unwrap_or(u32::MAX),
         markdown,
     })
+}
+
+/// R11-5: `--output` names a regular file or nothing: anything else that
+/// exists there (a symlink, a FIFO, a socket, a device, a directory) is
+/// refused from its `symlink_metadata` alone, without opening it.
+fn refuse_non_regular_output(path: &std::path::Path) -> Result<(), CliError> {
+    let file_type = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata.file_type(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(CliError::Io(error)),
+    };
+    if file_type.is_file() {
+        return Ok(());
+    }
+    Err(CliError::RebuildOutputNotARegularFile {
+        path: path.display().to_string(),
+        kind: special_file_kind(&file_type),
+    })
+}
+
+fn special_file_kind(file_type: &std::fs::FileType) -> &'static str {
+    if file_type.is_symlink() {
+        return "symlink";
+    }
+    if file_type.is_dir() {
+        return "directory";
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if file_type.is_fifo() {
+            return "FIFO";
+        }
+        if file_type.is_socket() {
+            return "socket";
+        }
+        if file_type.is_block_device() || file_type.is_char_device() {
+            return "device";
+        }
+    }
+    "special file"
 }

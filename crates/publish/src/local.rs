@@ -323,6 +323,26 @@ fn next_content_temp_name(content_sha: &str) -> String {
     )
 }
 
+/// R11-5: writes `contents` to `dest` atomically, by the publish write's
+/// own steps: a new temp file in `dest`'s directory (`create_new`, 0600 on
+/// Unix, fsynced), given the final mode (`dest`'s current one, or the
+/// directory's default create mode), renamed over `dest`, then the
+/// directory fsynced. `dest` itself is never opened; the caller has
+/// checked that it is a regular file or absent. A missing directory is an
+/// error, as `fs::write` would give; the temp file is removed on failure.
+pub async fn replace_file_atomically(dest: &Path, contents: &[u8]) -> Result<(), PublishError> {
+    let dir = match dest.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let temp = write_temp(dir, contents).await?;
+    if let Err(error) = commit_temp(&temp, dest, dir).await {
+        remove_temp(&temp).await;
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// R11-1, round 6 BLOCKER 1: the directory the report path `local_path`
 /// resolves to now (a relative path against the working directory, as at
 /// staging) must be the directory its report was staged in, `staged_dir`,

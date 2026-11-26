@@ -178,6 +178,13 @@ migration 0011 从 v0.10.4 遗留数据隔离的记录（"legacy"，没有记录
 ### `rebuild-report`
 - `--publish-id <I64>` **或** `--date <YYYY-MM-DD>`：互斥
 - `--output <PATH>`：写入文件；省略时 pretty 模式 stdout 只输出 Markdown 正文，JSON 模式放入 `summary.markdown`
+  - 原子、持久地写入（R11-5，与发布写本地报告同一套步骤）：在同一目录建新的临时文件（`create_new`，Unix 上 0600）、写入并 fsync，
+    设为最终权限（被替换文件的权限，否则该目录默认的创建权限），改名覆盖 `<PATH>`，再 fsync 目录。目录不存在时报错（exit 1），与之前
+    相同
+  - `<PATH>` 已存在而不是普通文件（symlink、FIFO、socket、设备、目录）→ 拒绝，exit 1，什么都不写，也从不打开它；JSON `errors[]` 的
+    kind 为 `rebuild_output_not_a_regular_file`，消息 `rebuild-report --output <PATH>: it is a <symlink|FIFO|socket|device|directory>,
+    not a regular file; nothing was written and it was not opened (inspect it; replace or remove it only deliberately, then run
+    again)`
 
 ### `migrate`
 - 子动作：`migrate run` / `migrate check`

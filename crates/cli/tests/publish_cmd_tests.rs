@@ -1449,6 +1449,144 @@ async fn publish_maintenance_lists_every_pending_rename() {
     );
 }
 
+/// R11-5: a published local record, and the `rebuild-report --publish-id
+/// <id> --output <path>` invocation for it.
+struct Rebuildable {
+    temp: TempDir,
+    publish_record_id: i64,
+    committed: Vec<u8>,
+}
+
+async fn rebuildable() -> Rebuildable {
+    let temp = TempDir::new().expect("temp dir");
+    let db_path = temp.path().join("rss.sqlite");
+    write_config(temp.path(), &db_path, &temp.path().join("output"));
+    let pool = migrated_pool(&db_path).await;
+    seed_persisted_article(&pool, "ai").await;
+    pool.close().await;
+    let cli = cli_for(temp.path(), "ai");
+    let first = publish::run(&cli, publish_args(&cli))
+        .await
+        .expect("publish runs");
+    let committed = fs::read(first.local_path.as_deref().expect("local path")).unwrap();
+    Rebuildable {
+        temp,
+        publish_record_id: first.publish_record_id,
+        committed,
+    }
+}
+
+fn rebuild_cli(case: &Rebuildable, output: &Path) -> (Cli, RebuildReportArgs) {
+    let args = RebuildReportArgs {
+        publish_id: Some(case.publish_record_id),
+        date: None,
+        output: Some(output.to_path_buf()),
+    };
+    let mut cli = cli_for(case.temp.path(), "ai");
+    cli.command = Command::RebuildReport(args.clone());
+    (cli, args)
+}
+
+/// R11-5, round 6 dry-run BLOCKER 2: `--output P` where P is a symlink to
+/// Q. Writing would go through the link into Q. Refused (exit 1), nothing
+/// written: Q unchanged, P still the link.
+#[cfg(unix)]
+#[tokio::test]
+async fn rebuild_report_refuses_an_output_that_is_a_symlink() {
+    let case = rebuildable().await;
+    let q = case.temp.path().join("q.md");
+    fs::write(&q, b"q stays").unwrap();
+    let p = case.temp.path().join("p.md");
+    std::os::unix::fs::symlink(&q, &p).unwrap();
+    let (cli, args) = rebuild_cli(&case, &p);
+
+    let refused = rebuild_report::run(&cli, &args).await;
+
+    let error = refused.expect_err("refused");
+    assert_eq!(error.exit_code(), ExitCode::RuntimeError, "{error}");
+    assert!(error.display_user().contains("symlink"), "{error}");
+    assert_eq!(fs::read(&q).unwrap(), b"q stays");
+    assert!(fs::symlink_metadata(&p).unwrap().file_type().is_symlink());
+}
+
+/// Opens the FIFO at `path` for reading on another thread when dropped, so a
+/// writer blocked on it (the behaviour under test failing) can finish.
+struct FifoReaderOnDrop(std::path::PathBuf);
+
+impl Drop for FifoReaderOnDrop {
+    fn drop(&mut self) {
+        let path = self.0.clone();
+        std::thread::spawn(move || drop(fs::File::open(path)));
+    }
+}
+
+/// R11-5: `--output P` where P is a FIFO nobody reads. Opening it to write
+/// would wait for a reader forever. Refused within the test's time limit,
+/// P never opened.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rebuild_report_refuses_an_output_that_is_a_fifo() {
+    let case = rebuildable().await;
+    let p = case.temp.path().join("fifo.md");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&p)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let _reader = FifoReaderOnDrop(p.clone());
+    let (cli, args) = rebuild_cli(&case, &p);
+
+    let run = tokio::spawn(async move {
+        rebuild_report::run(&cli, &args)
+            .await
+            .map_err(|error| (error.exit_code(), error.display_user()))
+    });
+    let refused = tokio::time::timeout(std::time::Duration::from_secs(10), run).await;
+
+    let refused = refused.expect("rebuild-report waited on the FIFO").unwrap();
+    let (code, message) = refused.expect_err("refused");
+    assert_eq!(code, ExitCode::RuntimeError, "{message}");
+    assert!(message.contains("FIFO"), "{message}");
+}
+
+/// R11-5: `--output P` over a regular 0640 file: replaced atomically — a new
+/// file renamed over P (a hard link to the old P keeps the old bytes),
+/// with P's mode (0640) and the rebuilt bytes; no temp file left.
+#[cfg(unix)]
+#[tokio::test]
+async fn rebuild_report_replaces_a_regular_output_atomically_keeping_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let case = rebuildable().await;
+    let dir = case.temp.path().join("out");
+    fs::create_dir(&dir).unwrap();
+    let p = dir.join("p.md");
+    fs::write(&p, b"old bytes").unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o640)).unwrap();
+    let old = dir.join("old-link.md");
+    fs::hard_link(&p, &old).unwrap();
+    let (cli, args) = rebuild_cli(&case, &p);
+
+    rebuild_report::run(&cli, &args)
+        .await
+        .expect("rebuild-report runs");
+
+    assert_eq!(fs::read(&p).unwrap(), case.committed);
+    assert_eq!(
+        fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert_eq!(
+        fs::read(&old).unwrap(),
+        b"old bytes",
+        "a new file, renamed over P"
+    );
+    let left: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left.len(), 2, "{left:?}");
+}
+
 /// R10-3 (F2) through the real CLI: `publish-maintenance` completes a
 /// rename the crash left (after one lease): exit 0, P holds the committed
 /// bytes, and P keeps the mode of the file it replaced (0644).
