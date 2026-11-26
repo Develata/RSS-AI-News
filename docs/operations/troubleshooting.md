@@ -390,18 +390,21 @@ WHERE target_kind = 'article' AND target_id = ?;
       - `report_missing`：临时文件已不在，`P` 上也不是提交的那份报告（或不是普通文件）。按下一行的 `hint:`，在同一服务里（同上的
         `docker compose … run`）运行 `rss-ai-news --config-dir /app/configs rebuild-report --publish-id <ID> --output <P>`，再运行
         `publish-maintenance`。`rebuild-report --output` 原子写入（R11-5）：在 P 的目录里新建一个临时文件（0600）写入并 fsync，按发布
-        的同一规则给最终权限（沿用被替换文件的权限，没有旧文件时取该目录的默认创建权限），改名替换 P，再 fsync 目录。P 已存在却
+        的同一规则给最终权限（沿用被替换文件的权限，没有旧文件时取该目录的默认创建权限），改名替换 P，再 fsync 目录（只在 Unix 上，
+        包括容器内；原生 Windows 不 fsync 目录，DR-R12-3）。P 已存在却
         不是普通文件（符号链接、FIFO、socket、设备、目录）时它拒绝，exit 1（JSON `errors[]` 的 kind `rebuild_output_not_a_regular_file`，
         消息 `rebuild-report --output <P>: it is a <symlink|FIFO|…>, not a regular file; nothing was written and it was not opened …`），
         什么都不写，也不打开 P：这时**停下**，查看 P 是什么、为什么在那里；不要手工删除或替换它，确需这样做，先把原因和做法写进
-        handoff，再重建（DR-R11-3）。P 的目录不存在时它同样 exit 1（`local IO failure: …`）。
+        handoff，再重建（DR-R11-3）。P 的目录不存在时它同样 exit 1，消息为 `publish: local IO failure: …`（JSON `errors[]` 的 kind
+        `runtime`，DR-R12-3）。
         重建之后仍是 `report_missing`，说明提交之后改过渲染相关的配置（显示名、模板），重建的字节与提交时不同（ADR 0012 §3 B2）：先把
         配置恢复成提交时的那份再重建；做不到时走下面的 **G2 人工出口**。
 
         **G2 人工出口**（ADR 0012 §3 B2；只用于本步点名的两种情形：上面重建后仍是 `report_missing`，以及下面 R11-1 的目录不一致），
         **按这个顺序**：
         1. 用上面的 `rebuild-report --publish-id <ID> --output <P>` 重建 P，不要用别的方式写 P。P 是记录里的 `local_path`，经路径上
-           现在的目录与链接写到它当前通向的位置；它已经原子写入并 fsync 了文件和目录；
+           现在的目录与链接写到它当前通向的位置。它原子写入，文件数据已 fsync；目录的 fsync 只在 Unix（包括容器内）上做——原生 Windows
+           上持久性只覆盖文件的数据，不覆盖改名后的目录项（DR-R12-3）；
         2. 确认重建的报告就是这条记录的快照（`rebuild-report` 按记录的快照渲染，文章相同），写进 handoff；
         3. 在升级后的库上手工清掉这一条的标记，**必须恰好影响 1 行**：
            `UPDATE publish_records SET local_pending_rename = NULL WHERE id = <ID> AND local_pending_rename = '<temp_path>';`
