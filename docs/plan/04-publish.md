@@ -219,7 +219,8 @@ uid> | group <gid> ≠ <写入者 gid>，以 ", " 连接>; <P> keeps its ACL and
 `fstat` 核对为普通文件（`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` 打开），否则拒绝：`the temp file <T> is <a symbolic link | a FIFO | …>,
 not a regular file; it is left as it is and nothing was renamed`；然后先 `fchmod(0600)`；P 有 ACL 时 `fsetxattr` 是最后一次权限修改
 （之后不 chmod，P 的特殊权限位不带过来）；P 没有 ACL 而是链接时不移除继承的 ACL、设链接目标的权限（同 489cf90）；是普通文件时
-`fremovexattr` 再 `fchmod`；`ENOTSUP` 时只 `fchmod`。任何拒绝或 ACL 失败之后 T 都是 0600。其它 Unix 仍按路径 chmod。
+`fremovexattr` 再 `fchmod`；`ENOTSUP` 时只 `fchmod`。收紧成功之后的任何拒绝或 ACL 失败，T 都是 0600；T 不是普通文件、打开失败
+或收紧本身失败时 T 保持原样。其它 Unix 仍按路径 chmod。
 **Windows 限制**：临时文件继承目录 ACL，`set_permissions` 只能复制只读位，被替换文件的显式 DACL 不会保留，
 写入期间临时文件的可读范围也由目录 ACL 决定；需要时应收紧输出目录本身的 ACL。
 

@@ -458,7 +458,7 @@ ACL（chmod 也跟随它）。K-c：上一次尝试留下的 T 可能已有最�
 旧掩码短暂成为组读权。K-d：权限位在 ACL 之前读取，两次读取之间一次合法的 ACL 修改之后，最后的 chmod 用旧权限位重新放开了掩码。
 K-e：ACL 装上之后 chmod 失败（例如系统调用过滤返回 `EPERM`），T 带着放开的 ACL 留下。现在 Linux 上 `commit_temp` 经 T 的一个描述符、
 按固定顺序处理（`prepare_temp_blocking`）：
-1. T 必须是普通文件：打开之前先 `lstat`（设备节点从不被打开），再以 `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` 打开、对描述符
+1. T 必须是普通文件：打开之前先 `lstat`（此时在那里的设备节点不会被打开；`lstat` 与打开之间才换上的仍会被打开），再以 `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` 打开、对描述符
    `fstat` 再核对一次；否则拒绝，写明 T，T 保持原样，标记保留：`local IO failure: the temp file <T> is <a symbolic link | a FIFO |
    a socket | a device | a directory | a special file>, not a regular file; it is left as it is and nothing was renamed`（K-b）。
 2. 先 `fchmod(0600)`（K-c）；失败：`cannot make the temp file <T> private (mode 600): <errno>; its permissions are not confirmed and
@@ -473,11 +473,12 @@ K-e：ACL 装上之后 chmod 失败（例如系统调用过滤返回 `EPERM`）�
 5. 关闭描述符，改名，fsync 目录。
 
 最后一步 `fchmod` 失败：`cannot set the mode <八进制> on the temp file <T>: <errno>`；打开、`fstat` 失败：`cannot open the temp file <T>:
-…`、`cannot read the owner of the temp file <T>: …`；其余消息同 R13-1。所以任何拒绝或 ACL 失败之后 T 都是 0600；只有 ACL 已装上
-（或权限已设好）之后改名本身失败，T 才带着 P 的权限留下。其它 Unix 仍按路径 chmod（不变）。测试（Linux，改属主、属组与切换用户
+…`、`cannot read the owner of the temp file <T>: …`；其余消息同 R13-1。所以收紧成功之后的任何拒绝或 ACL 失败，T 都是 0600；T 不是普通文件、打开或 `fstat`
+失败、收紧本身失败时，T 保持原样（权限未确认）；只有 ACL 已装上（或权限已设好）之后改名本身失败，T 才带着 P 的权限留下。
+重用的 T（P 是没有 ACL 的链接时）保留它已有的访问 ACL：可能是继承的默认 ACL，也可能是上一次尝试装上的 ACL。其它 Unix 仍按路径 chmod（不变）。测试（Linux，改属主、属组与切换用户
 读取的需 root）：`a_link_to_a_report_without_an_acl_keeps_the_inherited_acl`（K-a，以文件属组里的另一个 uid 实际读取）、
-`a_temp_that_is_not_a_regular_file_is_refused`（K-b：链接与 FIFO）、`a_reused_temp_is_made_private_before_a_refusal`（K-c，T 的
-前一次状态直接构造）、`an_installed_acl_is_the_last_permission_change`（K-d / K-e：同一 inode 上的过时权限位无法确定性地构造；
+`a_temp_that_is_not_a_regular_file_is_refused`（K-b：链接与 FIFO）、`a_reused_temp_is_made_private_before_a_refusal`（K-c，同一 T 两次
+提交：第一次 P 处是目录、改名失败，T 留在默认创建权限 `0640`、继承的具名项有效；第二次被拒）、`an_installed_acl_is_the_last_permission_change`（K-d / K-e：同一 inode 上的过时权限位无法确定性地构造；
 以 P 的 setgid 位观察"装 ACL 之后没有 chmod"——只有 chmod 会带上它），runtime 经 maintenance：
 `a_temp_replaced_by_a_link_keeps_its_mark_and_the_link_target`。
 J2（2026-11-27，仅文档；回滚 runbook 由实现者 B 维护）：撤回 I2 对目录情形的扩大，G2 的手工出口收回到 `report_missing`。R11-1 的
