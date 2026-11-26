@@ -245,7 +245,11 @@ WHERE target_kind = 'article' AND target_id = ?;
         limited until <时刻> …; the record is left for a later run`。记录原样留着（没有 claim，没有写 GitHub），只有之后**命中同一条
         记录**的运行才会发送它（DR-R10-4）：普通记录要在那个时刻之后对同一天再跑一次——`--category <K> publish --date <D>`，或 D 在
         `target_timezone` 里仍是今天时的 scheduler 运行——它们用同一个 active 键。换了日期的运行（例如第二天的 scheduler）为那一天新建
-        记录，不碰这一条，它的快照仍占着其中的文章，第二天的日报选不到它们，所以 D 过去之后要手工 `publish --date <D>`。`--force`
+        记录，不碰这一条，它的快照仍占着其中的文章，第二天的日报选不到它们。D 过去之后要发送它只能手工
+        `--category <K> publish --date <D>`，而且**先跑下面的同日查询**（分类 K、日期 D，DR-R11-1）：结果里除这条被留下的 active 键
+        记录本身以外，没有别的已发布或未决记录，才可以手工发布。查得到别的记录（例如同一天另一条已由 `--found` 确认的 `--force`
+        记录，写的是同一路径 P）就**不要发布**：这次发布会把那份已确认的报告替换成这条记录的快照，而目的地占用检查只拦其他分类的
+        记录。参照下面 `--force` 记录的已知限制人工处理（先核实远端回执，再决定这条记录的去留），写进 handoff。`--force`
         记录连同一天的普通重跑也命中不了（普通发布用 active 键，不用它的 render 版本），按
         [ADR 0012 §Consequences](../adr/0012-per-stage-publish-budget-and-snapshot-ownership.md#负面后果--代价) 里 `--force` 记录无法
         定向续跑的已知限制人工处理

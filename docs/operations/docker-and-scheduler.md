@@ -181,7 +181,9 @@ docker run --rm --env-file .env \
    `--found` 一律被拒绝；legacy 记录的报告在另一仓库或分支时用 `--found <ID> --target <owner/repo:branch> --path <P> [--commit <SHA>]`
    （`--target` 只用于 legacy 行，需 `--found` 与 `--path`）。`unknown` 证据项不是"不在"；"changed after its evidence was gathered"
    的拒绝要重新列出。限流等待中的 `publish` exit 1 不发送：之后对同一天再跑（同一个 active 键）才会发送那条记录，换了日期的运行
-   不碰它，`--force` 记录连同一天的普通重跑也命中不了（DR-R10-4）；`publish_local_file_missing` 按消息里的
+   不碰它，`--force` 记录连同一天的普通重跑也命中不了（DR-R10-4）。D 过去之后手工 `--category <K> publish --date <D>` 之前，先跑
+   第 8 步的同日查询：除这条记录本身外还查得到已发布或未决的记录（例如同一天 `--found` 确认的 `--force` 记录）就不要发布，按
+   `--force` 记录的已知限制人工处理，写进 handoff（DR-R11-1）；`publish_local_file_missing` 按消息里的
    `rebuild-report --publish-id <ID> --output <P>` 补救；模板渲染出空段、`.`、`..` 的路径发送时报 `invalid_path`，记录转为 `failed`，
    改正模板后按第 8 步的同日守卫补发（细节见第 8 步）。
    自动核对从不释放文章，未确认的记录
