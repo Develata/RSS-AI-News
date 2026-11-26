@@ -1114,3 +1114,72 @@ async fn a_refused_acl_copy_keeps_the_mark_and_the_temp_private() {
     let group = format!("group {} \u{2260} {gid}", gid.wrapping_add(4242));
     assert!(messages[0].contains(&group), "{}", messages[0]);
 }
+
+/// R14-1, round 9 review BLOCKER 2 (K-b), through the maintenance: the kept
+/// temp path of a committed store has been replaced by a link to Q, the
+/// report of another record, whose ACL limits who may read it. The rename is
+/// refused, naming the temp file: Q keeps its ACL, mode and bytes, P is as it
+/// was, and the mark is kept with one `publish_local_rename_pending`.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_temp_replaced_by_a_link_keeps_its_mark_and_the_link_target() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, pool) = make_test_pool().await;
+    let output_dir = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(output_dir.path()).unwrap();
+    let q = dir.join("q.md");
+    std::fs::write(&q, "another report").unwrap();
+    if !setfacl_or_skip(&["-m", "u:4242:r,g::-"], &q) {
+        return;
+    }
+    let (q_acl, q_mode) = (
+        getfacl(&q),
+        std::fs::metadata(&q).unwrap().permissions().mode(),
+    );
+    let dest = dir.join("report.md");
+    std::fs::write(&dest, "old report").unwrap();
+    let temp = dir.join(format!(
+        ".rss-ai-news.{}.0.0.0.tmp",
+        rss_ai_news_publish::git_blob_sha(b"committed")
+    ));
+    std::os::unix::fs::symlink(&q, &temp).unwrap();
+    let id = old_pending_rename(&pool, &dest, &temp, 3600).await;
+    let flow = short_lease_flow(
+        pool.clone(),
+        Arc::new(LocalFsTarget::new(output_dir.path().to_path_buf())),
+    );
+
+    flow.store_local(store_opts(fixed_time())).await;
+
+    assert!(pending_rename(&pool, id).await.is_some(), "mark kept");
+    assert_eq!(getfacl(&q), q_acl, "Q keeps its ACL");
+    assert_eq!(std::fs::metadata(&q).unwrap().permissions().mode(), q_mode);
+    assert_eq!(std::fs::read_to_string(&q).unwrap(), "another report");
+    assert!(std::fs::symlink_metadata(&dest).unwrap().is_file());
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "old report");
+    assert!(
+        std::fs::symlink_metadata(&temp)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let messages: Vec<String> = sqlx::query_scalar(
+        "SELECT message FROM run_events WHERE event_kind = 'publish_local_rename_pending' \
+         AND target_id = ?",
+    )
+    .bind(id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(
+        messages[0].contains("is a symbolic link"),
+        "{}",
+        messages[0]
+    );
+    assert!(
+        messages[0].contains("later maintenance runs retry it"),
+        "{}",
+        messages[0]
+    );
+}
