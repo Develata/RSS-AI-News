@@ -258,7 +258,8 @@ WHERE target_kind = 'article' AND target_id = ?;
         [ADR 0012 §Consequences](../adr/0012-per-stage-publish-budget-and-snapshot-ownership.md#负面后果--代价) 里 `--force` 记录无法
         定向续跑的已知限制人工处理
       - 本地报告已提交、临时文件却没改名到位：每次 `publish` / `publish-all` 入口的维护步骤都会重试，失败时发 `publish_local_rename_pending`
-        警告（`report recorded but not yet in place at <P> …; the next run renames it`）。临时文件已不在、`P` 也不是那份报告时发
+        警告（`report recorded but not yet in place at <P>: …; a later run retries the rename (a refused one only after P is dealt
+        with)`）。临时文件已不在、`P` 也不是那份报告时发
         `publish_local_file_missing`，消息给出补救命令 `rss-ai-news rebuild-report --publish-id <ID> --output <P>`：在同一容器挂载里
         照做，改名标记在报告就位之前一直保留。P 不是普通文件（符号链接、FIFO、socket、设备、目录）时这条命令拒绝、什么都不写，
         按回滚第 3 步的同一做法停下检查（DR-R11-3）。`publish_local_rename_pending` 的说明是 `now resolves to the directory …`（路径上
@@ -395,16 +396,19 @@ WHERE target_kind = 'article' AND target_id = ?;
       - `report_missing`：临时文件已不在，`P` 上也不是提交的那份报告（或不是普通文件）。按下一行的 `hint:`，在同一服务里（同上的
         `docker compose … run`）运行 `rss-ai-news --config-dir /app/configs rebuild-report --publish-id <ID> --output <P>`，再运行
         `publish-maintenance`。`rebuild-report --output` 原子写入（R11-5）：在 P 的目录里新建一个临时文件（0600）写入并 fsync，按发布
-        的同一规则给最终权限（沿用被替换文件的权限，没有旧文件时取该目录的默认创建权限；Linux 上还复制被替换文件的 POSIX 访问 ACL，
-        R12-1），改名替换 P，再 fsync 目录（只在 Unix 上，
+        的同一规则给最终权限（沿用被替换文件的权限，没有旧文件时取该目录的默认创建权限；Linux 上，P 有访问 ACL 时只在 P 是普通文件、
+        属主与属组都和写入者相同时复制它，否则拒绝；P 没有 ACL 时去掉临时文件从目录默认 ACL 继承来的 ACL，R13-1），改名替换 P，再
+        fsync 目录（只在 Unix 上，
         包括容器内；原生 Windows 不 fsync 目录，DR-R12-3）。P 已存在却
         不是普通文件（符号链接、FIFO、socket、设备、目录）时它拒绝，exit 1（JSON `errors[]` 的 kind `rebuild_output_not_a_regular_file`，
         消息 `rebuild-report --output <P>: it is a <symlink|FIFO|…>, not a regular file; nothing was written and it was not opened …`），
         什么都不写，也不打开 P：这时**停下**，查看 P 是什么、为什么在那里；不要手工删除或替换它，确需这样做，先把原因和做法写进
         handoff，再重建（DR-R11-3）。P 的目录不存在时它同样 exit 1，消息为 `publish: local IO failure: …`（JSON `errors[]` 的 kind
-        `runtime`，DR-R12-3）。Linux 上复制访问 ACL 失败时同样 exit 1、kind `runtime`：`publish: local IO failure: cannot read the
-        access ACL of <P>: …` 或 `… cannot copy the access ACL of <P>: …`；P 不被替换，临时文件已删除。修好文件系统或 ACL 再重建；
-        这时不能进入 G2 人工出口（G2 的第 1 步就是这次重建）。
+        `runtime`，DR-R12-3）。Linux 上 ACL 这一步不成时同样 exit 1、kind `runtime`，P 不被替换、保留它的 ACL，临时文件已删除：拒绝是
+        `publish: local IO failure: cannot keep the access ACL of <P>: <原因>; <P> keeps its ACL and is left as it is`（原因见下面
+        `failed` 里的 ACL 一条），其它失败是 `cannot read the access ACL of <P>: …`、`cannot copy the access ACL of <P>: …`、`cannot read
+        the owner of <路径>: …` 或 `cannot remove the access ACL the temp file <T> inherited (it replaces <P>, which has none): …`。按
+        下面 ACL 一条的做法处理后再重建；在那之前不能进入 G2 人工出口（G2 的第 1 步就是这次重建，DR-R13-2）。
         重建之后仍是 `report_missing`，说明提交之后改过渲染相关的配置（显示名、模板），重建的字节与提交时不同（ADR 0012 §3 B2）：先把
         配置恢复成提交时的那份再重建；做不到时走下面的 **G2 人工出口**。
 
@@ -439,29 +443,38 @@ WHERE target_kind = 'article' AND target_id = ?;
             - 其它错误（`Permission denied`、`Too many levels of symbolic links`、I/O 错误等）：排除原因，再运行 `publish-maintenance`；
 
             重跑之后若报上面 R11-1 的目录不一致，或暂存目录解析不出，按上面**停下**；
-
-        **停下清单**（DR-R13-1；每条停下的记录都写进 handoff）：
-        - 这条记录：`SELECT id, category_key, report_date, state, local_path, local_pending_rename, local_stored_at FROM publish_records
-          WHERE id = <ID>;`
-        - P（`local_path`）、`temp_path`，以及消息里的两个目录（`<当前>` / `<P 的目录>` 与 `<暂存>`）；
-        - 两个目录各自的 `ls -la`，在同一服务里看（与 maintenance 看到的一样）：`docker compose -f docker-compose.scheduler.yml run --rm
-          --no-deps --entrypoint /bin/ls rss-ai-news-scheduler -la <目录>`；解析不出的目录记下 `ls` 的报错；
-        - P 所在目录下的其他记录：按 `local_path` 的前缀找，`<D>` 是 P 去掉文件名的部分，拼写与 `local_path` 一致（例如
-          `output/AI/2026`），两方言通用：
-          `SELECT id, category_key, report_date, state, local_path, local_pending_rename FROM publish_records WHERE id <> <ID> AND
-          substr(local_path, 1, length('<D>/')) = '<D>/' ORDER BY id;`
-          （它只找到拼写相同的路径；经别的链接、别的拼写到达同一目录的记录不会出现，`ls -la` 里的文件要逐个对上）；
-        - `publish-maintenance --output-format json` 的完整输出（`pending_renames_left[]` 里有 `temp_path` 与 `detail`）。
-        - 复制访问 ACL 失败（Linux，R12-1）：`record <ID> <P> (failed): not completed: local IO failure: cannot read the access ACL of
-          <P>: …` 或 `… cannot copy the access ACL of <P>: …`。什么都没改名，P 不变，标记保留：修好文件系统或 ACL（消息末尾给出
-          errno），再运行 `publish-maintenance`。**不要**手工清标记，也不要走 G2 人工出口；
+        - P 的访问 ACL 不能保留（Linux，R13-1，Develata J1）：`record <ID> <P> (failed): not completed: local IO failure: cannot keep
+          the access ACL of <P>: <原因>; <P> keeps its ACL and is left as it is`。`<原因>` 按这个顺序、以 `, ` 连接：`it is a symbolic
+          link`（或 `it is not a regular file`）、`owner <uid> ≠ <写入者 uid>`、`group <gid> ≠ <写入者 gid>`；P 是链接时，属主与属组
+          是链接目标的。ACL 只在 P 是普通文件、属主与属组都和写入者（scheduler，uid/gid 10001）相同时才会被复制，否则换上新文件可能
+          让别人读到原来读不到的报告。其它失败：`cannot read the access ACL of <P>: …`（ACL 的大小一直在变时以 `(os error 34)` 结尾）、
+          `cannot copy the access ACL of <P>: …`、`cannot read the owner of <路径>: …`、`cannot remove the access ACL the temp file <T>
+          inherited (it replaces <P>, which has none): …`。这几种都是：什么都没改名，P 和它的 ACL 不变，标记保留，留下的临时文件仍是
+          0600。先查看 P：`ls -ln <P>` 和 `getfacl <P>`（P 是链接时也看它的目标），**有意识地**决定怎么办——例如把 P 改成写入者的属主与
+          属组，或去掉它的 ACL（`setfacl -b <P>`，这会改变谁能读它）——把决定和理由写进 handoff，再运行 `publish-maintenance`。
+          **不要**手工清标记，也不要走 G2 人工出口（DR-R13-2）；
         - 没有 `local_path`（`record <ID> (no local_path) (failed): not completed: no local_path is recorded: where its report goes is
           unknown`），或 `local_stored_at` 为空、读不出（`… local_stored_at is missing or unreadable: when it committed is unknown`）
           的行（R11-4）：程序不会这样写，停下排查。后一种行 maintenance 不会去改名，只在最后的清单里列出（R12-2）。
 
+      **停下清单**（DR-R13-1；每条停下的记录都写进 handoff）：
+      - 这条记录：`SELECT id, category_key, report_date, state, local_path, local_pending_rename, local_stored_at FROM publish_records
+        WHERE id = <ID>;`
+      - P（`local_path`）、`temp_path`，以及消息里的两个目录（`<当前>` / `<P 的目录>` 与 `<暂存>`）；
+      - 两个目录各自的 `ls -la`，在同一服务里看（与 maintenance 看到的一样）：`docker compose -f docker-compose.scheduler.yml run --rm
+        --no-deps --entrypoint /bin/ls rss-ai-news-scheduler -la <目录>`；解析不出的目录记下 `ls` 的报错；
+      - P 所在目录下的其他记录：按 `local_path` 的前缀找，`<D>` 是 P 去掉文件名的部分，拼写与 `local_path` 一致（例如
+        `output/AI/2026`），两方言通用：
+        `SELECT id, category_key, report_date, state, local_path, local_pending_rename FROM publish_records WHERE id <> <ID> AND
+        substr(local_path, 1, length('<D>/')) = '<D>/' ORDER BY id;`
+        （它只找到拼写相同的路径；经别的链接、别的拼写到达同一目录的记录不会出现，`ls -la` 里的文件要逐个对上）；
+      - `publish-maintenance --output-format json` 的完整输出（`pending_renames_left[]` 里有 `temp_path` 与 `detail`）。
+
       排除不了的 `report_missing` 或 `failed`：停下，不要继续回滚，不要绕过导出的拒绝。
 
-      不要手工 `mv` 临时文件：临时文件提交前一直是 0600，手工改名得到的报告别的 uid 读不了，原来的权限也丢了（DR-R10-1）。
+      不要手工 `mv` 临时文件：临时文件在提交前、以及 ACL 这一步失败或拒绝之后都是 0600，手工改名得到的报告别的 uid 读不了，原来的
+      权限也丢了（DR-R10-1）；只有改名本身失败时（ACL 与权限步骤已经做完），留下的临时文件已带上 P 的权限位（以及复制来的 ACL，
+      DR-R13-2）。
    2. 再从升级后的库导出升级以来发布过的记录，以及仍结果未知的记录：记录 id、分类、日期、远端回执
       （`remote_target` / `commit_sha` / `remote_published_at`）、本地回执（`local_path` / `local_stored_at`）、未决写入的证据
       （`unverified_write_path` / `unverified_write_blob_shas` / `unverified_write_authorized_at`）和快照文章 id。在 compose
