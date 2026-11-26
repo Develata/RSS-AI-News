@@ -119,17 +119,24 @@ migration 0011 从 v0.10.4 遗留数据隔离的记录（"legacy"，没有记录
 路径打开数据库（执行待应用的迁移、登记配置版本）；只处理本地文件，不访问 GitHub。
 - 只处理提交已超过一个发布 lease（`[lease].publish_duration_seconds`，默认 600 s）的待改名记录；更晚提交的留给它自己的运行。回滚时
   先停掉所有写入者、等满一个 lease 再运行
-- 之后列出**所有**仍有 `local_pending_rename` 的记录（不论多久之前提交）：有任何一条即 exit 1，否则 exit 0；配置、迁移或存储错误
-  按常规退出码（78 / 1）。每条带 `reason`：
+- 之后列出**所有**仍有 `local_pending_rename` 的记录（不论多久之前提交；R11-4：除此之外不加任何过滤，`local_path` 为空、
+  `local_stored_at` 为空或读不出的行也列出）：有任何一条即 exit 1，否则 exit 0；配置、迁移或存储错误按常规退出码（78 / 1）。
+  每条带 `reason`：
   - `within_lease`：提交不到一个 lease，未处理（等一个 lease 后重跑）；
   - `not_taken`：一次至多处理 500 条，本次未轮到（重跑）；
   - `report_missing`：临时文件已不在、P 上不是提交的内容（或不是普通文件），附 `hint: rss-ai-news rebuild-report --publish-id <id>
     --output <P>`（重建后重跑）；
-  - `failed`：改名、核对或清标记失败，附错误
+  - `failed`：改名、核对或清标记失败，附错误。其中：记录的 P 现在解析到的目录不是报告暂存时的目录（途中的链接改指向了别处，
+    或从另一个工作目录运行；R11-1）→ `not completed: invalid path: the report path <P> now resolves to the directory <当前目录>,
+    not <暂存目录> where its report was staged (a link on the way was changed, or the working directory <cwd> is not the one it was
+    staged from); nothing was renamed`；任一目录解析不出也是 `failed`，同样写出两处目录；没有 `local_path`（R11-4）→ `not completed:
+    no local_path is recorded: where its report goes is unknown`；`local_stored_at` 为空或读不出 → `not completed: local_stored_at is
+    missing or unreadable: when it committed is unknown`
 - pretty 输出：`Publish maintenance done: no pending local renames left.`，或 `Publish maintenance done: <n> pending local rename(s)
   left:` 之后每条一行 `  record <id> <P> (<reason>): <说明>`，`report_missing` 另有一行 `    hint: rss-ai-news rebuild-report
-  --publish-id <id> --output <P>`。JSON：`summary.pending_renames_left[]`（`publish_record_id`、`local_path`、`temp_path`、`reason`、
-  `detail`、`hint`），每条另有一个 `errors[]` 项（kind `publish_local_rename_pending`）
+  --publish-id <id> --output <P>`；没有 `local_path` 的记录 `<P>` 显示为 `(no local_path)`。JSON：`summary.pending_renames_left[]`
+  （`publish_record_id`、`local_path`（可为 null）、`temp_path`、`reason`、`detail`、`hint`），每条另有一个 `errors[]` 项（kind
+  `publish_local_rename_pending`）
 
 ### `doctor`
 - `--deep`：启用跨表不变量扫描（I1–I6 / I8 过期 running lease / I9 预算耗尽的可领取行）

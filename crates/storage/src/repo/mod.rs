@@ -116,9 +116,10 @@ pub use publish_record::{
     FailedUnknownRecord, LocalPathHolder, LocalStoreCommit, LocalStoreOutcome,
     MAX_RECORDS_PER_WRITE_CHECK, MAX_UNVERIFIED_CANDIDATES, NewPublishRecord, PENDING_WRITE_NOTE,
     PendingRename, PublishAdvanceExtras, PublishRecord, PublishRecordRepo, PublishRecordRepository,
-    PublishState, PublishTimestampField, REMOTE_WRITE_ABSENT_KIND, SettleCandidate,
-    SettleConfirmation, SettleScope, TerminalAdvanceOutcome, TerminalAdvanceStatus,
-    UNVERIFIED_WRITE_MARK_KIND, UnverifiedWriteUpdate, WriteAuthorization, is_git_blob_id,
+    PublishState, PublishTimestampField, REMOTE_WRITE_ABSENT_KIND, RecordedPendingRename,
+    SettleCandidate, SettleConfirmation, SettleScope, TerminalAdvanceOutcome,
+    TerminalAdvanceStatus, UNVERIFIED_WRITE_MARK_KIND, UnverifiedWriteUpdate, WriteAuthorization,
+    is_git_blob_id,
 };
 pub use raw_artifact::{NewRawArtifact, RawArtifactRepo, RawArtifactRepository};
 pub use reindex_job::{

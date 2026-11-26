@@ -1368,6 +1368,87 @@ async fn a_refusal_before_any_read_shows_the_candidates_as_unknown() {
     assert!(!pretty.contains("candidate seen: no"), "{pretty}");
 }
 
+/// R11-4 (round 6 PARTIAL R10-3): the final inventory lists EVERY record
+/// with a pending rename. A record without a `local_path`, one whose
+/// `local_stored_at` cannot be read, and one stored at the end of year 9999
+/// (past R10-3's `9999-12-31T00:00` bound) each keep `publish-maintenance`
+/// at exit 1.
+#[tokio::test]
+async fn publish_maintenance_lists_every_pending_rename() {
+    let temp = TempDir::new().expect("temp dir");
+    let db_path = temp.path().join("rss.sqlite");
+    write_config(temp.path(), &db_path, &temp.path().join("output"));
+    let pool = migrated_pool(&db_path).await;
+    let first = insert_pending_record(&pool, "ai").await;
+    let mut ids = Vec::new();
+    for (n, local_path, stored_at) in [
+        (0, "NULL", "'2026-01-01T00:00:00Z'"),
+        (1, "'/out/garbled.md'", "'not a time'"),
+        (2, "'/out/far.md'", "'9999-12-31T12:00:00Z'"),
+    ] {
+        let id = match n {
+            0 => first,
+            _ => sqlx::query_scalar::<_, i64>(
+                "INSERT INTO publish_records (idempotency_key, category_key, report_date, \
+                 target_timezone, render_version, selection_policy_version, state) \
+                 SELECT 'listed-' || ?, category_key, report_date, target_timezone, \
+                 render_version, selection_policy_version, 'pending' FROM publish_records \
+                 WHERE id = ? RETURNING id",
+            )
+            .bind(n)
+            .bind(first)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        };
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE publish_records SET state = 'published_local', local_path = {local_path}, \
+             local_pending_rename = '/out/.rss-ai-news.x.0.0.0.tmp', local_stored_at = {stored_at} \
+             WHERE id = ?"
+        )))
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+    pool.close().await;
+    let mut cli = cli_for(temp.path(), "ai");
+    cli.command = Command::PublishMaintenance;
+
+    let summary = publish_maintenance::run(&cli)
+        .await
+        .expect("publish-maintenance runs");
+
+    assert_eq!(summary.exit_code(), ExitCode::RuntimeError, "{summary:?}");
+    let listed = summary
+        .pending_renames_left
+        .iter()
+        .map(|left| (left.publish_record_id, left.reason))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        listed,
+        vec![
+            (ids[0], "failed"),
+            (ids[1], "failed"),
+            (ids[2], "within_lease")
+        ],
+        "{summary:?}"
+    );
+    assert!(
+        summary.pending_renames_left[0]
+            .detail
+            .contains("local_path"),
+        "{summary:?}"
+    );
+    assert!(
+        summary.pending_renames_left[1]
+            .detail
+            .contains("local_stored_at"),
+        "{summary:?}"
+    );
+}
+
 /// R10-3 (F2) through the real CLI: `publish-maintenance` completes a
 /// rename the crash left (after one lease): exit 0, P holds the committed
 /// bytes, and P keeps the mode of the file it replaced (0644).
@@ -1415,7 +1496,10 @@ async fn publish_maintenance_exits_1_while_a_report_is_not_in_place() {
     assert_eq!(summary.pending_renames_left.len(), 1);
     let left = &summary.pending_renames_left[0];
     assert_eq!(left.publish_record_id, crashed.publish_record_id);
-    assert_eq!(left.local_path, crashed.local_path);
+    assert_eq!(
+        left.local_path.as_deref(),
+        Some(crashed.local_path.as_str())
+    );
     assert_eq!(left.reason, "report_missing");
     assert_eq!(
         left.hint.as_deref(),

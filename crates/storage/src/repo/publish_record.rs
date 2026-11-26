@@ -150,6 +150,19 @@ pub struct PendingRename {
     pub superseded: bool,
 }
 
+/// R11-4: a record whose `local_pending_rename` is set, whatever else it
+/// holds (the final inventory of `publish-maintenance`). `local_path`
+/// `None` = not recorded; `stored_at_valid` = `local_stored_at` is set and
+/// readable as a time.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct RecordedPendingRename {
+    pub id: i64,
+    pub local_path: Option<String>,
+    #[sqlx(rename = "local_pending_rename")]
+    pub temp_path: String,
+    pub stored_at_valid: bool,
+}
+
 /// R7 N4: which failed-unknown records one settle covers: those of
 /// `category_key` whose snapshot holds an article with an entry time in the
 /// run's selection window `[window_since, window_until]` (the comparison
@@ -651,6 +664,9 @@ pub trait PublishRecordRepository: Send + Sync {
         committed_before: OffsetDateTime,
         limit: u32,
     ) -> Result<Vec<PendingRename>, StorageError>;
+    /// R11-4: every record with a pending rename, lowest ids first, with no
+    /// other filter.
+    async fn list_all_pending_renames(&self) -> Result<Vec<RecordedPendingRename>, StorageError>;
     /// R8 D2: record `id`'s temp file `temp_path` was renamed into place, or
     /// is gone. `false` = it no longer names that temp file.
     async fn clear_pending_rename(&self, id: i64, temp_path: &str) -> Result<bool, StorageError>;

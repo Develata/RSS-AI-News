@@ -951,3 +951,41 @@ async fn a_local_store_is_timed_at_its_commit_not_by_its_caller() {
         "not committed an hour ago"
     );
 }
+
+/// R11-4: the final inventory lists every record with a pending rename,
+/// whatever its `local_path` and `local_stored_at` hold, and says whether
+/// the stored time is readable (`julianday`).
+#[tokio::test]
+async fn every_pending_rename_is_inventoried() {
+    use rss_ai_news_storage::RecordedPendingRename;
+    let (_dir, pool) = make_test_pool().await;
+    let repo = PublishRecordRepo::new(pool.clone());
+    let (template, _) = claimed_rendered_record(&pool).await;
+    let mut expected = Vec::new();
+    for (local_path, stored_at, valid) in [
+        (None, Some("2026-01-01T00:00:00Z"), true),
+        (Some("/out/null-time.md"), None, false),
+        (Some("/out/garbled.md"), Some("not a time"), false),
+        (Some("/out/far.md"), Some("9999-12-31T12:00:00Z"), true),
+    ] {
+        let id = clone_record(&pool, template, "lease_owner = NULL").await;
+        sqlx::query(
+            "UPDATE publish_records SET state = 'published_local', local_path = ?, \
+             local_pending_rename = '/out/.t.tmp', local_stored_at = ? WHERE id = ?",
+        )
+        .bind(local_path)
+        .bind(stored_at)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        expected.push(RecordedPendingRename {
+            id,
+            local_path: local_path.map(str::to_string),
+            temp_path: "/out/.t.tmp".to_string(),
+            stored_at_valid: valid,
+        });
+    }
+
+    assert_eq!(repo.list_all_pending_renames().await.unwrap(), expected);
+}

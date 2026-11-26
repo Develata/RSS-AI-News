@@ -434,6 +434,14 @@ pub(super) const SET_LOCAL_STORED_AT_SQL: &str =
 pub(super) const COUNT_PENDING_RENAMES_SQLITE_SQL: &str = "SELECT COUNT(*) FROM publish_records WHERE local_pending_rename IS NOT NULL AND local_path IS NOT NULL AND (local_stored_at IS NULL OR julianday(local_stored_at) <= julianday($1))";
 /// PostgreSQL variant of [`COUNT_PENDING_RENAMES_SQLITE_SQL`].
 pub(super) const COUNT_PENDING_RENAMES_PG_SQL: &str = "SELECT COUNT(*) FROM publish_records WHERE local_pending_rename IS NOT NULL AND local_path IS NOT NULL AND (local_stored_at IS NULL OR local_stored_at <= $1)";
+/// R11-4: every record with a pending rename, no other filter (a NULL
+/// `local_path`, a NULL or unparseable `local_stored_at` and any commit
+/// time included), lowest ids first. SQLite: `julianday` decides whether
+/// the stored time is readable.
+pub(super) const LIST_ALL_PENDING_RENAMES_SQLITE_SQL: &str = "SELECT id, local_path, local_pending_rename, (local_stored_at IS NOT NULL AND julianday(local_stored_at) IS NOT NULL) AS stored_at_valid FROM publish_records WHERE local_pending_rename IS NOT NULL ORDER BY id ASC";
+/// PostgreSQL variant of [`LIST_ALL_PENDING_RENAMES_SQLITE_SQL`] (a
+/// `timestamptz` is readable whenever it is set).
+pub(super) const LIST_ALL_PENDING_RENAMES_PG_SQL: &str = "SELECT id, local_path, local_pending_rename, (local_stored_at IS NOT NULL) AS stored_at_valid FROM publish_records WHERE local_pending_rename IS NOT NULL ORDER BY id ASC";
 /// R8 D2: the temp file `$2` of record `$1` was renamed into place (or is
 /// gone): the pending rename is done.
 pub(super) const CLEAR_PENDING_RENAME_SQL: &str = "UPDATE publish_records SET local_pending_rename = NULL WHERE id = $1 AND local_pending_rename = $2";

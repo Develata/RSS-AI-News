@@ -25,7 +25,8 @@ use crate::{
 pub struct PendingRenameEntry {
     pub publish_record_id: i64,
     /// The report's path P.
-    pub local_path: String,
+    /// null = the record holds no `local_path` (R11-4).
+    pub local_path: Option<String>,
     pub temp_path: String,
     /// `within_lease`, `not_taken`, `report_missing` or `failed`.
     pub reason: &'static str,
@@ -33,6 +34,13 @@ pub struct PendingRenameEntry {
     /// `rss-ai-news rebuild-report --publish-id <id> --output <P>` when the
     /// report must be regenerated (`report_missing`).
     pub hint: Option<String>,
+}
+
+impl PendingRenameEntry {
+    /// P as printed: `(no local_path)` when none is recorded.
+    fn shown_path(&self) -> &str {
+        self.local_path.as_deref().unwrap_or("(no local_path)")
+    }
 }
 
 impl From<PendingRenameLeft> for PendingRenameEntry {
@@ -69,7 +77,9 @@ impl CommandSummary for PublishMaintenanceCommandSummary {
                 kind: "publish_local_rename_pending".to_string(),
                 message: format!(
                     "publish record {}: {}: {}",
-                    left.publish_record_id, left.local_path, left.detail
+                    left.publish_record_id,
+                    left.shown_path(),
+                    left.detail
                 ),
             })
             .collect()
@@ -91,7 +101,10 @@ impl CommandSummary for PublishMaintenanceCommandSummary {
             writeln!(
                 writer,
                 "  record {} {} ({}): {}",
-                left.publish_record_id, left.local_path, left.reason, left.detail
+                left.publish_record_id,
+                left.shown_path(),
+                left.reason,
+                left.detail
             )?;
             if let Some(hint) = &left.hint {
                 writeln!(writer, "    hint: {hint}")?;
