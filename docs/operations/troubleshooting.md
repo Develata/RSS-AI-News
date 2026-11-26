@@ -397,7 +397,7 @@ WHERE target_kind = 'article' AND target_id = ?;
         `docker compose … run`）运行 `rss-ai-news --config-dir /app/configs rebuild-report --publish-id <ID> --output <P>`，再运行
         `publish-maintenance`。`rebuild-report --output` 原子写入（R11-5）：在 P 的目录里新建一个临时文件（0600）写入并 fsync，按发布
         的同一规则给最终权限（沿用被替换文件的权限，没有旧文件时取该目录的默认创建权限；Linux 上，P 有访问 ACL 时只在 P 是普通文件、
-        属主与属组都和写入者相同时复制它，否则拒绝；P 没有 ACL 时去掉临时文件从目录默认 ACL 继承来的 ACL，R13-1），改名替换 P，再
+        P 的属主与属组都和新写的临时文件相同时复制它，否则拒绝；P 没有 ACL 时去掉临时文件从目录默认 ACL 继承来的 ACL，R13-1），改名替换 P，再
         fsync 目录（只在 Unix 上，
         包括容器内；原生 Windows 不 fsync 目录，DR-R12-3）。P 已存在却
         不是普通文件（符号链接、FIFO、socket、设备、目录）时它拒绝，exit 1（JSON `errors[]` 的 kind `rebuild_output_not_a_regular_file`，
@@ -454,10 +454,10 @@ WHERE target_kind = 'article' AND target_id = ?;
           `cannot copy the access ACL of <P>: …`、`cannot read the owner of <路径>: …`、`cannot remove the access ACL the temp file <T>
           inherited (it replaces <P>, which has none): …`。这几种都是：什么都没改名，P 和它的 ACL 不变，标记保留，留下的临时文件仍是
           0600。先查看 P：`ls -ln <P>`（数字 uid、gid）和 `getfacl <P>`（P 是链接时也看它的目标）。scheduler 镜像里没有 `getfacl` /
-          `setfacl`：在宿主上对同一个挂载运行（标准 compose 的 `./output` 就是宿主目录），具名卷则用一个装了 `acl` 包的辅助容器挂同一个
-          卷来运行（DR-R14-2）。然后**有意识地**决定怎么办——例如把 P 的属主与属组改成 T 的 uid 与 gid（`chown <T 的 uid>:<T 的
-          gid> <P>`），或去掉它的 ACL（`setfacl -b <P>`，这会改变谁能读它）——把决定和理由写进 handoff，再运行
-          `publish-maintenance`。
+          `setfacl`：在宿主上对同一个挂载运行（标准 compose 的 `./output` 就是宿主目录；消息里容器内的 `/app/output/…` 在宿主上是
+          `./output/…`），具名卷则用一个装了 `acl` 包的辅助容器挂同一个卷来运行（DR-R14-2）。然后**有意识地**决定怎么办——例如把 P 的
+          属主与属组改成 T 的 uid 与 gid（`chown <T 的 uid>:<T 的 gid> <P>`；这同样会改变谁能读它：ACL 的 `group::` 条目从此作用于 T 的
+          组），或去掉它的 ACL（`setfacl -b <P>`，这会改变谁能读它）——把决定和理由写进 handoff，再运行 `publish-maintenance`。
           **不要**手工清标记，也不要走 G2 人工出口（DR-R13-2）；
         - 没有 `local_path`（`record <ID> (no local_path) (failed): not completed: no local_path is recorded: where its report goes is
           unknown`），或 `local_stored_at` 为空、读不出（`… local_stored_at is missing or unreadable: when it committed is unknown`）
