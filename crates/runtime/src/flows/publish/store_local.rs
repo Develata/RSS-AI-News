@@ -501,8 +501,8 @@ impl PublishFlow {
                         Some("publish_record"),
                         Some(publish_record_id),
                         &format!(
-                            "report recorded but not yet in place at {local_path}: {}; the next \
-                             run renames it",
+                            "report recorded but not yet in place at {local_path}: {}; a later \
+                             run retries the rename (a refused one only after P is dealt with)",
                             error.display_user()
                         ),
                         Some(json!({
