@@ -1279,6 +1279,18 @@ async fn publish_maintenance_refuses_a_report_path_whose_link_was_repointed() {
     assert_eq!(fs::read(&case.v2_report).unwrap(), b"old report in v2");
     assert!(crashed.temp_file.exists(), "the temp file stays in v1");
 
+    // A link that leads nowhere: P's directory cannot be resolved.
+    fs::remove_file(&case.link).unwrap();
+    std::os::unix::fs::symlink("gone", &case.link).unwrap();
+    let dangling = publish_maintenance::run(&crashed.cli)
+        .await
+        .expect("publish-maintenance runs");
+    assert_eq!(dangling.exit_code(), ExitCode::RuntimeError);
+    let detail = &dangling.pending_renames_left[0].detail;
+    assert!(detail.contains("cannot be resolved"), "{detail}");
+    assert!(detail.contains(&v1.display().to_string()), "{detail}");
+    assert!(crashed.temp_file.exists());
+
     fs::remove_file(&case.link).unwrap();
     std::os::unix::fs::symlink("v1", &case.link).unwrap();
     let again = publish_maintenance::run(&crashed.cli)

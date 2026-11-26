@@ -363,8 +363,11 @@ async fn same_directory_as_staged(staged_dir: &Path, local_path: &str) -> Result
     let staged = fs::canonicalize(staged_dir).await.map_err(|error| {
         PublishError::InvalidPath(format!(
             "the directory {} the report of {local_path} was staged in cannot be resolved \
-             ({error}); nothing was renamed",
-            staged_dir.display()
+             ({error}); the report path's directory is {} (working directory {}); nothing was \
+             renamed",
+            staged_dir.display(),
+            report_dir.display(),
+            working_dir()
         ))
     })?;
     let current = fs::canonicalize(report_dir).await.map_err(|error| {
