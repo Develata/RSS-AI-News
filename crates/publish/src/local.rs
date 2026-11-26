@@ -370,10 +370,10 @@ async fn same_directory_as_staged(staged_dir: &Path, local_path: &str) -> Result
 }
 
 /// R9 Q5: the temp file is gone. `AlreadyInPlace` only when `dest` is a
-/// regular file holding the content the temp file's name names; its data is
-/// then synced (R10-2: it may have been written there without a sync, e.g.
-/// by `rebuild-report --output`) before the caller syncs the directory and
-/// clears the mark. Otherwise `Missing` (the rename may not have happened:
+/// regular file holding the content the temp file's name names; on Unix its
+/// data is then synced (R10-2: it may have been written there without a
+/// sync; R11-2: not on Windows, whose sync needs a writable handle) before
+/// the caller syncs the directory and clears the mark. Otherwise `Missing` (the rename may not have happened:
 /// a directory entry lost to a crash, an outside deletion; or something
 /// other than a regular file is there).
 async fn in_place_or_missing(temp: &Path, dest: &Path) -> Result<StagedRename, PublishError> {
@@ -392,6 +392,10 @@ async fn in_place_or_missing(temp: &Path, dest: &Path) -> Result<StagedRename, P
     if git_blob_sha(&content) != expected {
         return Ok(StagedRename::Missing);
     }
+    // R11-2: Unix only. Windows' FlushFileBuffers needs a handle opened
+    // for writing, and this one is read-only: there P's data is not synced
+    // (as before R10-2; an ADR 0012 residual).
+    #[cfg(unix)]
     file.sync_all().await?;
     Ok(StagedRename::AlreadyInPlace)
 }
