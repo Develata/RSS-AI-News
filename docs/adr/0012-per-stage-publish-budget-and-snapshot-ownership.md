@@ -416,7 +416,8 @@ R12-1（I1，第 7 轮代码审查 BLOCKER）：替换（发布写本地报告�
 P 与 errno（`local IO failure: cannot read the access ACL of <P>: …` / `cannot copy the access ACL of <P>: …`）；大小在探测与读取之间
 变化（`ERANGE`）时有限次重试（`a_report_replaced_by_a_publish_keeps_its_access_acl`、`a_report_replaced_atomically_keeps_its_access_acl`、
 `a_report_without_an_acl_gets_none`，只在 Linux 上编译运行）。R13-1 取代了这里的复制条件与顺序（复制在 chmod 之后、不核对属主
-与属组），见下；"临时文件由调用方删除"只对 `rebuild-report --output` 成立，分步发布在改名失败时保留临时文件与标记。
+与属组），见下；"临时文件由调用方删除"只对 `rebuild-report --output` 与不分步的本地写入（`LocalFsTarget::publish`）成立，分步发布（store_local
+与 maintenance 的 `commit_staged_local`）在改名失败时保留临时文件与标记。
 R12-2（I3，第 7 轮两份报告的部分修复）：待改名的处理列表与计数（两种方言）排除 `local_stored_at` 为空的行：它与同一路径其它存储的先后
 未知，从不会被判 `superseded`，此前处理会把它的临时文件改名盖过 P 上更新的报告、清掉标记，最终清单也就看不到它。唯一写标记的
 `COMMIT_LOCAL_STORE_SQL` 在同一条 UPDATE 里写提交时刻，空值只可能来自手工修改；最终清单不变，照旧列为 `failed`
@@ -443,7 +444,7 @@ R13-1（J1，第 8 轮代码审查的两项 BLOCKER 与 dry run 的 BLOCKER）�
 其它失败都报错、不改名，消息写明 P（或临时文件）与 errno：`cannot read the access ACL of <P>: …`、`cannot copy the access ACL of
 <P>: …`、`cannot read the owner of <路径>: …`、`cannot remove the access ACL the temp file <T> inherited (it replaces <P>, which has
 none): …`。拒绝与失败都发生在 chmod 之前：分步发布保留的临时文件仍为 0600（继承的掩码不给具名项任何权限），标记保留，下一次运行
-再遇到同样的拒绝，直到运维处理 P（runbook 由实现者 B 维护）；`rebuild-report --output` 删除临时文件、exit 1。新报告（没有 P）不变：
+再遇到同样的拒绝，直到运维处理 P（runbook 由实现者 B 维护）；`rebuild-report --output`（exit 1）与不分步的本地写入删除临时文件。新报告（没有 P）不变：
 目录默认的创建权限，并继承默认 ACL。测试只在 Linux 上编译运行；改属主、属组的用例需要 root，否则跳过：
 `a_report_whose_group_differs_is_not_replaced`、`a_report_whose_owner_differs_is_not_replaced`、
 `a_link_to_a_report_with_an_acl_is_not_replaced`、`a_link_to_a_report_without_an_acl_is_replaced_with_its_mode`、
