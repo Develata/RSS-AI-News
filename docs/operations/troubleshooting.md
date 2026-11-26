@@ -256,7 +256,8 @@ WHERE target_kind = 'article' AND target_id = ?;
       - 本地报告已提交、临时文件却没改名到位：每次 `publish` / `publish-all` 入口的维护步骤都会重试，失败时发 `publish_local_rename_pending`
         警告（`report recorded but not yet in place at <P> …; the next run renames it`）。临时文件已不在、`P` 也不是那份报告时发
         `publish_local_file_missing`，消息给出补救命令 `rss-ai-news rebuild-report --publish-id <ID> --output <P>`：在同一容器挂载里
-        照做，改名标记在报告就位之前一直保留
+        照做，改名标记在报告就位之前一直保留。P 不是普通文件（符号链接、FIFO、socket、设备、目录）时这条命令拒绝、什么都不写，
+        按回滚第 3 步的同一做法停下检查（DR-R11-3）
       - `path_template` 或 `github_path_prefix` 渲染出空段、`.` 或 `..`（例如含 `//`、`./`）的报告路径：发送时以 `invalid_path` 拒绝，
         不授权、不写 GitHub；但这是永久错误，本地报告已经写出，记录转为 `failed`（DR-R10-4）。改正模板后，同一天的普通重跑只报
         conflict（`publish-all` 记 `record_failed`）。要补发这一天，按下面的同日守卫处理：先跑同日查询，查不到才 `--force`，查得到就留给
@@ -382,16 +383,29 @@ WHERE target_kind = 'article' AND target_id = ?;
       最终权限（沿用被替换文件的权限）、fsync 与内容核对；只处理本地文件，不访问 GitHub；按正常写入路径打开数据库。必须
       **exit 0**（`Publish maintenance done: no pending local renames left.`）才继续。exit 1 时它逐条列出
       `record <ID> <P> (<原因>): …`：
-      - `within_lease`：提交不到一个 lease，没有处理。说明刚有 writer 写过：回到第 1 步确认都已停下，等满一个 lease 再运行；
+      - `within_lease`：提交不到一个 lease，没有处理。说明刚有 writer 写过：回到第 1 步确认都已停下，等满一个 lease 再运行。等满之后
+        仍是 `within_lease`（例如 `local_stored_at` 记在未来：主机时钟偏差），停下排查；
       - `not_taken`：一次至多处理 500 条，本次没轮到：再运行一次；
       - `report_missing`：临时文件已不在，`P` 上也不是提交的那份报告（或不是普通文件）。按下一行的 `hint:`，在同一服务里（同上的
         `docker compose … run`）运行 `rss-ai-news --config-dir /app/configs rebuild-report --publish-id <ID> --output <P>`，再运行
-        `publish-maintenance`。重建之后仍是 `report_missing`，说明提交之后改过渲染相关的配置（显示名、模板），重建的字节与提交时
-        不同（ADR 0012 §3 B2）：先把配置恢复成提交时的那份再重建；做不到时，确认重建的报告就是这条记录的快照（`rebuild-report`
-        按记录的快照渲染，文章相同），再按 ADR 接受它——写进 handoff，并在升级后的库上手工清掉这一条的标记
-        （`UPDATE publish_records SET local_pending_rename = NULL WHERE id = <ID> AND local_pending_rename = '<temp_path>';`，`temp_path`
-        取自 `--output-format json` 输出的 `pending_renames_left[]`），然后再运行 `publish-maintenance`；
-      - `failed`：附错误（权限、磁盘等），排除之后再运行。
+        `publish-maintenance`。`rebuild-report --output` 原子写入（R11-5）：在 P 的目录里新建一个临时文件（0600）写入并 fsync，按发布
+        的同一规则给最终权限（沿用被替换文件的权限，没有旧文件时取该目录的默认创建权限），改名替换 P，再 fsync 目录。P 已存在却
+        不是普通文件（符号链接、FIFO、socket、设备、目录）时它拒绝，exit 1，什么都不写，也不打开 P：这时**停下**，查看 P 是什么、
+        为什么在那里；不要手工删除或替换它，确需这样做，先把原因和做法写进 handoff，再重建（DR-R11-3）。
+        重建之后仍是 `report_missing`，说明提交之后改过渲染相关的配置（显示名、模板），重建的字节与提交时不同（ADR 0012 §3 B2）：先把
+        配置恢复成提交时的那份再重建；做不到时，按 ADR 接受这份重建，**按这个顺序**（G2）：
+        1. 上面的 `rebuild-report --output <P>` 已经原子写入并 fsync 了文件和目录，不要用别的方式写 P；
+        2. 确认重建的报告就是这条记录的快照（`rebuild-report` 按记录的快照渲染，文章相同），写进 handoff；
+        3. 在升级后的库上手工清掉这一条的标记，**必须恰好影响 1 行**：
+           `UPDATE publish_records SET local_pending_rename = NULL WHERE id = <ID> AND local_pending_rename = '<temp_path>';`
+           （`temp_path` 取自 `--output-format json` 输出的 `pending_renames_left[]`；SQLite 在同一个 `sqlite3` 会话里接着
+           `SELECT changes();` 应为 `1`，PostgreSQL 的 psql 应打印 `UPDATE 1`）。0 行说明 id 或 `temp_path` 不对，或标记已经变了：不要
+           换别的值重试，重新运行 `publish-maintenance` 看当前状态；
+        4. 然后再运行 `publish-maintenance`；
+      - `failed`：附错误（权限、磁盘等），排除之后再运行。其中几种要特别注意：报告的目录现在解析到了另一处——临时文件所在的目录
+        与 `local_path` 父目录当前的规范目录不同，例如输出根里的目录链接在提交之后改指了别处（R11-1）——消息给出两个目录：把链接
+        改回临时文件所在的那个目录（提交时的指向）再运行，不要手工搬文件；`local_path` 为空，或 `local_stored_at` 为空或无法解析的行
+        （说明里写明缺什么，R11-4）：程序不会这样写，停下排查。
 
       排除不了的 `report_missing` 或 `failed`：停下，不要继续回滚，不要绕过导出的拒绝。
 
@@ -408,8 +422,8 @@ WHERE target_kind = 'article' AND target_id = ?;
       仍有任何记录带 `local_pending_rename`（不论状态）时导出拒绝，不写任何输出文件：SQLite 先逐条列出
       `pending local rename: record <ID> …`，再报 `CHECK constraint failed: run_publish_maintenance_until_it_exits_0`，exit 1；
       PostgreSQL 报 `rollback export refused: pending local renames remain …`，psql exit 3。这时回到上一步。`publish-maintenance`
-      已经 exit 0、导出仍然拒绝，只可能是一条有 `local_pending_rename` 却没有 `local_path` 的行（`(no local_path)`；程序从不这样写，
-      maintenance 也看不到它）：停下排查，不要继续回滚。
+      列出所有带 `local_pending_rename` 的行（不论 `local_path`、提交时刻，R11-4），所以它已经 exit 0、导出却仍然拒绝，说明两者看到的
+      不一致（例如两步之间又有 writer 写过）：停下排查，不要继续回滚（DR-R11-3）。
 
    得到 `rollback-list.txt`（给人看：每条记录一行，`export_kind` 为 `published` 或 `unresolved`，末列是快照文章 id）和
    `rollback-data.sql`（第 7、8 步读它）。`publish-maintenance` 的输出与这两个文件一起随 handoff 保存。恢复出的 v0.10.x 库没有
