@@ -215,6 +215,11 @@ uid> | group <gid> ≠ <写入者 gid>，以 ", " 连接>; <P> keeps its ACL and
 不可见）时移除临时文件从目录默认 ACL 继承的访问 ACL，P 的权限位即全部权限；不支持 ACL（`ENOTSUP`）时不处理。其它失败（读 / 装 /
 移除 ACL、读属主）报错并写明 P 与 errno，`ERANGE` 重试用尽时报最后一次的 `ERANGE`。拒绝与失败都在 chmod 之前，所以分步发布保留
 的临时文件仍为 0600、标记保留；新报告（没有 P）不变。只有权限位的 P 替换后属主与属组是写入者的（ADR 0012 残留）。
+**R14-1 的顺序**（第 9 轮 K-a … K-e，ADR 0012 §3）：Linux 上这一步经临时文件 T 的一个描述符完成。T 先按 `lstat` 与描述符上的
+`fstat` 核对为普通文件（`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` 打开），否则拒绝：`the temp file <T> is <a symbolic link | a FIFO | …>,
+not a regular file; it is left as it is and nothing was renamed`；然后先 `fchmod(0600)`；P 有 ACL 时 `fsetxattr` 是最后一次权限修改
+（之后不 chmod，P 的特殊权限位不带过来）；P 没有 ACL 而是链接时不移除继承的 ACL、设链接目标的权限（同 489cf90）；是普通文件时
+`fremovexattr` 再 `fchmod`；`ENOTSUP` 时只 `fchmod`。任何拒绝或 ACL 失败之后 T 都是 0600。其它 Unix 仍按路径 chmod。
 **Windows 限制**：临时文件继承目录 ACL，`set_permissions` 只能复制只读位，被替换文件的显式 DACL 不会保留，
 写入期间临时文件的可读范围也由目录 ACL 决定；需要时应收紧输出目录本身的 ACL。
 
