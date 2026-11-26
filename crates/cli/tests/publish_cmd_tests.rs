@@ -1599,6 +1599,81 @@ async fn rebuild_report_replaces_a_regular_output_atomically_keeping_its_mode() 
     assert_eq!(left.len(), 2, "{left:?}");
 }
 
+/// R12-2 (round 7, both reports' PARTIAL): an old record on P whose
+/// `local_stored_at` is NULL (only a manual edit can leave that) and whose
+/// temp file can still be renamed, and a newer local publish on P whose
+/// bytes are at P. A NULL commit time is not "due": the work pass must not
+/// rename the old temp over the newer report. `publish-maintenance` exits 1
+/// listing the old record `failed`, P keeps the newer bytes, the old mark
+/// stays.
+#[tokio::test]
+async fn publish_maintenance_does_not_rename_a_store_without_a_commit_time() {
+    let temp = TempDir::new().expect("temp dir");
+    let db_path = temp.path().join("rss.sqlite");
+    write_config(temp.path(), &db_path, &temp.path().join("output"));
+    let pool = migrated_pool(&db_path).await;
+    seed_persisted_article(&pool, "ai").await;
+    pool.close().await;
+    let mut cli = cli_for(temp.path(), "ai");
+    let newer = publish::run(&cli, publish_args(&cli))
+        .await
+        .expect("publish runs");
+    let local_path = newer.local_path.clone().expect("local path");
+    let newer_bytes = fs::read(&local_path).expect("report");
+    let dir = fs::canonicalize(Path::new(&local_path).parent().unwrap()).unwrap();
+    let old_temp = dir.join(format!(
+        ".rss-ai-news.{}.0.0.0.tmp",
+        rss_ai_news_publish::git_blob_sha(b"old report")
+    ));
+    fs::write(&old_temp, b"old report").unwrap();
+    let pool = build_sqlite_pool(&db_path, 1, 5_000).await.expect("pool");
+    let old: i64 = sqlx::query_scalar(
+        "INSERT INTO publish_records (idempotency_key, category_key, report_date, \
+         target_timezone, render_version, selection_policy_version, state, local_path, \
+         local_pending_rename, local_stored_at) \
+         SELECT 'manual-old', category_key, report_date, target_timezone, render_version, \
+         selection_policy_version, 'published_local', local_path, ?, NULL \
+         FROM publish_records WHERE id = ? RETURNING id",
+    )
+    .bind(old_temp.to_string_lossy().into_owned())
+    .bind(newer.publish_record_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    cli.command = Command::PublishMaintenance;
+
+    let summary = publish_maintenance::run(&cli)
+        .await
+        .expect("publish-maintenance runs");
+
+    assert_eq!(
+        fs::read(&local_path).unwrap(),
+        newer_bytes,
+        "P keeps the newer bytes"
+    );
+    assert_eq!(summary.exit_code(), ExitCode::RuntimeError, "{summary:?}");
+    assert_eq!(
+        summary
+            .pending_renames_left
+            .iter()
+            .map(|left| (left.publish_record_id, left.reason))
+            .collect::<Vec<_>>(),
+        vec![(old, "failed")]
+    );
+    assert!(
+        summary.pending_renames_left[0]
+            .detail
+            .contains("local_stored_at is missing or unreadable"),
+        "{summary:?}"
+    );
+    assert!(
+        pending_rename_of(&db_path, old).await.is_some(),
+        "mark kept"
+    );
+    assert!(old_temp.exists());
+}
+
 /// R10-3 (F2) through the real CLI: `publish-maintenance` completes a
 /// rename the crash left (after one lease): exit 0, P holds the committed
 /// bytes, and P keeps the mode of the file it replaced (0644).

@@ -430,10 +430,11 @@ pub(super) const LATEST_LOCAL_STORE_PG_SQL: &str = "SELECT local_stored_at FROM 
 pub(super) const SET_LOCAL_STORED_AT_SQL: &str =
     "UPDATE publish_records SET local_stored_at = $1 WHERE id = $2";
 /// R9 Q8: how many local stores committed at or before `$1` still wait for
-/// their rename.
-pub(super) const COUNT_PENDING_RENAMES_SQLITE_SQL: &str = "SELECT COUNT(*) FROM publish_records WHERE local_pending_rename IS NOT NULL AND local_path IS NOT NULL AND (local_stored_at IS NULL OR julianday(local_stored_at) <= julianday($1))";
+/// their rename. R12-2: a NULL commit time is never due (only a manual edit
+/// leaves one; the inventory lists such a record as `failed`).
+pub(super) const COUNT_PENDING_RENAMES_SQLITE_SQL: &str = "SELECT COUNT(*) FROM publish_records WHERE local_pending_rename IS NOT NULL AND local_path IS NOT NULL AND local_stored_at IS NOT NULL AND julianday(local_stored_at) <= julianday($1)";
 /// PostgreSQL variant of [`COUNT_PENDING_RENAMES_SQLITE_SQL`].
-pub(super) const COUNT_PENDING_RENAMES_PG_SQL: &str = "SELECT COUNT(*) FROM publish_records WHERE local_pending_rename IS NOT NULL AND local_path IS NOT NULL AND (local_stored_at IS NULL OR local_stored_at <= $1)";
+pub(super) const COUNT_PENDING_RENAMES_PG_SQL: &str = "SELECT COUNT(*) FROM publish_records WHERE local_pending_rename IS NOT NULL AND local_path IS NOT NULL AND local_stored_at IS NOT NULL AND local_stored_at <= $1";
 /// R11-4: every record with a pending rename, no other filter (a NULL
 /// `local_path`, a NULL or unparseable `local_stored_at` and any commit
 /// time included), lowest ids first. SQLite: `julianday` decides whether
@@ -449,9 +450,11 @@ pub(super) const CLEAR_PENDING_RENAME_SQL: &str = "UPDATE publish_records SET lo
 /// temp file was not renamed yet, oldest first, at most `$2`; `superseded`
 /// = a later local store recorded the same path (its file must not be
 /// overwritten with this older report). SQLite compares times by instant.
-pub(super) const LIST_PENDING_RENAMES_SQLITE_SQL: &str = "SELECT p.id, p.category_key, p.local_path, p.local_pending_rename, EXISTS (SELECT 1 FROM publish_records newer WHERE newer.id <> p.id AND newer.local_path = p.local_path AND newer.local_stored_at IS NOT NULL AND (julianday(newer.local_stored_at) > julianday(p.local_stored_at) OR (julianday(newer.local_stored_at) = julianday(p.local_stored_at) AND newer.id > p.id))) AS superseded FROM publish_records p WHERE p.local_pending_rename IS NOT NULL AND p.local_path IS NOT NULL AND (p.local_stored_at IS NULL OR julianday(p.local_stored_at) <= julianday($1)) ORDER BY julianday(p.local_stored_at) ASC, p.id ASC LIMIT $2";
+/// R12-2: a NULL commit time is never due (its order against the path's
+/// other stores is unknown; the inventory lists it as `failed`).
+pub(super) const LIST_PENDING_RENAMES_SQLITE_SQL: &str = "SELECT p.id, p.category_key, p.local_path, p.local_pending_rename, EXISTS (SELECT 1 FROM publish_records newer WHERE newer.id <> p.id AND newer.local_path = p.local_path AND newer.local_stored_at IS NOT NULL AND (julianday(newer.local_stored_at) > julianday(p.local_stored_at) OR (julianday(newer.local_stored_at) = julianday(p.local_stored_at) AND newer.id > p.id))) AS superseded FROM publish_records p WHERE p.local_pending_rename IS NOT NULL AND p.local_path IS NOT NULL AND p.local_stored_at IS NOT NULL AND julianday(p.local_stored_at) <= julianday($1) ORDER BY julianday(p.local_stored_at) ASC, p.id ASC LIMIT $2";
 /// PostgreSQL variant of [`LIST_PENDING_RENAMES_SQLITE_SQL`].
-pub(super) const LIST_PENDING_RENAMES_PG_SQL: &str = "SELECT p.id, p.category_key, p.local_path, p.local_pending_rename, EXISTS (SELECT 1 FROM publish_records newer WHERE newer.id <> p.id AND newer.local_path = p.local_path AND newer.local_stored_at IS NOT NULL AND (newer.local_stored_at > p.local_stored_at OR (newer.local_stored_at = p.local_stored_at AND newer.id > p.id))) AS superseded FROM publish_records p WHERE p.local_pending_rename IS NOT NULL AND p.local_path IS NOT NULL AND (p.local_stored_at IS NULL OR p.local_stored_at <= $1) ORDER BY p.local_stored_at ASC, p.id ASC LIMIT $2";
+pub(super) const LIST_PENDING_RENAMES_PG_SQL: &str = "SELECT p.id, p.category_key, p.local_path, p.local_pending_rename, EXISTS (SELECT 1 FROM publish_records newer WHERE newer.id <> p.id AND newer.local_path = p.local_path AND newer.local_stored_at IS NOT NULL AND (newer.local_stored_at > p.local_stored_at OR (newer.local_stored_at = p.local_stored_at AND newer.id > p.id))) AS superseded FROM publish_records p WHERE p.local_pending_rename IS NOT NULL AND p.local_path IS NOT NULL AND p.local_stored_at IS NOT NULL AND p.local_stored_at <= $1 ORDER BY p.local_stored_at ASC, p.id ASC LIMIT $2";
 
 // ── B1 settle ──────────────────────────────────────────────────────────
 
