@@ -453,7 +453,12 @@ WHERE target_kind = 'article' AND target_id = ?;
       （`unverified_write_path` / `unverified_write_blob_shas` / `unverified_write_authorized_at`）和快照文章 id。在 compose
       目录里新建一个空目录（例如 `rollback-export/`），把 [rollback/](./rollback/) 的四个 SQL 脚本复制进去，在子 shell 里进入这个目录
       运行（只读；当前 shell 留在 compose 目录）：
-      - SQLite：`(cd rollback-export && sqlite3 -readonly -bail ../data/rss-ai-news.db < rollback-export.sqlite.sql)`
+      - SQLite：`(cd rollback-export && sqlite3 -readonly -bail ../data/rss-ai-news.db < rollback-export.sqlite.sql)`。
+        库是 WAL 模式。正常退出的 writer（例如刚 exit 0 的 `publish-maintenance`）会删掉 `-wal` / `-shm`；这两个文件不在时，sqlite3
+        即使用 `-readonly` 也要新建它们，所以运行者要能写 `data/`：照本清单在 Linux 宿主上以 root 或数据目录的属主运行。实测
+        Debian 的 sqlite3 3.40 和 3.46 都能这样打开；不能写 `data/` 时报 `attempt to write a readonly database (8)`。macOS 自带的
+        `/usr/bin/sqlite3`（Apple 构建）在这两个文件都不在时用 `-readonly` 打不开库，报 `unable to open database file (14)`。两种失败都
+        exit 非零、不写输出，在同一台机器上重跑也一样失败：换到 Linux 宿主上运行，不要去掉 `-readonly` 或改用别的打开方式
       - PostgreSQL：`(cd rollback-export && psql "<升级后的库 URL>" -X -v ON_ERROR_STOP=1 -f rollback-export.pg.sql)`（只建临时
         视图；用临时容器时同样放进子 shell，`-v "$PWD:/work"` 挂的就是 `rollback-export/`）
 

@@ -3,6 +3,12 @@
 -- exited 0) before restoring the backup, from an empty directory that keeps
 -- the output:
 --   sqlite3 -readonly -bail /path/to/data/rss-ai-news.db < rollback-export.sqlite.sql
+-- The database is in WAL mode. When its -wal/-shm files are absent (a writer
+-- that exited cleanly removes them), sqlite3 creates them even under
+-- -readonly, so the data directory must be writable by whoever runs this
+-- (the Linux host's root or the directory's owner). The Apple build of
+-- /usr/bin/sqlite3 on macOS cannot open such a database read-only
+-- ("unable to open database file (14)"); run this on the Linux host.
 -- Writes rollback-list.txt (one line per record, for people) and
 -- rollback-data.sql (read by rollback-mark.sqlite.sql). Reads the v0.11 schema.
 .bail on
