@@ -13,7 +13,8 @@
   列为残留）、E2（有候选的记录可 `publish-audit --found <ID> --commit <H>`，不带 `--target`，只在记录的目标与 P 上核对）、E3（D1 的
   措辞：HEAD 或前 10 个历史提交中的正匹配即找到）；2026-11-26 R10：F1（未发布构建迁移过的数据库不受支持，见 §3 末）、F2（回滚的
   文件处置并入二进制：`publish-maintenance`）、F3（第 6 轮为收尾审查）、F4（三项高影响的部分修复：两项写入 runbook，`candidate seen`
-  一项在代码中，R10-4））
+  一项在代码中，R10-4）；2026-11-26 R11：H1（R11 的范围：R10 引入的三项 BLOCKER、两项 R10 的部分修复、原子的
+  `rebuild-report --output` 与两处文字修正，其余第 6 轮发现列入残留）、H2（第 7 轮为收尾审查））
 - 来源：RSS-AI-News 审计报告 2026-11-21（main `f420d95`），§2 P1 第 5、6、7 项与 §2 表格"多报告重试会重复建 commit"；
   Codex 盲审与对抗核查均判 BLOCKER / SHOULD_FIX，复核后机制全部成立
 
@@ -272,7 +273,9 @@ R5-6 写回规则、R5-7 原子登记与 R5-9 发送前复核（演变过程见 
     `candidate seen: unknown`（JSON `candidate_unknown = true`），与"没有看到候选"区分（R9 Q10）。R10-4（F4 c）：有候选的记录，候选
     状态一开始就是 unknown，只有查找完成后才成为"看到"或"没有看到"；HEAD 或目标读不到、查找从未运行时，pretty（`candidate seen:
     unknown (could not check)`）、JSON（`candidate_unknown = true`、`candidate_status = "unknown"`）与随判定保存的证据摘要（"candidate
-    unknown (not checked)"）都说 unknown，不再说"没有看到"（`a_candidate_not_looked_for_is_unknown`）。
+    unknown (not checked)"）都说 unknown，不再说"没有看到"（`a_candidate_not_looked_for_is_unknown`）。R11-3：在读取任何东西之前就被
+    拒绝的确认（不规范的 `--path`、有候选的记录给了另一个 `--path`、错误的 `--commit`、有记录写入时的 `--target`）显示的记录同样是
+    unknown，不再是 `no` / `not_seen`（`a_refusal_before_any_read_shows_the_candidates_as_unknown`）。
   - `--found <ID> [--path <P>] [--target <owner/repo:branch>] [--commit <SHA>]`：确认报告已落地。所有参数在读取任何东西之前检查
     （R9 Q2，审查 B2 = dry run #6）：手写的 `--path` 必须是规范的仓库路径（无空段、`.`、`..`，无首尾 `/`；`out//day.md` 与
     `out/day.md` 读同一个树条目，却会以另一个键加锁、写回执），`--commit` 必须是 40 位小写十六进制。系统自己构造的路径本就规范：
@@ -341,7 +344,7 @@ R5-6 写回规则、R5-7 原子登记与 R5-9 发送前复核（演变过程见 
    并晋升文章；远端模式 → `stored_local`），写入 `local_path` 与 `local_pending_rename`（临时文件的路径）。SQLite 先执行推进 UPDATE 取得
    写锁；PostgreSQL 先 `READ COMMITTED`、`SET LOCAL synchronous_commit = on`、取该路径的事务级 advisory lock，两个分类并发提交同一路径
    因此串行。`local_stored_at` 在这个事务里、上述写锁 / advisory lock 取得之后取时赋值（R9 Q7，审查 B7；R10-1：提交时刻在锁之后才取，
-   不取调用方 claim 之前的时钟）：PostgreSQL 为 max(提交时刻, 同一路径其它记录最晚的 `local_stored_at` + 1 ms)（`timestamptz` 保留
+   不取调用方 claim 之前的时钟；R11-6 的准确说法：取样在取得该路径的锁之后、晋升文章之前，lease 从这次取样起算）：PostgreSQL 为 max(提交时刻, 同一路径其它记录最晚的 `local_stored_at` + 1 ms)（`timestamptz` 保留
    微秒）。SQLite 按它自己比较时的量化取值（R10-1，第 5 轮审查 BLOCKER 1）：`julianday` 只保留整毫秒——小数部分四舍五入到毫秒、
    且上限为 .999，所以 R9 的 max(提交时刻, 最晚 + 1 ms) 在秒末会与上一次存储同值（例如 .998800 + 1 ms = .999800，二者都读作 .999），
    列表随之按 id 判定、把最后提交者标为 `superseded`，maintenance 删掉它的临时文件。现在在同一事务里以 `julianday` 读出同一路径其它
@@ -367,13 +370,37 @@ R10-2（第 5 轮审查 BLOCKER 4）：只有"不存在"（`NotFound`）才算�
 以 `O_NONBLOCK` 只读打开（从不创建），再按打开的描述符 `fstat`，只接受普通文件：FIFO（无写入者时打开就会一直等、有空闲写入者时读取
 会一直等）、设备、socket（根本打不开）都按 `Missing` 处理——保留标记、报告 `publish_local_file_missing`；此前 `fs::read` 遇到 FIFO
 会永远阻塞，每个分类的每个发布入口都卡住（`special_files_at_the_report_path_do_not_hang_the_maintenance`）。内容相同
-（`AlreadyInPlace`）时先 `sync_all` P 的数据，再 fsync 目录、清标记：`rebuild-report --output` 用 `std::fs::write` 写入，从不 sync。
+（`AlreadyInPlace`）时先 `sync_all` P 的数据（只在 Unix 上，R11-2），再 fsync 目录、清标记：R11-5 之前 `rebuild-report --output` 用
+`std::fs::write` 写入，从不 sync。
 R10-3（F2）：`rss-ai-news publish-maintenance` 只运行这一套 maintenance（回收过期 lease、终结耗尽的记录、完成待改名的本地报告，与阶段
 入口同一套改名、最终权限、fsync 与内容核对），只接受全局 flag，以写入方式打开存储、只处理本地文件；之后列出**所有**仍有
 `local_pending_rename` 的记录（不论多久之前提交），有任何一条即 exit 1，每条带原因：`within_lease`（提交不到一个发布 lease，未处理）、
 `not_taken`（超出一次 500 条）、`report_missing`（附 `rebuild-report --publish-id <id> --output <P>`）、`failed`（附错误）。回滚
 （runbook 由实现者 B 维护）先停掉所有写入者、等满一个 lease，再运行它，exit 0 之后才导出；导出在仍有待改名记录时失败关闭，由导出
 自己计算 `superseded` 与生成 `rollback-files.sh` 的做法撤销（F2）。
+R11-1（第 6 轮两份报告的 BLOCKER 1）：改名的目标是临时文件所在目录里 `local_path` 的文件名——暂存时该目录已规范化，而 `local_path`
+保留配置里的写法。暂存之后、改名之前若路径上的链接被改指向（暂存时 `output/AI → v1`，回滚时 `→ v2`），改名会落到 `v1`、返回
+`Renamed` 并清标记，P（经 `v2`）仍是旧报告；临时文件已不在时，在 `v1` 里看到提交的字节同样会清标记，回滚导出随之放行。现在两条分支
+（改名、临时文件已不在的内容核对）之前都先把 `local_path` 的父目录按当前状态规范化（相对路径按工作目录，与暂存时相同），与临时文件
+目录的规范形式比较：不同、或任一方解析不出，都是错误（`invalid path: the report path <P> now resolves to the directory <当前>, not
+<暂存> where its report was staged (a link on the way was changed, or the working directory <cwd> is not the one it was staged from);
+nothing was renamed`），不改名、保留标记，`publish-maintenance` 以 `failed` 列出并 exit 1；链接改回之后照常完成
+（`publish_maintenance_refuses_a_report_path_whose_link_was_repointed`、`publish_maintenance_refuses_a_repointed_link_with_the_temp_gone`）。
+核查结论：暂存时的临时文件目录相对链接与 `.` 段是规范的（`resolve_dir_under_root` 从规范化的输出根逐段拼接、只对链接取规范路径），
+但普通目录保留配置里的拼写；大小写不敏感的卷上 `fs::canonicalize` 给出磁盘上的拼写，所以比较的是两边的规范形式
+（`a_report_directory_spelled_in_another_case_is_the_same_directory`）。
+R11-2（第 6 轮，Windows 上的 BLOCKER）：`AlreadyInPlace` 分支对 P 的 `sync_all` 只在 Unix 上做；Windows 的 `FlushFileBuffers` 要求可写
+句柄，而这里是只读句柄，同步失败会让已经就位的报告永远清不掉标记。Windows 上回到 e32581d 的行为（不 sync P 的数据，见残留）。
+R11-4（R10-3 的部分修复）：`publish-maintenance` 的最终清单不再借用 `LIST_PENDING_RENAMES`（它过滤 `local_path` 为空的行、读不出
+`local_stored_at` 的行，并以 `9999-12-31T00:00` 为界），改用每种方言一条只按 `local_pending_rename IS NOT NULL` 筛选的查询：没有
+`local_path`、`local_stored_at` 为空或读不出的行列为 `failed` 并写明缺什么；之后提交的仍是 `within_lease`；处理本身仍是每次 500 条
+（`publish_maintenance_lists_every_pending_rename`）。
+R11-5（第 6 轮 dry run BLOCKER 2，PRE_EXISTING_R9；兼补 G2 的持久性）：`rebuild-report --output P` 原子写入：P 已存在而不是普通
+文件（symlink、FIFO、socket、设备、目录）时，按 `symlink_metadata` 拒绝，exit 1，什么都不写，也从不打开 P；否则调用发布写本地报告的
+同一套步骤（`rss_ai_news_publish::replace_file_atomically`：同目录 `create_new` 0600 临时文件、fsync、按被替换文件或目录默认的权限设为
+最终权限、改名覆盖、fsync 目录）。此前 `std::fs::write` 会穿过 P 处的链接写到目标文件、在无读者的 FIFO 上永远阻塞、原地截断且从不
+sync（`rebuild_report_refuses_an_output_that_is_a_symlink`、`rebuild_report_refuses_an_output_that_is_a_fifo`、
+`rebuild_report_replaces_a_regular_output_atomically_keeping_its_mode`）。
 **与决定的差异（待 Develata 签认）**：D2 写的是"下一次运行从快照重新生成缺失或过期的文件"。实现改为把提交时已持久的临时文件
 改名就位：它就是该记录提交时的那次渲染（重渲染需要分类显示名与标题，maintenance 拿不到；配置若已改，重渲染的字节也不同），提交
 之后的崩溃或改名失败都由它覆盖；只有临时文件与报告都被外部删除时才退回报告 `publish_local_file_missing` 与 `rebuild-report`，不自动
@@ -429,15 +456,26 @@ R10-3（F2）：`rss-ai-news publish-maintenance` 只运行这一套 maintenance
 需运维处理（恢复凭据 / 分支，或按 §Consequences 的人工核对步骤）。比对之前的永久错误不在此列：目标漂移（`remote_target_mismatch`）
 与永久的渲染错误仍直接 `failed`（C 非空时为 failed-unknown：永久渲染错误的行由 settle 查找、运维判定，目标漂移的行属于上文
 "settle 够不到的行"）。
-**残留（2026-11-25，R9 之后仍未处理；2026-11-26 R10 增补，每条待 Develata 的 D3 签认；D3：本版本引入的问题与承诺修复而未修复的问题
+**残留（2026-11-25，R9 之后仍未处理；2026-11-26 R10、R11 增补，每条待 Develata 的 D3 签认；D3：本版本引入的问题与承诺修复而未修复的问题
 之外，v0.10.4 既有的问题一并列于此）**：
+- **临时文件路径上是特殊文件**（R11，PRE_EXISTING_R9 或更早，待 Develata 的 D3 签认）：临时文件存在时只凭 `symlink_metadata` 就改名；
+  P 处若是设备节点，以 `O_NONBLOCK` 打开它在核对描述符类型之前就可能有副作用。
+- **lease 的起点**（R11，PRE_EXISTING_R9 或更早，待 Develata 的 D3 签认）：两种方言的提交时刻都在晋升文章之前取样；行锁等待超过一个
+  lease 时，一次新鲜的提交可能已经越过 maintenance 的截止时刻。回滚在停写之后等满一个 lease，仍然成立。
+- **`0640` 的读者**（R11，PRE_EXISTING_R9 或更早，待 Develata 的 D3 签认）：替换时复制权限位，不复制属组；不在 setgid 目录里时，依赖
+  旧文件属组的读者会失去访问。
+- **未发送的本地副本**（R11，PRE_EXISTING_R9 或更早，待 Develata 的 D3 签认）：没有发送候选的 `stored_local` 记录不在导出之列；回滚
+  之后 v0.10.4 可能为该日期选中有重叠的文章。
+- **Windows 上 `AlreadyInPlace` 不 fsync P**（R11-2，待 Develata 的 D3 签认）：只读句柄不能 `FlushFileBuffers`，该分支在 Windows 上
+  不同步 P 的数据。
 - **B1 的行版本可能重复**（R10，待 Develata 的 D3 签认）：行版本是 `updated_at` 与两个计数。释放退还 claim 的计数，而另一台机器的
   墙钟回拨、恰好写回旧的 `updated_at` 时，版本与取证时相同，基于旧证据的确认能写进去。settle 的"未判定"刷新（只动 `updated_at`）
   也会让一份仍然有效的确认一直以 `Stale` 被拒，需重新取证。
-- **超过 500 条持续失败的改名**（Q8，待 Develata 的 D3 签认）：每次 maintenance 按提交时刻取最早的 500 条；超过 500 条一直失败时，
-  第 501 条起永远轮不到（事件只计数；`publish-maintenance` 把它们列为 `not_taken`）。
+- **500 条持续失败的改名**（Q8，待 Develata 的 D3 签认；R11-6 更正措辞）：每次 maintenance 按提交时刻取最早的 500 条；恰好 500 条
+  一直失败就足以让第 501 条起永远轮不到（事件只计数；`publish-maintenance` 把它们列为 `not_taken`）。
 - **owner / repo 只差大小写的 `--target`**（Q10 d，待 Develata 的 D3 签认）：沿用固定 HEAD 只在 `--target` 与配置的身份逐字节相同时；
-  只差大小写时按另一目的地处理，HEAD 读两次（读取的仍是同一仓库，结论不受影响）。
+  只差大小写时按另一目的地处理，HEAD 读两次（R11-6 更正措辞：读的是同一仓库，但第二次读取可能落在另一个提交上——取证时展示的
+  HEAD 与确认所核对的提交可以不同）。
 - **`--commit` 不必在配置的分支上**（E2，待 Develata 的 D3 签认）：运维给的 H 不核对是否可从分支到达。具体情形：批量写入已建出
   commit、但 ref 更新失败——该 commit 里 P 是候选，`--found --commit` 会记下一份分支上并不存在的回执。
 - **手写路径的拒绝时机**（Q2，待 Develata 的 D3 签认）：不规范的 `--path` 在读取任何远端之前被拒，但在写入方式打开存储（迁移、登记
