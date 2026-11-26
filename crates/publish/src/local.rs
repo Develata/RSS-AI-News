@@ -549,29 +549,38 @@ async fn write_temp_named(
     Err(no_free_temp_name(dir))
 }
 
-/// Gives `temp` its final mode — the replaced report's permissions, or for a
-/// new report the mode a plain create in that directory gives (umask /
-/// default ACL), read from an empty probe file — then atomically replaces
-/// `dest` with it and fsyncs the directory so the rename survives a crash.
-/// Linux, replacing a report: its POSIX access ACL is settled first, while
-/// the temp file is still 0600 (`settle_access_acl`, R13-1); a new report
-/// keeps what it inherited. Windows: the temp file inherits the directory's
-/// ACL and a replaced report's explicit ACL is not carried over (only the
-/// read-only flag is), a documented limitation (plan/04 §4.1). Every
-/// failure is returned; the temp file is left to the caller.
+/// Gives `temp` its final permissions — the replaced report's, or for a new
+/// report the mode a plain create in that directory gives (umask / default
+/// ACL), read from an empty probe file — then atomically replaces `dest`
+/// with it and fsyncs the directory so the rename survives a crash. Linux:
+/// through one descriptor of `temp`, in one fixed order, with the replaced
+/// report's POSIX access ACL (`prepare_temp`, R13-1 / R14-1). Other Unix:
+/// a chmod by path. Windows: the temp file inherits the directory's ACL and
+/// a replaced report's explicit ACL is not carried over (only the read-only
+/// flag is), a documented limitation (plan/04 §4.1). Every failure is
+/// returned; the temp file is left to the caller.
 async fn commit_temp(temp: &Path, dest: &Path, dir: &Path) -> Result<(), PublishError> {
-    let final_permissions = match existing_permissions(dest).await? {
-        Some(permissions) => {
-            // R13-1 (J1): before the chmod below, so a refusal or a failure
-            // never leaves a widened temp file; either keeps P as it is.
-            #[cfg(target_os = "linux")]
-            settle_access_acl(dest, temp).await?;
-            Some(permissions)
+    let replaced = existing_permissions(dest).await?;
+    #[cfg(target_os = "linux")]
+    {
+        let plan = match replaced {
+            Some(_) => TempPermissions::Replace,
+            None => TempPermissions::Create(default_create_permissions(dir).await?),
+        };
+        let (temp, dest) = (temp.to_path_buf(), dest.to_path_buf());
+        tokio::task::spawn_blocking(move || prepare_temp_blocking(&temp, &dest, plan))
+            .await
+            .map_err(|error| PublishError::LocalIoError(std::io::Error::other(error)))??;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let final_permissions = match replaced {
+            Some(permissions) => Some(permissions),
+            None => default_create_permissions(dir).await?,
+        };
+        if let Some(permissions) = final_permissions {
+            fs::set_permissions(temp, permissions).await?;
         }
-        None => default_create_permissions(dir).await?,
-    };
-    if let Some(permissions) = final_permissions {
-        fs::set_permissions(temp, permissions).await?;
     }
     fs::rename(temp, dest).await?;
     sync_dir(dir).await
@@ -581,51 +590,143 @@ async fn commit_temp(temp: &Path, dest: &Path, dir: &Path) -> Result<(), Publish
 #[cfg(target_os = "linux")]
 const ACCESS_ACL: &[u8] = b"system.posix_acl_access\0";
 
-/// R13-1 (J1), Linux: settles the access ACL of `temp`, which is to replace
-/// the report P at `dest`, while `temp` is still 0600 (every call here that
-/// can fail runs before the chmod to P's mode):
-/// - P (following a link, as `existing_permissions` does; its contents are
-///   never opened) has an access ACL: it is copied onto `temp` only when P,
-///   by `lstat`, is a regular file whose owner and group are `temp`'s (the
-///   writer's). Otherwise the replacement is refused, naming what differs
-///   (`it is a symbolic link`, `owner <uid> ≠ <writer uid>`,
-///   `group <gid> ≠ <writer gid>`), and P keeps its ACL and is left as it
-///   is: the copied `user::` and `group::` entries would grant the writer
-///   and the writer's group, and a link target's ACL would land on a new
-///   file at P, perhaps in a more open directory.
-/// - P has none (`ENODATA`): any access ACL `temp` inherited from a default
-///   ACL of the directory is removed, so P's mode alone decides (a default
-///   ACL added after P widens nothing). `ENODATA` can also mean the ACL is
-///   not visible to this caller (getxattr(2)); it is then taken as none.
-/// - No ACL support (`ENOTSUP`): nothing to settle; the chmod still runs.
-///
-/// Any other failure is an error naming P (or the temp file) and the errno:
-/// the caller does not rename.
+/// What `commit_temp` gives the temp file (Linux).
 #[cfg(target_os = "linux")]
-async fn settle_access_acl(dest: &Path, temp: &Path) -> Result<(), PublishError> {
-    let (dest, temp) = (dest.to_path_buf(), temp.to_path_buf());
-    tokio::task::spawn_blocking(move || settle_access_acl_blocking(&dest, &temp))
-        .await
-        .map_err(|error| PublishError::LocalIoError(std::io::Error::other(error)))?
+enum TempPermissions {
+    /// A new report: the default create permissions.
+    Create(Option<std::fs::Permissions>),
+    /// A report P exists (`existing_permissions` returned `Some`).
+    Replace,
 }
 
+/// R14-1 (round 9 review, K-a … K-e), Linux: gives the temp file T its
+/// final permissions through one descriptor, in this order:
+/// 1. T must be a regular file: checked by `lstat` before it is opened (a
+///    device is never opened), then opened with `O_NOFOLLOW | O_NONBLOCK`
+///    (and `O_CLOEXEC`, std's default) and checked again on the descriptor
+///    (`fstat`). Anything else is refused, naming T; T is left as it is
+///    (K-b: an ACL call by path on a T that became a link changed the
+///    link's target).
+/// 2. `fchmod(0600)` before anything else, so a T kept from an earlier
+///    attempt, which may already have its final mode and ACL, is private
+///    during every later step and after any refusal (K-c).
+/// 3. A new report: `fchmod` to the default create permissions.
+/// 4. Replacing P: `lstat(P)`, P's access ACL (`getxattr`, following a
+///    link; its contents are never opened), `stat(P)`:
+///    - P has an access ACL: J1. It is copied only when P, by `lstat`, is a
+///      regular file whose owner and group are T's (the descriptor's
+///      `fstat`); otherwise refused, naming what differs, and P keeps its
+///      ACL and is left as it is. The copy (`fsetxattr`, which also sets the
+///      nine permission bits) is the last permission change on T: no chmod
+///      follows it, so no mode read earlier can reopen the mask (K-d) and no
+///      failing chmod can follow an open ACL (K-e). P's setuid, setgid and
+///      sticky bits are not carried in this branch.
+///    - P has none (`ENODATA`; it can also mean the ACL is not visible to
+///      this caller, getxattr(2)): when P is a link, T keeps what it
+///      inherited from a default ACL of the directory and gets the link
+///      target's mode, as at 489cf90 (K-a: stripping it let the group bits
+///      admit a reader the target's directories kept out); when P is a
+///      regular file, T's inherited access ACL is removed (`fremovexattr`,
+///      T is 0600 so there is no window), then T gets P's mode.
+///    - No ACL support (`ENOTSUP`): T gets P's mode.
+///
+/// The descriptor is closed on return; the caller renames. Every failure is
+/// an error naming T or P and the errno: the caller does not rename.
 #[cfg(target_os = "linux")]
-fn settle_access_acl_blocking(dest: &Path, temp: &Path) -> Result<(), PublishError> {
-    use std::ffi::CString;
+fn prepare_temp_blocking(
+    temp: &Path,
+    dest: &Path,
+    plan: TempPermissions,
+) -> Result<(), PublishError> {
     use std::io::Error;
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let named = |message: String, error: &Error| {
+        PublishError::LocalIoError(Error::new(error.kind(), message))
+    };
+    let not_regular = |kind: &str| {
+        PublishError::LocalIoError(Error::other(format!(
+            "the temp file {} is {kind}, not a regular file; it is left as it is and nothing \
+             was renamed",
+            temp.display()
+        )))
+    };
+    match std::fs::symlink_metadata(temp) {
+        Ok(entry) if !entry.is_file() => return Err(not_regular(file_kind(&entry.file_type()))),
+        Ok(_) => {}
+        Err(error) => {
+            return Err(named(
+                format!("cannot read the temp file {}: {error}", temp.display()),
+                &error,
+            ));
+        }
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(temp)
+        .map_err(|error| match error.raw_os_error() {
+            Some(libc::ELOOP) => not_regular("a symbolic link"),
+            _ => named(
+                format!("cannot open the temp file {}: {error}", temp.display()),
+                &error,
+            ),
+        })?;
+    let own = file.metadata().map_err(|error| {
+        named(
+            format!(
+                "cannot read the owner of the temp file {}: {error}",
+                temp.display()
+            ),
+            &error,
+        )
+    })?;
+    if !own.is_file() {
+        return Err(not_regular(file_kind(&own.file_type())));
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(|error| {
+            named(
+                format!(
+                    "cannot make the temp file {} private (mode 600): {error}; its permissions \
+                     are not confirmed and nothing was renamed",
+                    temp.display()
+                ),
+                &error,
+            )
+        })?;
+    let set_mode = |permissions: std::fs::Permissions| {
+        let mode = permissions.mode() & 0o7777;
+        file.set_permissions(permissions).map_err(|error| {
+            named(
+                format!(
+                    "cannot set the mode {mode:o} on the temp file {}: {error}",
+                    temp.display()
+                ),
+                &error,
+            )
+        })
+    };
+    if let TempPermissions::Create(permissions) = plan {
+        return permissions.map_or(Ok(()), set_mode);
+    }
     let failed = |action: &str, error: Error| {
-        PublishError::LocalIoError(Error::new(
-            error.kind(),
+        named(
             format!("{action} the access ACL of {}: {error}", dest.display()),
-        ))
+            &error,
+        )
     };
-    let c_path = |path: &Path| {
-        CString::new(path.as_os_str().as_bytes())
-            .map_err(|_| PublishError::InvalidPath(path.display().to_string()))
+    let owner_of = |metadata: std::io::Result<std::fs::Metadata>| {
+        metadata.map_err(|error| {
+            named(
+                format!("cannot read the owner of {}: {error}", dest.display()),
+                &error,
+            )
+        })
     };
-    let (source, target) = (c_path(dest)?, c_path(temp)?);
+    let entry = owner_of(std::fs::symlink_metadata(dest))?;
+    let source = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(dest.as_os_str()))
+        .map_err(|_| PublishError::InvalidPath(dest.display().to_string()))?;
     let read = read_access_acl(|buf| {
         let value = if buf.is_empty() {
             std::ptr::null_mut()
@@ -646,52 +747,20 @@ fn settle_access_acl_blocking(dest: &Path, temp: &Path) -> Result<(), PublishErr
         usize::try_from(read).map_err(|_| Error::last_os_error())
     })
     .map_err(|error| failed("cannot read", error))?;
+    let report = owner_of(std::fs::metadata(dest))?;
     match read {
-        AccessAcl::Unsupported => Ok(()),
-        AccessAcl::Absent => {
-            // SAFETY: `target` and `ACCESS_ACL` are NUL-terminated.
-            let removed = unsafe { libc::removexattr(target.as_ptr(), ACCESS_ACL.as_ptr().cast()) };
-            if removed == 0 {
-                return Ok(());
-            }
-            let error = Error::last_os_error();
-            match error.raw_os_error() {
-                Some(libc::ENODATA | libc::ENOTSUP) => Ok(()),
-                _ => Err(PublishError::LocalIoError(Error::new(
-                    error.kind(),
-                    format!(
-                        "cannot remove the access ACL the temp file {} inherited (it replaces \
-                         {}, which has none): {error}",
-                        temp.display(),
-                        dest.display()
-                    ),
-                ))),
-            }
-        }
         AccessAcl::Present(acl) => {
-            let owner_of = |path: &Path, metadata: std::io::Result<std::fs::Metadata>| {
-                metadata.map_err(|error| {
-                    PublishError::LocalIoError(Error::new(
-                        error.kind(),
-                        format!("cannot read the owner of {}: {error}", path.display()),
-                    ))
-                })
-            };
-            let entry = owner_of(dest, std::fs::symlink_metadata(dest))?;
-            let report = owner_of(dest, std::fs::metadata(dest))?;
-            // The temp file is the regular file `write_temp` created.
-            let writer = owner_of(temp, std::fs::symlink_metadata(temp))?;
             let mut differs = Vec::new();
             if entry.file_type().is_symlink() {
                 differs.push("it is a symbolic link".to_string());
             } else if !entry.file_type().is_file() {
                 differs.push("it is not a regular file".to_string());
             }
-            if report.uid() != writer.uid() {
-                differs.push(format!("owner {} ≠ {}", report.uid(), writer.uid()));
+            if report.uid() != own.uid() {
+                differs.push(format!("owner {} ≠ {}", report.uid(), own.uid()));
             }
-            if report.gid() != writer.gid() {
-                differs.push(format!("group {} ≠ {}", report.gid(), writer.gid()));
+            if report.gid() != own.gid() {
+                differs.push(format!("group {} ≠ {}", report.gid(), own.gid()));
             }
             if !differs.is_empty() {
                 return Err(PublishError::LocalIoError(Error::other(format!(
@@ -701,22 +770,77 @@ fn settle_access_acl_blocking(dest: &Path, temp: &Path) -> Result<(), PublishErr
                     dest = dest.display()
                 ))));
             }
-            // SAFETY: `target` and `ACCESS_ACL` are NUL-terminated; `acl`
-            // has `acl.len()` readable bytes.
-            let written = unsafe {
-                libc::setxattr(
-                    target.as_ptr(),
-                    ACCESS_ACL.as_ptr().cast(),
-                    acl.as_ptr().cast(),
-                    acl.len(),
-                    0,
-                )
-            };
-            if written != 0 {
-                return Err(failed("cannot copy", Error::last_os_error()));
-            }
-            Ok(())
+            // The last permission change on T: no chmod follows (K-d, K-e).
+            install_access_acl(&file, &acl, dest)
         }
+        AccessAcl::Absent if entry.file_type().is_symlink() => set_mode(report.permissions()),
+        AccessAcl::Absent => {
+            // SAFETY: the descriptor is open for the duration of the call;
+            // `ACCESS_ACL` is NUL-terminated.
+            let removed =
+                unsafe { libc::fremovexattr(file.as_raw_fd(), ACCESS_ACL.as_ptr().cast()) };
+            if removed != 0 {
+                let error = Error::last_os_error();
+                if !matches!(error.raw_os_error(), Some(libc::ENODATA | libc::ENOTSUP)) {
+                    return Err(named(
+                        format!(
+                            "cannot remove the access ACL the temp file {} inherited (it \
+                             replaces {}, which has none): {error}",
+                            temp.display(),
+                            dest.display()
+                        ),
+                        &error,
+                    ));
+                }
+            }
+            set_mode(report.permissions())
+        }
+        AccessAcl::Unsupported => set_mode(report.permissions()),
+    }
+}
+
+/// Installs access ACL `acl` (xattr bytes, read from P at `dest`) on the open
+/// temp file (Linux); a failure names P and the errno.
+#[cfg(target_os = "linux")]
+fn install_access_acl(file: &std::fs::File, acl: &[u8], dest: &Path) -> Result<(), PublishError> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the descriptor is open for the duration of the call;
+    // `ACCESS_ACL` is NUL-terminated; `acl` has `acl.len()` readable bytes.
+    let written = unsafe {
+        libc::fsetxattr(
+            file.as_raw_fd(),
+            ACCESS_ACL.as_ptr().cast(),
+            acl.as_ptr().cast(),
+            acl.len(),
+            0,
+        )
+    };
+    if written != 0 {
+        let error = std::io::Error::last_os_error();
+        return Err(PublishError::LocalIoError(std::io::Error::new(
+            error.kind(),
+            format!("cannot copy the access ACL of {}: {error}", dest.display()),
+        )));
+    }
+    Ok(())
+}
+
+/// How a temp file that is not a regular file is named in a refusal.
+#[cfg(target_os = "linux")]
+fn file_kind(file_type: &std::fs::FileType) -> &'static str {
+    use std::os::unix::fs::FileTypeExt;
+    if file_type.is_symlink() {
+        "a symbolic link"
+    } else if file_type.is_dir() {
+        "a directory"
+    } else if file_type.is_fifo() {
+        "a FIFO"
+    } else if file_type.is_socket() {
+        "a socket"
+    } else if file_type.is_block_device() || file_type.is_char_device() {
+        "a device"
+    } else {
+        "a special file"
     }
 }
 
@@ -1128,6 +1252,33 @@ mod tests {
             }
         }
 
+        /// Whether `uid` / `gid` (no supplementary groups) can read `path`,
+        /// checked by running `cat` as them; `None` (skip, with a message)
+        /// when this process may not switch users (not root).
+        fn readable_by(path: &Path, uid: u32, gid: u32) -> Option<bool> {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: geteuid has no preconditions.
+            if unsafe { libc::geteuid() } != 0 {
+                eprintln!("skipped: cannot read {} as another user", path.display());
+                return None;
+            }
+            let read = std::process::Command::new("cat")
+                .arg(path)
+                .uid(uid)
+                .gid(gid)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            Some(read.success())
+        }
+
+        fn mkfifo(path: &Path) {
+            let target = c_path(path);
+            // SAFETY: `target` is NUL-terminated.
+            assert_eq!(unsafe { libc::mkfifo(target.as_ptr(), 0o600) }, 0);
+        }
+
         /// `path`'s owner and group.
         fn ids_of(path: &Path) -> (u32, u32) {
             use std::os::unix::fs::MetadataExt;
@@ -1209,34 +1360,36 @@ mod tests {
             assert_eq!(mode_of(&dest), mode);
         }
 
-        /// A failure to read P's ACL (here P is gone) or to write it onto
-        /// the temp file (here the temp file is a dangling link, so its
-        /// owner reads but `setxattr`, following it, fails) is an error
-        /// naming P, never "nothing to copy": the caller does not rename.
+        /// A failure to read P's ACL (here P is a dangling link: `lstat`
+        /// works, `getxattr` follows it and fails) or to install it on the
+        /// temp file (here bytes that are no ACL: `EINVAL`) is an error
+        /// naming P and the errno, never "nothing to copy": the caller does
+        /// not rename.
         #[test]
         fn an_acl_that_cannot_be_read_or_copied_is_an_error() {
             let dir = tempfile::tempdir().unwrap();
-            let dest = dir.path().join("report.md");
-            std::fs::write(&dest, "old").unwrap();
-            if !set_crafted_acl(&dest) {
+            if !acls_supported(dir.path()) {
                 return;
             }
-            let temp = dir.path().join(".rss-ai-news.gone.tmp");
-            std::os::unix::fs::symlink("nowhere", &temp).unwrap();
+            let temp = dir.path().join(".rss-ai-news.0.0.0.tmp");
+            std::fs::write(&temp, "new").unwrap();
+            let dangling = dir.path().join("report.md");
+            std::os::unix::fs::symlink("nowhere", &dangling).unwrap();
 
-            let copy = settle_access_acl_blocking(&dest, &temp)
-                .unwrap_err()
-                .to_string();
-            assert!(copy.contains("cannot copy the access ACL of"), "{copy}");
-            assert!(copy.contains(&dest.display().to_string()), "{copy}");
-            assert!(copy.contains("os error"), "{copy}");
-
-            let missing = dir.path().join("missing.md");
-            let read = settle_access_acl_blocking(&missing, &dest)
+            let read = prepare_temp_blocking(&temp, &dangling, TempPermissions::Replace)
                 .unwrap_err()
                 .to_string();
             assert!(read.contains("cannot read the access ACL of"), "{read}");
+            assert!(read.contains(&dangling.display().to_string()), "{read}");
             assert!(read.contains("os error"), "{read}");
+
+            let file = std::fs::File::open(&temp).unwrap();
+            let copy = install_access_acl(&file, b"no ACL", &dangling)
+                .unwrap_err()
+                .to_string();
+            assert!(copy.contains("cannot copy the access ACL of"), "{copy}");
+            assert!(copy.contains(&dangling.display().to_string()), "{copy}");
+            assert!(copy.contains("os error"), "{copy}");
         }
 
         /// R13-1: an ACL whose size keeps changing between the probe and the
@@ -1434,6 +1587,201 @@ mod tests {
             assert_eq!(mode_of(temp), 0o600, "private");
             let acl = acl_of(temp).expect("inherited from the default ACL");
             assert!(!grants_a_named_entry(&acl), "the mask grants nothing");
+        }
+
+        /// R14-1, round 9 review BLOCKER 1 (K-a): P is a link to Q in a
+        /// directory the reader cannot search; Q has no ACL; P's directory
+        /// has a default ACL with `group::---` and a named entry. Replacing P
+        /// with a regular file keeps the ACL the temp file inherited (as at
+        /// 489cf90), so a reader in the file's group, who could not read Q
+        /// through P, cannot read the new P either.
+        #[tokio::test]
+        async fn a_link_to_a_report_without_an_acl_keeps_the_inherited_acl() {
+            let dir = tempfile::tempdir().unwrap();
+            if !acls_supported(dir.path()) {
+                return;
+            }
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::create_dir(dir.path().join("private")).unwrap();
+            std::fs::set_permissions(
+                dir.path().join("private"),
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+            let q = dir.path().join("private/q.md");
+            std::fs::write(&q, "q").unwrap();
+            std::fs::set_permissions(&q, std::fs::Permissions::from_mode(0o640)).unwrap();
+            let p = dir.path().join("report.md");
+            std::os::unix::fs::symlink("private/q.md", &p).unwrap();
+            // A plain 0640 file of the writer's group, made before the
+            // default ACL: proves the reader can search the directory and
+            // reads by the group bits.
+            let control = dir.path().join("control.md");
+            std::fs::write(&control, "c").unwrap();
+            std::fs::set_permissions(&control, std::fs::Permissions::from_mode(0o640)).unwrap();
+            set_default_acl(dir.path());
+            let (uid, gid) = ids_of(&control);
+            let reader = (uid.wrapping_add(4243), gid);
+            let Some(control_readable) = readable_by(&control, reader.0, reader.1) else {
+                return;
+            };
+            assert!(control_readable, "the reader reads by the group bits");
+            assert_eq!(readable_by(&p, reader.0, reader.1), Some(false));
+
+            replace_file_atomically(&p, b"new").await.unwrap();
+
+            assert!(std::fs::symlink_metadata(&p).unwrap().is_file());
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
+            assert_eq!(
+                readable_by(&p, reader.0, reader.1),
+                Some(false),
+                "the file's group still cannot read P"
+            );
+            assert_eq!(mode_of(&p), 0o640, "Q's mode");
+            let acl = acl_of(&p).expect("the inherited default ACL is kept");
+            let group_obj = acl[4..]
+                .chunks_exact(8)
+                .find(|entry| u16::from_le_bytes([entry[0], entry[1]]) == 0x04)
+                .map(|entry| u16::from_le_bytes([entry[2], entry[3]]));
+            assert_eq!(group_obj, Some(0), "group::---");
+            assert_eq!(std::fs::read_to_string(&q).unwrap(), "q");
+        }
+
+        /// R14-1, round 9 review BLOCKER 2 (K-b): the staged temp path T is
+        /// replaced by a link to Q (Q has an ACL), then by a FIFO. The commit
+        /// is refused, naming T: Q keeps its ACL, mode and bytes, P (no ACL)
+        /// is as it was, and T is left as it is.
+        #[tokio::test]
+        async fn a_temp_that_is_not_a_regular_file_is_refused() {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("ai")).unwrap();
+            std::fs::create_dir(dir.path().join("other")).unwrap();
+            let q = dir.path().join("other/q.md");
+            std::fs::write(&q, "q").unwrap();
+            if !set_crafted_acl(&q) {
+                return;
+            }
+            let (q_acl, q_mode) = (acl_of(&q), mode_of(&q));
+            let dest = dir.path().join("ai/report.md");
+            std::fs::write(&dest, "old").unwrap();
+            let target = LocalFsTarget::new(dir.path().to_path_buf());
+            let staged = target
+                .stage_local(&report_at("ai/report.md", "new"))
+                .await
+                .unwrap()
+                .unwrap();
+            let temp = Path::new(&staged.temp_path);
+            std::fs::remove_file(temp).unwrap();
+            std::os::unix::fs::symlink(&q, temp).unwrap();
+
+            let refused = target
+                .commit_staged_local(&staged.temp_path, &staged.local_path)
+                .await
+                .unwrap_err()
+                .to_string();
+
+            assert!(refused.contains(&staged.temp_path), "{refused}");
+            assert!(refused.contains("is a symbolic link"), "{refused}");
+            assert_eq!(acl_of(&q), q_acl, "Q keeps its ACL");
+            assert_eq!(mode_of(&q), q_mode);
+            assert_eq!(std::fs::read_to_string(&q).unwrap(), "q");
+            assert!(std::fs::symlink_metadata(&dest).unwrap().is_file());
+            assert_eq!(std::fs::read_to_string(&dest).unwrap(), "old");
+            assert!(
+                std::fs::symlink_metadata(temp)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+
+            std::fs::remove_file(temp).unwrap();
+            mkfifo(temp);
+            let refused = target
+                .commit_staged_local(&staged.temp_path, &staged.local_path)
+                .await
+                .unwrap_err()
+                .to_string();
+
+            assert!(refused.contains("is a FIFO"), "{refused}");
+            assert!(std::fs::symlink_metadata(&dest).unwrap().is_file());
+            assert_eq!(std::fs::read_to_string(&dest).unwrap(), "old");
+        }
+
+        /// R14-1, round 9 review BLOCKER 3 (K-c): a temp file kept from an
+        /// earlier attempt that already got its final mode and an ACL with an
+        /// effective named reader (set up directly: `0640`, `mask::r--`);
+        /// P has since been tightened to 0600, keeps an ACL, and is in
+        /// another group. The retry is refused, and T is made private first:
+        /// 0600, its mask grants the named entry nothing.
+        #[tokio::test]
+        async fn a_reused_temp_is_made_private_before_a_refusal() {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("ai")).unwrap();
+            let dest = dir.path().join("ai/report.md");
+            std::fs::write(&dest, "old").unwrap();
+            if !set_crafted_acl(&dest) {
+                return;
+            }
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let (_, gid) = ids_of(&dest);
+            if !chown_or_skip(&dest, None, Some(gid.wrapping_add(4242))) {
+                return;
+            }
+            let target = LocalFsTarget::new(dir.path().to_path_buf());
+            let staged = target
+                .stage_local(&report_at("ai/report.md", "new"))
+                .await
+                .unwrap()
+                .unwrap();
+            let temp = Path::new(&staged.temp_path);
+            assert!(set_crafted_acl(temp));
+            assert_eq!(mode_of(temp), 0o640);
+            assert!(grants_a_named_entry(&acl_of(temp).unwrap()));
+
+            let refused = target
+                .commit_staged_local(&staged.temp_path, &staged.local_path)
+                .await
+                .unwrap_err()
+                .to_string();
+
+            assert!(
+                refused.contains("cannot keep the access ACL of"),
+                "{refused}"
+            );
+            assert_eq!(std::fs::read_to_string(&dest).unwrap(), "old");
+            assert_eq!(mode_of(temp), 0o600, "made private before the refusal");
+            let acl = acl_of(temp).unwrap();
+            assert!(!grants_a_named_entry(&acl), "the mask grants nothing");
+        }
+
+        /// R14-1, round 9 review BLOCKERS 4 and 5 (K-d, K-e): after the ACL
+        /// is installed, no chmod runs, so no mode read earlier can reopen the
+        /// mask and no failing chmod can follow an installed ACL. Observable
+        /// deterministically through P's setgid bit, which only a chmod would
+        /// carry: the new P has exactly the mode the installed ACL gives
+        /// (`0640`), and P's ACL bytes. (P's special bits are not carried in
+        /// the ACL branch, a documented residual.)
+        #[tokio::test]
+        async fn an_installed_acl_is_the_last_permission_change() {
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("report.md");
+            std::fs::write(&dest, "old").unwrap();
+            if !set_crafted_acl(&dest) {
+                return;
+            }
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o2640)).unwrap();
+            assert_eq!(mode_of(&dest), 0o2640);
+            let acl = acl_of(&dest);
+
+            replace_file_atomically(&dest, b"new").await.unwrap();
+
+            assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
+            assert_eq!(acl_of(&dest), acl, "P's access ACL");
+            assert_eq!(
+                mode_of(&dest),
+                0o640,
+                "only what the ACL sets: no chmod after it"
+            );
         }
 
         /// A report without an access ACL gets none.
