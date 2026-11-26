@@ -1165,6 +1165,440 @@ async fn pending_rename_of(db_path: &Path, id: i64) -> Option<String> {
     pending
 }
 
+/// R11-1: a local publish whose report path runs through the link
+/// `output/AI -> v1` (inside the output root), then the state a crash
+/// between its commit and its rename leaves; then the link is repointed to
+/// `v2`, where an old report sits at the same name.
+struct RepointedLink {
+    crashed: CrashedRename,
+    output: std::path::PathBuf,
+    link: std::path::PathBuf,
+    v1_report: std::path::PathBuf,
+    v2_report: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+async fn repointed_link(temp_kept: bool) -> RepointedLink {
+    let temp = TempDir::new().expect("temp dir");
+    let db_path = temp.path().join("rss.sqlite");
+    let output = temp.path().join("output");
+    write_config(temp.path(), &db_path, &output);
+    fs::create_dir_all(output.join("v1")).unwrap();
+    fs::create_dir_all(output.join("v2/2026")).unwrap();
+    let link = output.join("AI");
+    std::os::unix::fs::symlink("v1", &link).unwrap();
+    let pool = migrated_pool(&db_path).await;
+    seed_persisted_article(&pool, "ai").await;
+    pool.close().await;
+    let mut cli = cli_for(temp.path(), "ai");
+    let first = publish::run(&cli, publish_args(&cli))
+        .await
+        .expect("publish runs");
+    let local_path = first.local_path.clone().expect("local path");
+    let committed = fs::read(&local_path).expect("report");
+    let file_name = Path::new(&local_path).file_name().unwrap().to_owned();
+    let v1_dir = fs::canonicalize(output.join("v1/2026")).unwrap();
+    let v1_report = v1_dir.join(&file_name);
+    let v2_report = output.join("v2/2026").join(&file_name);
+    let temp_file = v1_dir.join(format!(
+        ".rss-ai-news.{}.0.0.0.tmp",
+        rss_ai_news_publish::git_blob_sha(&committed)
+    ));
+    if temp_kept {
+        fs::write(&temp_file, &committed).unwrap();
+        fs::write(&v1_report, b"older report in v1").unwrap();
+    }
+    fs::write(&v2_report, b"old report in v2").unwrap();
+    let pool = build_sqlite_pool(&db_path, 1, 5_000).await.expect("pool");
+    sqlx::query(
+        "UPDATE publish_records SET local_pending_rename = ?, local_stored_at = ? WHERE id = ?",
+    )
+    .bind(temp_file.to_string_lossy().into_owned())
+    .bind(OffsetDateTime::now_utc() - Duration::hours(1))
+    .bind(first.publish_record_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("v2", &link).unwrap();
+    cli.command = Command::PublishMaintenance;
+    RepointedLink {
+        crashed: CrashedRename {
+            _temp: temp,
+            cli,
+            db_path,
+            publish_record_id: first.publish_record_id,
+            local_path,
+            committed,
+            temp_file,
+        },
+        output,
+        link,
+        v1_report,
+        v2_report,
+    }
+}
+
+/// R11-1, round 6 BLOCKER 1, on the real maintenance path: the report was
+/// staged through `AI -> v1` and the rename was cut off; then `AI` was
+/// repointed to `v2`. Renaming into the staging directory would put the
+/// report where P no longer leads and clear the mark while P shows the old
+/// report. `publish-maintenance` exits 1 naming both directories, keeps the
+/// mark, leaves `v2`'s report and the temp file in `v1`; with the link back
+/// on `v1` it completes the rename (exit 0).
+#[cfg(unix)]
+#[tokio::test]
+async fn publish_maintenance_refuses_a_report_path_whose_link_was_repointed() {
+    let case = repointed_link(true).await;
+    let crashed = &case.crashed;
+
+    let summary = publish_maintenance::run(&crashed.cli)
+        .await
+        .expect("publish-maintenance runs");
+
+    assert_eq!(summary.exit_code(), ExitCode::RuntimeError, "{summary:?}");
+    assert_eq!(summary.pending_renames_left.len(), 1);
+    let left = &summary.pending_renames_left[0];
+    assert_eq!(left.reason, "failed");
+    let v1 = fs::canonicalize(case.output.join("v1/2026")).unwrap();
+    let v2 = fs::canonicalize(case.output.join("v2/2026")).unwrap();
+    for dir in [&v1, &v2] {
+        assert!(
+            left.detail.contains(&dir.display().to_string()),
+            "{} in {}",
+            dir.display(),
+            left.detail
+        );
+    }
+    assert!(
+        pending_rename_of(&crashed.db_path, crashed.publish_record_id)
+            .await
+            .is_some()
+    );
+    assert_eq!(fs::read(&case.v2_report).unwrap(), b"old report in v2");
+    assert!(crashed.temp_file.exists(), "the temp file stays in v1");
+
+    // A link that leads nowhere: P's directory cannot be resolved.
+    fs::remove_file(&case.link).unwrap();
+    std::os::unix::fs::symlink("gone", &case.link).unwrap();
+    let dangling = publish_maintenance::run(&crashed.cli)
+        .await
+        .expect("publish-maintenance runs");
+    assert_eq!(dangling.exit_code(), ExitCode::RuntimeError);
+    let detail = &dangling.pending_renames_left[0].detail;
+    assert!(detail.contains("cannot be resolved"), "{detail}");
+    assert!(detail.contains(&v1.display().to_string()), "{detail}");
+    assert!(crashed.temp_file.exists());
+
+    fs::remove_file(&case.link).unwrap();
+    std::os::unix::fs::symlink("v1", &case.link).unwrap();
+    let again = publish_maintenance::run(&crashed.cli)
+        .await
+        .expect("publish-maintenance runs");
+    assert_eq!(again.exit_code(), ExitCode::Success, "{again:?}");
+    assert_eq!(fs::read(&crashed.local_path).unwrap(), crashed.committed);
+    assert_eq!(fs::read(&case.v1_report).unwrap(), crashed.committed);
+}
+
+/// R11-1, the temp-gone branch: the committed report already sits in `v1`
+/// (the rename happened, clearing the mark did not), and `AI` now leads to
+/// `v2`'s old report. Finding the committed bytes in the staging directory
+/// is no proof that P holds them: exit 1, the mark kept; with the link back
+/// on `v1`, exit 0.
+#[cfg(unix)]
+#[tokio::test]
+async fn publish_maintenance_refuses_a_repointed_link_with_the_temp_gone() {
+    let case = repointed_link(false).await;
+    let crashed = &case.crashed;
+    assert_eq!(fs::read(&case.v1_report).unwrap(), crashed.committed);
+
+    let summary = publish_maintenance::run(&crashed.cli)
+        .await
+        .expect("publish-maintenance runs");
+
+    assert_eq!(summary.exit_code(), ExitCode::RuntimeError, "{summary:?}");
+    assert_eq!(summary.pending_renames_left[0].reason, "failed");
+    assert!(
+        pending_rename_of(&crashed.db_path, crashed.publish_record_id)
+            .await
+            .is_some()
+    );
+    assert_eq!(fs::read(&case.v2_report).unwrap(), b"old report in v2");
+
+    fs::remove_file(&case.link).unwrap();
+    std::os::unix::fs::symlink("v1", &case.link).unwrap();
+    let again = publish_maintenance::run(&crashed.cli)
+        .await
+        .expect("publish-maintenance runs");
+    assert_eq!(again.exit_code(), ExitCode::Success, "{again:?}");
+    assert_eq!(
+        pending_rename_of(&crashed.db_path, crashed.publish_record_id).await,
+        None
+    );
+}
+
+/// R11-3 (F4 c, round 6 PARTIAL): `--found <ID> --path <another canonical
+/// path>` on a record with candidates is refused before anything is read;
+/// the record it shows was never looked up, so its candidate status is
+/// unknown — pretty and JSON — not "no" / `not_seen`.
+#[tokio::test]
+async fn a_refusal_before_any_read_shows_the_candidates_as_unknown() {
+    let temp = TempDir::new().expect("temp dir");
+    let db_path = temp.path().join("rss.sqlite");
+    write_config(temp.path(), &db_path, &temp.path().join("output"));
+    let pool = migrated_pool(&db_path).await;
+    let id = insert_pending_record(&pool, "ai").await;
+    sqlx::query(
+        "UPDATE publish_records SET state = 'failed', last_error_kind = 'remote_write_unverified', \
+         remote_target = 'o/r:main', unverified_write_path = 'archive/AI/2026/20260518.md', \
+         unverified_write_blob_shas = '5bd1e5c0a5e6b0f6d7f3c1aa7c84b25f7e5ef1c2' WHERE id = ?",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let args = PublishAuditArgs {
+        found: Some(id),
+        path: Some("archive/AI/2026/copy.md".to_string()),
+        ..PublishAuditArgs::default()
+    };
+    let mut cli = cli_for(temp.path(), "ai");
+    cli.command = Command::PublishAudit(args.clone());
+
+    let refused = publish_audit::run(&cli, &args).await.expect("audit runs");
+
+    assert_eq!(refused.exit_code(), ExitCode::RuntimeError);
+    let record = serde_json::to_value(&refused.records[0]).unwrap();
+    assert_eq!(record["candidate_status"], "unknown", "{record}");
+    assert_eq!(record["candidate_unknown"], true);
+    let mut pretty = Vec::new();
+    refused.render_pretty(&mut pretty).unwrap();
+    let pretty = String::from_utf8(pretty).unwrap();
+    assert!(pretty.contains("candidate seen: unknown"), "{pretty}");
+    assert!(!pretty.contains("candidate seen: no"), "{pretty}");
+}
+
+/// R11-4 (round 6 PARTIAL R10-3): the final inventory lists EVERY record
+/// with a pending rename. A record without a `local_path`, one whose
+/// `local_stored_at` cannot be read, and one stored at the end of year 9999
+/// (past R10-3's `9999-12-31T00:00` bound) each keep `publish-maintenance`
+/// at exit 1.
+#[tokio::test]
+async fn publish_maintenance_lists_every_pending_rename() {
+    let temp = TempDir::new().expect("temp dir");
+    let db_path = temp.path().join("rss.sqlite");
+    write_config(temp.path(), &db_path, &temp.path().join("output"));
+    let pool = migrated_pool(&db_path).await;
+    let first = insert_pending_record(&pool, "ai").await;
+    let mut ids = Vec::new();
+    for (n, local_path, stored_at) in [
+        (0, "NULL", "'2026-01-01T00:00:00Z'"),
+        (1, "'/out/garbled.md'", "'not a time'"),
+        (2, "'/out/far.md'", "'9999-12-31T12:00:00Z'"),
+    ] {
+        let id = match n {
+            0 => first,
+            _ => sqlx::query_scalar::<_, i64>(
+                "INSERT INTO publish_records (idempotency_key, category_key, report_date, \
+                 target_timezone, render_version, selection_policy_version, state) \
+                 SELECT 'listed-' || ?, category_key, report_date, target_timezone, \
+                 render_version, selection_policy_version, 'pending' FROM publish_records \
+                 WHERE id = ? RETURNING id",
+            )
+            .bind(n)
+            .bind(first)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        };
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE publish_records SET state = 'published_local', local_path = {local_path}, \
+             local_pending_rename = '/out/.rss-ai-news.x.0.0.0.tmp', local_stored_at = {stored_at} \
+             WHERE id = ?"
+        )))
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+    pool.close().await;
+    let mut cli = cli_for(temp.path(), "ai");
+    cli.command = Command::PublishMaintenance;
+
+    let summary = publish_maintenance::run(&cli)
+        .await
+        .expect("publish-maintenance runs");
+
+    assert_eq!(summary.exit_code(), ExitCode::RuntimeError, "{summary:?}");
+    let listed = summary
+        .pending_renames_left
+        .iter()
+        .map(|left| (left.publish_record_id, left.reason))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        listed,
+        vec![
+            (ids[0], "failed"),
+            (ids[1], "failed"),
+            (ids[2], "within_lease")
+        ],
+        "{summary:?}"
+    );
+    assert!(
+        summary.pending_renames_left[0]
+            .detail
+            .contains("local_path"),
+        "{summary:?}"
+    );
+    assert!(
+        summary.pending_renames_left[1]
+            .detail
+            .contains("local_stored_at"),
+        "{summary:?}"
+    );
+}
+
+/// R11-5: a published local record, and the `rebuild-report --publish-id
+/// <id> --output <path>` invocation for it.
+struct Rebuildable {
+    temp: TempDir,
+    publish_record_id: i64,
+    committed: Vec<u8>,
+}
+
+async fn rebuildable() -> Rebuildable {
+    let temp = TempDir::new().expect("temp dir");
+    let db_path = temp.path().join("rss.sqlite");
+    write_config(temp.path(), &db_path, &temp.path().join("output"));
+    let pool = migrated_pool(&db_path).await;
+    seed_persisted_article(&pool, "ai").await;
+    pool.close().await;
+    let cli = cli_for(temp.path(), "ai");
+    let first = publish::run(&cli, publish_args(&cli))
+        .await
+        .expect("publish runs");
+    let committed = fs::read(first.local_path.as_deref().expect("local path")).unwrap();
+    Rebuildable {
+        temp,
+        publish_record_id: first.publish_record_id,
+        committed,
+    }
+}
+
+fn rebuild_cli(case: &Rebuildable, output: &Path) -> (Cli, RebuildReportArgs) {
+    let args = RebuildReportArgs {
+        publish_id: Some(case.publish_record_id),
+        date: None,
+        output: Some(output.to_path_buf()),
+    };
+    let mut cli = cli_for(case.temp.path(), "ai");
+    cli.command = Command::RebuildReport(args.clone());
+    (cli, args)
+}
+
+/// R11-5, round 6 dry-run BLOCKER 2: `--output P` where P is a symlink to
+/// Q. Writing would go through the link into Q. Refused (exit 1), nothing
+/// written: Q unchanged, P still the link.
+#[cfg(unix)]
+#[tokio::test]
+async fn rebuild_report_refuses_an_output_that_is_a_symlink() {
+    let case = rebuildable().await;
+    let q = case.temp.path().join("q.md");
+    fs::write(&q, b"q stays").unwrap();
+    let p = case.temp.path().join("p.md");
+    std::os::unix::fs::symlink(&q, &p).unwrap();
+    let (cli, args) = rebuild_cli(&case, &p);
+
+    let refused = rebuild_report::run(&cli, &args).await;
+
+    let error = refused.expect_err("refused");
+    assert_eq!(error.exit_code(), ExitCode::RuntimeError, "{error}");
+    assert!(error.display_user().contains("symlink"), "{error}");
+    assert_eq!(fs::read(&q).unwrap(), b"q stays");
+    assert!(fs::symlink_metadata(&p).unwrap().file_type().is_symlink());
+}
+
+/// Opens the FIFO at `path` for reading on another thread when dropped, so a
+/// writer blocked on it (the behaviour under test failing) can finish.
+struct FifoReaderOnDrop(std::path::PathBuf);
+
+impl Drop for FifoReaderOnDrop {
+    fn drop(&mut self) {
+        let path = self.0.clone();
+        std::thread::spawn(move || drop(fs::File::open(path)));
+    }
+}
+
+/// R11-5: `--output P` where P is a FIFO nobody reads. Opening it to write
+/// would wait for a reader forever. Refused within the test's time limit,
+/// P never opened.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rebuild_report_refuses_an_output_that_is_a_fifo() {
+    let case = rebuildable().await;
+    let p = case.temp.path().join("fifo.md");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&p)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let _reader = FifoReaderOnDrop(p.clone());
+    let (cli, args) = rebuild_cli(&case, &p);
+
+    let run = tokio::spawn(async move {
+        rebuild_report::run(&cli, &args)
+            .await
+            .map_err(|error| (error.exit_code(), error.display_user()))
+    });
+    let refused = tokio::time::timeout(std::time::Duration::from_secs(10), run).await;
+
+    let refused = refused.expect("rebuild-report waited on the FIFO").unwrap();
+    let (code, message) = refused.expect_err("refused");
+    assert_eq!(code, ExitCode::RuntimeError, "{message}");
+    assert!(message.contains("FIFO"), "{message}");
+}
+
+/// R11-5: `--output P` over a regular 0640 file: replaced atomically — a new
+/// file renamed over P (a hard link to the old P keeps the old bytes),
+/// with P's mode (0640) and the rebuilt bytes; no temp file left.
+#[cfg(unix)]
+#[tokio::test]
+async fn rebuild_report_replaces_a_regular_output_atomically_keeping_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let case = rebuildable().await;
+    let dir = case.temp.path().join("out");
+    fs::create_dir(&dir).unwrap();
+    let p = dir.join("p.md");
+    fs::write(&p, b"old bytes").unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o640)).unwrap();
+    let old = dir.join("old-link.md");
+    fs::hard_link(&p, &old).unwrap();
+    let (cli, args) = rebuild_cli(&case, &p);
+
+    rebuild_report::run(&cli, &args)
+        .await
+        .expect("rebuild-report runs");
+
+    assert_eq!(fs::read(&p).unwrap(), case.committed);
+    assert_eq!(
+        fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert_eq!(
+        fs::read(&old).unwrap(),
+        b"old bytes",
+        "a new file, renamed over P"
+    );
+    let left: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left.len(), 2, "{left:?}");
+}
+
 /// R10-3 (F2) through the real CLI: `publish-maintenance` completes a
 /// rename the crash left (after one lease): exit 0, P holds the committed
 /// bytes, and P keeps the mode of the file it replaced (0644).
@@ -1212,7 +1646,10 @@ async fn publish_maintenance_exits_1_while_a_report_is_not_in_place() {
     assert_eq!(summary.pending_renames_left.len(), 1);
     let left = &summary.pending_renames_left[0];
     assert_eq!(left.publish_record_id, crashed.publish_record_id);
-    assert_eq!(left.local_path, crashed.local_path);
+    assert_eq!(
+        left.local_path.as_deref(),
+        Some(crashed.local_path.as_str())
+    );
     assert_eq!(left.reason, "report_missing");
     assert_eq!(
         left.hint.as_deref(),

@@ -16,9 +16,10 @@ use super::{
         FailedUnknownRecord, LocalPathHolder, LocalStoreCommit, LocalStoreOutcome,
         MAX_RECORDS_PER_WRITE_CHECK, MAX_UNVERIFIED_CANDIDATES, NewPublishRecord,
         PENDING_WRITE_NOTE, PendingRename, PublishAdvanceExtras, PublishRecord, PublishRecordRepo,
-        PublishRecordRepository, PublishState, PublishTimestampField, SettleCandidate,
-        SettleConfirmation, SettleScope, TerminalAdvanceOutcome, TerminalAdvanceStatus,
-        UnverifiedWriteUpdate, WriteAuthorization, is_git_blob_id, parse_candidates,
+        PublishRecordRepository, PublishState, PublishTimestampField, RecordedPendingRename,
+        SettleCandidate, SettleConfirmation, SettleScope, TerminalAdvanceOutcome,
+        TerminalAdvanceStatus, UnverifiedWriteUpdate, WriteAuthorization, is_git_blob_id,
+        parse_candidates,
     },
     publish_record_sql::{
         ADVANCE_LOCAL_SQL, ADVANCE_REMOTE_SQL, ADVANCE_RENDERED_SQL, ADVANCE_SNAPSHOT_SQL,
@@ -26,8 +27,9 @@ use super::{
         COUNT_PENDING_RENAMES_PG_SQL, COUNT_PENDING_RENAMES_SQLITE_SQL, COUNT_SETTLE_LEGACY_PG_SQL,
         COUNT_SETTLE_LEGACY_SQLITE_SQL, CREATE_IF_NEW_SQL, FIND_LOCAL_PATH_HOLDER_SQL,
         FIND_REMOTE_DESTINATION_HOLDER_PG_SQL, FIND_REMOTE_DESTINATION_HOLDER_SQLITE_SQL,
-        LATEST_LOCAL_STORE_PG_SQL, LATEST_LOCAL_STORE_SQLITE_SQL, LIST_FAILED_UNKNOWN_PG_SQL,
-        LIST_FAILED_UNKNOWN_SQL, LIST_PENDING_RENAMES_PG_SQL, LIST_PENDING_RENAMES_SQLITE_SQL,
+        LATEST_LOCAL_STORE_PG_SQL, LATEST_LOCAL_STORE_SQLITE_SQL, LIST_ALL_PENDING_RENAMES_PG_SQL,
+        LIST_ALL_PENDING_RENAMES_SQLITE_SQL, LIST_FAILED_UNKNOWN_PG_SQL, LIST_FAILED_UNKNOWN_SQL,
+        LIST_PENDING_RENAMES_PG_SQL, LIST_PENDING_RENAMES_SQLITE_SQL,
         LIST_SETTLE_CANDIDATES_PG_SQL, LIST_SETTLE_CANDIDATES_SQLITE_SQL,
         LIST_SETTLE_LEGACY_PG_SQL, LIST_SETTLE_LEGACY_SQLITE_SQL, LIST_SETTLE_SKIPPED_PG_SQL,
         LIST_SETTLE_SKIPPED_SQLITE_SQL, LOCK_LOCAL_PATH_PG_SQL, LOCK_REMOTE_DESTINATION_PG_SQL,
@@ -713,6 +715,22 @@ impl PublishRecordRepository for PublishRecordRepo {
                 sqlx::query_as::<_, PendingRename>(LIST_PENDING_RENAMES_PG_SQL)
                     .bind(committed_before)
                     .bind(i64::from(limit))
+                    .fetch_all(p)
+                    .await
+            }
+        }
+        .map_err(StorageError::from)
+    }
+
+    async fn list_all_pending_renames(&self) -> Result<Vec<RecordedPendingRename>, StorageError> {
+        match self.storage_pool() {
+            StoragePool::Sqlite(p) => {
+                sqlx::query_as::<_, RecordedPendingRename>(LIST_ALL_PENDING_RENAMES_SQLITE_SQL)
+                    .fetch_all(p)
+                    .await
+            }
+            StoragePool::Postgres(p) => {
+                sqlx::query_as::<_, RecordedPendingRename>(LIST_ALL_PENDING_RENAMES_PG_SQL)
                     .fetch_all(p)
                     .await
             }

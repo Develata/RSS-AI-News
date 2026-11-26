@@ -25,8 +25,8 @@ pub use repo::{
     AbsentConfirmation, AuthorizeOutcome, ConfirmFoundOutcome, FailedUnknownRecord,
     LocalPathHolder, LocalStoreCommit, LocalStoreOutcome, MAX_RECORDS_PER_WRITE_CHECK,
     MAX_UNVERIFIED_CANDIDATES, PENDING_WRITE_NOTE, PendingRename, REMOTE_WRITE_ABSENT_KIND,
-    SettleCandidate, SettleConfirmation, SettleScope, UNVERIFIED_WRITE_MARK_KIND,
-    WriteAuthorization, is_git_blob_id,
+    RecordedPendingRename, SettleCandidate, SettleConfirmation, SettleScope,
+    UNVERIFIED_WRITE_MARK_KIND, WriteAuthorization, is_git_blob_id,
 };
 pub use repo::{
     AiCompleteArticleAdvance, AiSuccessOutcome, ArticleAiResultRepo, ArticleAiResultRepository,

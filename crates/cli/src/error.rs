@@ -115,6 +115,10 @@ pub enum CliError {
     PublishRecordNotFound { idempotency_key: String },
     #[error("publish record is in conflicting state: {state}")]
     PublishConflict { state: String },
+    /// R11-5: `rebuild-report --output <path>` where the path exists and is
+    /// not a regular file; nothing was written, the path was never opened.
+    #[error("rebuild-report --output {path}: a {kind}, not a regular file")]
+    RebuildOutputNotARegularFile { path: String, kind: &'static str },
 }
 
 impl CliError {
@@ -142,6 +146,7 @@ impl CliError {
             Self::ReplayArtifactNotFound { .. } => "replay_artifact_not_found",
             Self::PublishRecordNotFound { .. } => "publish_record_not_found",
             Self::PublishConflict { .. } => "publish_conflict",
+            Self::RebuildOutputNotARegularFile { .. } => "rebuild_output_not_a_regular_file",
         }
     }
 
@@ -169,7 +174,8 @@ impl CliError {
             | Self::RecentEntriesMigrationDrift { .. }
             | Self::ReplayArtifactNotFound { .. }
             | Self::PublishRecordNotFound { .. }
-            | Self::PublishConflict { .. } => ExitCode::RuntimeError,
+            | Self::PublishConflict { .. }
+            | Self::RebuildOutputNotARegularFile { .. } => ExitCode::RuntimeError,
         }
     }
 
@@ -225,6 +231,11 @@ impl CliError {
             Self::PublishConflict { state } => {
                 format!("publish record is in conflicting state: {state}")
             }
+            Self::RebuildOutputNotARegularFile { path, kind } => format!(
+                "rebuild-report --output {path}: it is a {kind}, not a regular file; nothing was \
+                 written and it was not opened (inspect it; replace or remove it only deliberately, \
+                 then run again)"
+            ),
         };
         let header_safe = redact_authorization_header(&message);
         match redact_url_userinfo(&header_safe) {

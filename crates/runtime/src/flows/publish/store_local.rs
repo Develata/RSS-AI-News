@@ -45,7 +45,8 @@ pub enum RenameLeftReason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingRenameLeft {
     pub publish_record_id: i64,
-    pub local_path: String,
+    /// `None` = the record holds no `local_path` (R11-4).
+    pub local_path: Option<String>,
     pub temp_path: String,
     pub reason: RenameLeftReason,
 }
@@ -80,10 +81,11 @@ impl PendingRenameLeft {
 
     /// The command that regenerates the report, where that is the remedy.
     pub fn rebuild_hint(&self) -> Option<String> {
+        let local_path = self.local_path.as_deref()?;
         matches!(self.reason, RenameLeftReason::ReportMissing).then(|| {
             format!(
-                "rss-ai-news rebuild-report --publish-id {} --output {}",
-                self.publish_record_id, self.local_path
+                "rss-ai-news rebuild-report --publish-id {} --output {local_path}",
+                self.publish_record_id
             )
         })
     }
@@ -595,7 +597,10 @@ impl PublishFlow {
     /// alone — lease reclaim, exhausted sweep, the pending local renames
     /// (the same rename, final mode, fsync and content check as every stage
     /// entry) — then every pending local rename still recorded, at any age,
-    /// with the reason it is left. Empty = none left.
+    /// with the reason it is left. Empty = none left. R11-4: the inventory
+    /// has no filter but the pending rename itself; a record without a
+    /// `local_path`, or whose `local_stored_at` is missing or unreadable, is
+    /// `failed` (the work pass could not take it).
     pub async fn publish_maintenance(&self) -> Result<Vec<PendingRenameLeft>, RuntimeError> {
         let emitter = RunEventEmitter {
             run_id: &self.ctx.run.run_id,
@@ -610,17 +615,19 @@ impl PublishFlow {
             .into_iter()
             .map(|rename| rename.id)
             .collect();
-        let any_age = OffsetDateTime::new_utc(
-            time::Date::from_calendar_date(9999, time::Month::December, 31)
-                .map_err(|error| RuntimeError::Config(error.to_string()))?,
-            time::Time::MIDNIGHT,
-        );
         let left = repo
-            .list_pending_renames(any_age, u32::MAX)
+            .list_all_pending_renames()
             .await?
             .into_iter()
             .map(|rename| {
                 let reason = match pass.left.get(&rename.id) {
+                    _ if rename.local_path.is_none() => RenameLeftReason::Failed(
+                        "no local_path is recorded: where its report goes is unknown".to_string(),
+                    ),
+                    _ if !rename.stored_at_valid => RenameLeftReason::Failed(
+                        "local_stored_at is missing or unreadable: when it committed is unknown"
+                            .to_string(),
+                    ),
                     Some(reason) => reason.clone(),
                     None if !due.contains(&rename.id) => RenameLeftReason::WithinLease {
                         lease_seconds: self.ctx.lease.publish_duration_seconds,

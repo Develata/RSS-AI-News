@@ -1159,6 +1159,11 @@ impl PublishRecordRepository for UnrecordedReceipts {
     async fn clear_pending_rename(&self, id: i64, temp_path: &str) -> Result<bool, StorageError> {
         self.inner.clear_pending_rename(id, temp_path).await
     }
+    async fn list_all_pending_renames(
+        &self,
+    ) -> Result<Vec<rss_ai_news_storage::RecordedPendingRename>, StorageError> {
+        self.inner.list_all_pending_renames().await
+    }
     async fn count_pending_renames(
         &self,
         committed_before: OffsetDateTime,

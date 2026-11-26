@@ -3609,3 +3609,45 @@ async fn pg_a_local_store_is_timed_at_its_commit_not_by_its_caller() {
     );
     ctx.cleanup().await;
 }
+
+/// R11-4 (PG): the final inventory lists every record with a pending
+/// rename, whatever its `local_path` and `local_stored_at` hold.
+#[tokio::test]
+#[ignore = "需要 docker daemon"]
+async fn pg_every_pending_rename_is_inventoried() {
+    use rss_ai_news_storage::RecordedPendingRename;
+    let ctx = make_pg_test_pool().await;
+    let (repo, ids) = pg_destination_records(&ctx, "inv").await;
+    let mut expected = Vec::new();
+    for (id, local_path, stored_at, valid) in [
+        (ids[0], None, Some("2026-01-01T00:00:00Z"), true),
+        (ids[1], Some("/out/null-time.md"), None, false),
+        (
+            ids[2],
+            Some("/out/far.md"),
+            Some("9999-12-31T12:00:00Z"),
+            true,
+        ),
+    ] {
+        sqlx::query(
+            "UPDATE publish_records SET state = 'published_local', local_path = $1, \
+             local_pending_rename = '/out/.t.tmp', local_stored_at = $2::timestamptz \
+             WHERE id = $3",
+        )
+        .bind(local_path)
+        .bind(stored_at)
+        .bind(id)
+        .execute(ctx.pg_pool())
+        .await
+        .unwrap();
+        expected.push(RecordedPendingRename {
+            id,
+            local_path: local_path.map(str::to_string),
+            temp_path: "/out/.t.tmp".to_string(),
+            stored_at_valid: valid,
+        });
+    }
+
+    assert_eq!(repo.list_all_pending_renames().await.unwrap(), expected);
+    ctx.cleanup().await;
+}
