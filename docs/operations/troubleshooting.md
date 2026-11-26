@@ -390,8 +390,10 @@ WHERE target_kind = 'article' AND target_id = ?;
         `docker compose … run`）运行 `rss-ai-news --config-dir /app/configs rebuild-report --publish-id <ID> --output <P>`，再运行
         `publish-maintenance`。`rebuild-report --output` 原子写入（R11-5）：在 P 的目录里新建一个临时文件（0600）写入并 fsync，按发布
         的同一规则给最终权限（沿用被替换文件的权限，没有旧文件时取该目录的默认创建权限），改名替换 P，再 fsync 目录。P 已存在却
-        不是普通文件（符号链接、FIFO、socket、设备、目录）时它拒绝，exit 1，什么都不写，也不打开 P：这时**停下**，查看 P 是什么、
-        为什么在那里；不要手工删除或替换它，确需这样做，先把原因和做法写进 handoff，再重建（DR-R11-3）。
+        不是普通文件（符号链接、FIFO、socket、设备、目录）时它拒绝，exit 1（JSON `errors[]` 的 kind `rebuild_output_not_a_regular_file`，
+        消息 `rebuild-report --output <P>: it is a <symlink|FIFO|…>, not a regular file; nothing was written and it was not opened …`），
+        什么都不写，也不打开 P：这时**停下**，查看 P 是什么、为什么在那里；不要手工删除或替换它，确需这样做，先把原因和做法写进
+        handoff，再重建（DR-R11-3）。P 的目录不存在时它同样 exit 1（`local IO failure: …`）。
         重建之后仍是 `report_missing`，说明提交之后改过渲染相关的配置（显示名、模板），重建的字节与提交时不同（ADR 0012 §3 B2）：先把
         配置恢复成提交时的那份再重建；做不到时，按 ADR 接受这份重建，**按这个顺序**（G2）：
         1. 上面的 `rebuild-report --output <P>` 已经原子写入并 fsync 了文件和目录，不要用别的方式写 P；
@@ -402,10 +404,18 @@ WHERE target_kind = 'article' AND target_id = ?;
            `SELECT changes();` 应为 `1`，PostgreSQL 的 psql 应打印 `UPDATE 1`）。0 行说明 id 或 `temp_path` 不对，或标记已经变了：不要
            换别的值重试，重新运行 `publish-maintenance` 看当前状态；
         4. 然后再运行 `publish-maintenance`；
-      - `failed`：附错误（权限、磁盘等），排除之后再运行。其中几种要特别注意：报告的目录现在解析到了另一处——临时文件所在的目录
-        与 `local_path` 父目录当前的规范目录不同，例如输出根里的目录链接在提交之后改指了别处（R11-1）——消息给出两个目录：把链接
-        改回临时文件所在的那个目录（提交时的指向）再运行，不要手工搬文件；`local_path` 为空，或 `local_stored_at` 为空或无法解析的行
-        （说明里写明缺什么，R11-4）：程序不会这样写，停下排查。
+      - `failed`：附错误（权限、磁盘等），排除之后再运行。其中几种要特别注意（DR-R11-3）：
+        - 报告路径现在通向另一个目录（R11-1）：`not completed: invalid path: the report path <P> now resolves to the directory <当前>,
+          not <暂存> where its report was staged (a link on the way was changed, or the working directory <cwd> is not the one it was
+          staged from); nothing was renamed`。什么都没改名，标记保留。输出根里的目录链接在提交之后改指了别处时，把它改回暂存时的目录
+          （消息里的 `<暂存>`）再运行；不要手工搬文件。输出根是相对路径时，`publish-maintenance` 必须从 writer 当时的工作目录运行——
+          上面的 `docker compose … run` 用镜像的工作目录 `/app`，与 scheduler 相同；
+        - 有一处目录解析不出（`… cannot be resolved (<错误>; working directory <cwd>) …`，同样写出两处目录）：P 的目录或暂存目录已被删除、
+          链接悬空。这时是 `failed`，**不是** `report_missing`，也没有 `rebuild-report` 提示：恢复或改指这个目录，让它重新解析到暂存
+          目录，再运行 `publish-maintenance`。这种情况**不要**手工清标记，也不要重建；
+        - 没有 `local_path`（`record <ID> (no local_path) (failed): not completed: no local_path is recorded: where its report goes is
+          unknown`），或 `local_stored_at` 为空、读不出（`… local_stored_at is missing or unreadable: when it committed is unknown`）
+          的行（R11-4）：程序不会这样写，停下排查。
 
       排除不了的 `report_missing` 或 `failed`：停下，不要继续回滚，不要绕过导出的拒绝。
 
