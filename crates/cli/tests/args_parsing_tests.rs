@@ -784,6 +784,14 @@ fn runbook_commands_parse() {
         &["--config-dir", "/app/configs", "publish-audit"],
         // R10-3: the rollback's maintenance step.
         &["--config-dir", "/app/configs", "publish-maintenance"],
+        // DR-R14-1: the rollback stop checklist's JSON form (the global flag before the subcommand).
+        &[
+            "--config-dir",
+            "/app/configs",
+            "--output-format",
+            "json",
+            "publish-maintenance",
+        ],
         &[
             "--config-dir",
             "/app/configs",

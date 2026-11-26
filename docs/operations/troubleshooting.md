@@ -419,7 +419,8 @@ WHERE target_kind = 'article' AND target_id = ?;
         2. 确认重建的报告就是这条记录的快照（`rebuild-report` 按记录的快照渲染，文章相同），写进 handoff；
         3. 在升级后的库上手工清掉这一条的标记，**必须恰好影响 1 行**：
            `UPDATE publish_records SET local_pending_rename = NULL WHERE id = <ID> AND local_pending_rename = '<temp_path>';`
-           （`temp_path` 取自 `--output-format json` 输出的 `pending_renames_left[]`；SQLite 在同一个 `sqlite3` 会话里接着
+           （`temp_path` 取自 `rss-ai-news --config-dir /app/configs --output-format json publish-maintenance` 输出的
+           `pending_renames_left[]`；SQLite 在同一个 `sqlite3` 会话里接着
            `SELECT changes();` 应为 `1`，PostgreSQL 的 psql 应打印 `UPDATE 1`）。0 行说明 id 或 `temp_path` 不对，或标记已经变了：不要
            换别的值重试，重新运行 `publish-maintenance` 看当前状态；
         4. 然后再运行 `publish-maintenance`；
@@ -461,14 +462,20 @@ WHERE target_kind = 'article' AND target_id = ?;
       - 这条记录：`SELECT id, category_key, report_date, state, local_path, local_pending_rename, local_stored_at FROM publish_records
         WHERE id = <ID>;`
       - P（`local_path`）、`temp_path`，以及消息里的两个目录（`<当前>` / `<P 的目录>` 与 `<暂存>`）；
-      - 两个目录各自的 `ls -la`，在同一服务里看（与 maintenance 看到的一样）：`docker compose -f docker-compose.scheduler.yml run --rm
-        --no-deps --entrypoint /bin/ls rss-ai-news-scheduler -la <目录>`；解析不出的目录记下 `ls` 的报错；
+      - 两个目录各自的内容，在同一服务里看（与 maintenance 看到的一样）：`docker compose -f docker-compose.scheduler.yml run --rm
+        --no-deps --entrypoint /bin/ls rss-ai-news-scheduler -la -- "<目录>/."`。结尾的 `/.` 让 `ls` 列出目录里面的东西：最后一级是
+        目录链接时列它的目标，是悬空链接时报错；不加时 `ls -la` 只列链接本身，悬空链接也照样 exit 0（DR-R14-1）。解析不出的目录记下
+        `ls` 的报错；
       - P 所在目录下的其他记录：按 `local_path` 的前缀找，`<D>` 是 P 去掉文件名的部分，拼写与 `local_path` 一致（例如
         `output/AI/2026`），两方言通用：
         `SELECT id, category_key, report_date, state, local_path, local_pending_rename FROM publish_records WHERE id <> <ID> AND
         substr(local_path, 1, length('<D>/')) = '<D>/' ORDER BY id;`
+        `<D>` 放在单引号里，它自己的每个 `'` 都要写成两个 `''`（DR-R14-1）：目录 `output/L'équipe/2026` 写成
+        `substr(local_path, 1, length('output/L''équipe/2026/')) = 'output/L''équipe/2026/'`；`_` 与 `%` 不用转义（这里不是 `LIKE`）。
         （它只找到拼写相同的路径；经别的链接、别的拼写到达同一目录的记录不会出现，`ls -la` 里的文件要逐个对上）；
-      - `publish-maintenance --output-format json` 的完整输出（`pending_renames_left[]` 里有 `temp_path` 与 `detail`）。
+      - maintenance 的 JSON 完整输出（`pending_renames_left[]` 里有 `temp_path` 与 `detail`）。全局 flag `--output-format` 写在子命令
+        **之前**，写在后面会以参数错误 exit 2（DR-R14-1）：`docker compose -f docker-compose.scheduler.yml run --rm --no-deps
+        --entrypoint /usr/local/bin/rss-ai-news rss-ai-news-scheduler --config-dir /app/configs --output-format json publish-maintenance`。
 
       排除不了的 `report_missing` 或 `failed`：停下，不要继续回滚，不要绕过导出的拒绝。
 
