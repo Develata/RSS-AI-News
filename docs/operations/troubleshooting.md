@@ -468,9 +468,14 @@ WHERE target_kind = 'article' AND target_id = ?;
      ```
 5. 把 `.env` / compose 改回旧版本，`docker compose -f docker-compose.scheduler.yml config --images` 确认显示的是旧镜像。
    SQLite 在切换之前，用旧镜像以 scheduler 的 uid 10001、在同一个宿主文件系统上对恢复目录做一次写事务，必须 exit 0。它是一次
-   普通的 `backfill --target extract`（DR-R10-4）：执行真实的窗口 UPDATE（把窗内 `failed` 条目重置为待抓取；窗口在未来，没有条目，
-   0 行），写 `run_started` / `run_completed` 两条运行事件；按正常写入路径打开数据库，所以也按当前配置登记配置版本（配置与备份时
-   不同就轮换出一个新版本）：
+   普通的 `backfill --target extract`（DR-R10-4）：执行真实的窗口 UPDATE（把窗内 `failed` 条目重置为待抓取），写 `run_started` /
+   `run_completed` 两条运行事件；按正常写入路径打开数据库，所以也按当前配置登记配置版本（配置与备份时不同就轮换出一个新版本）。
+   **前提是这个未来窗口里没有条目**，UPDATE 影响 0 行；窗内若有 `failed` 条目，探针会把它们重置（DR-R11-4）。先在宿主上用第 4 步
+   检查恢复库的同一种方式查一次（只读查询），结果必须是 `0`，不是 `0` 就停下排查，不要运行探针：
+   ```sh
+   sqlite3 data-restored/rss-ai-news.db "SELECT COUNT(*) FROM feed_entries WHERE created_at >= '2099-01-01'"
+   ```
+   然后运行探针：
    ```sh
    docker compose -f docker-compose.scheduler.yml run --rm --no-deps -v "$PWD/data-restored:/app/data-restored" \
      --entrypoint /usr/local/bin/rss-ai-news rss-ai-news-scheduler --config-dir /app/configs \
@@ -479,7 +484,8 @@ WHERE target_kind = 'article' AND target_id = ?;
 6. 切换：PostgreSQL 把 `DATABASE_URL` 改到恢复出的库；SQLite 换掉 compose 挂载的整个 `./data`：
    `mv data data-upgraded && mv data-restored data`，升级后的库文件连同它的 `-wal` / `-shm` 一起留在 `data-upgraded`。`data/` 里
    若还有别的文件，单独搬过去，或改 `[database].sqlite_path` 指向恢复出的目录。再用旧镜像跑 `migrate check`（应 exit 0）
-7. **启动任何旧版 writer 之前**（第 5 步的写事务探针是唯一的例外：它不重置条目、不发布），在恢复出的库上运行标记脚本，同样在
+7. **启动任何旧版 writer 之前**（第 5 步的写事务探针是唯一的例外：确认过窗口为空时它不重置条目，也不发布），在恢复出的库上运行
+   标记脚本，同样在
    子 shell 里进入 `rollback-export/`（`rollback-data.sql` 在那里；`../data` 此时是第 6 步换上的恢复目录）：
    - SQLite：`(cd rollback-export && sqlite3 -bail ../data/rss-ai-news.db < rollback-mark.sqlite.sql)`
    - PostgreSQL：`(cd rollback-export && psql "<恢复库 URL>" -X -v ON_ERROR_STOP=1 -f rollback-mark.pg.sql)`
