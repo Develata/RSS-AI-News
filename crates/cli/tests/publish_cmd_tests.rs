@@ -1165,6 +1165,167 @@ async fn pending_rename_of(db_path: &Path, id: i64) -> Option<String> {
     pending
 }
 
+/// R11-1: a local publish whose report path runs through the link
+/// `output/AI -> v1` (inside the output root), then the state a crash
+/// between its commit and its rename leaves; then the link is repointed to
+/// `v2`, where an old report sits at the same name.
+struct RepointedLink {
+    crashed: CrashedRename,
+    output: std::path::PathBuf,
+    link: std::path::PathBuf,
+    v1_report: std::path::PathBuf,
+    v2_report: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+async fn repointed_link(temp_kept: bool) -> RepointedLink {
+    let temp = TempDir::new().expect("temp dir");
+    let db_path = temp.path().join("rss.sqlite");
+    let output = temp.path().join("output");
+    write_config(temp.path(), &db_path, &output);
+    fs::create_dir_all(output.join("v1")).unwrap();
+    fs::create_dir_all(output.join("v2/2026")).unwrap();
+    let link = output.join("AI");
+    std::os::unix::fs::symlink("v1", &link).unwrap();
+    let pool = migrated_pool(&db_path).await;
+    seed_persisted_article(&pool, "ai").await;
+    pool.close().await;
+    let mut cli = cli_for(temp.path(), "ai");
+    let first = publish::run(&cli, publish_args(&cli))
+        .await
+        .expect("publish runs");
+    let local_path = first.local_path.clone().expect("local path");
+    let committed = fs::read(&local_path).expect("report");
+    let file_name = Path::new(&local_path).file_name().unwrap().to_owned();
+    let v1_dir = fs::canonicalize(output.join("v1/2026")).unwrap();
+    let v1_report = v1_dir.join(&file_name);
+    let v2_report = output.join("v2/2026").join(&file_name);
+    let temp_file = v1_dir.join(format!(
+        ".rss-ai-news.{}.0.0.0.tmp",
+        rss_ai_news_publish::git_blob_sha(&committed)
+    ));
+    if temp_kept {
+        fs::write(&temp_file, &committed).unwrap();
+        fs::write(&v1_report, b"older report in v1").unwrap();
+    }
+    fs::write(&v2_report, b"old report in v2").unwrap();
+    let pool = build_sqlite_pool(&db_path, 1, 5_000).await.expect("pool");
+    sqlx::query(
+        "UPDATE publish_records SET local_pending_rename = ?, local_stored_at = ? WHERE id = ?",
+    )
+    .bind(temp_file.to_string_lossy().into_owned())
+    .bind(OffsetDateTime::now_utc() - Duration::hours(1))
+    .bind(first.publish_record_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("v2", &link).unwrap();
+    cli.command = Command::PublishMaintenance;
+    RepointedLink {
+        crashed: CrashedRename {
+            _temp: temp,
+            cli,
+            db_path,
+            publish_record_id: first.publish_record_id,
+            local_path,
+            committed,
+            temp_file,
+        },
+        output,
+        link,
+        v1_report,
+        v2_report,
+    }
+}
+
+/// R11-1, round 6 BLOCKER 1, on the real maintenance path: the report was
+/// staged through `AI -> v1` and the rename was cut off; then `AI` was
+/// repointed to `v2`. Renaming into the staging directory would put the
+/// report where P no longer leads and clear the mark while P shows the old
+/// report. `publish-maintenance` exits 1 naming both directories, keeps the
+/// mark, leaves `v2`'s report and the temp file in `v1`; with the link back
+/// on `v1` it completes the rename (exit 0).
+#[cfg(unix)]
+#[tokio::test]
+async fn publish_maintenance_refuses_a_report_path_whose_link_was_repointed() {
+    let case = repointed_link(true).await;
+    let crashed = &case.crashed;
+
+    let summary = publish_maintenance::run(&crashed.cli)
+        .await
+        .expect("publish-maintenance runs");
+
+    assert_eq!(summary.exit_code(), ExitCode::RuntimeError, "{summary:?}");
+    assert_eq!(summary.pending_renames_left.len(), 1);
+    let left = &summary.pending_renames_left[0];
+    assert_eq!(left.reason, "failed");
+    let v1 = fs::canonicalize(case.output.join("v1/2026")).unwrap();
+    let v2 = fs::canonicalize(case.output.join("v2/2026")).unwrap();
+    for dir in [&v1, &v2] {
+        assert!(
+            left.detail.contains(&dir.display().to_string()),
+            "{} in {}",
+            dir.display(),
+            left.detail
+        );
+    }
+    assert!(
+        pending_rename_of(&crashed.db_path, crashed.publish_record_id)
+            .await
+            .is_some()
+    );
+    assert_eq!(fs::read(&case.v2_report).unwrap(), b"old report in v2");
+    assert!(crashed.temp_file.exists(), "the temp file stays in v1");
+
+    fs::remove_file(&case.link).unwrap();
+    std::os::unix::fs::symlink("v1", &case.link).unwrap();
+    let again = publish_maintenance::run(&crashed.cli)
+        .await
+        .expect("publish-maintenance runs");
+    assert_eq!(again.exit_code(), ExitCode::Success, "{again:?}");
+    assert_eq!(fs::read(&crashed.local_path).unwrap(), crashed.committed);
+    assert_eq!(fs::read(&case.v1_report).unwrap(), crashed.committed);
+}
+
+/// R11-1, the temp-gone branch: the committed report already sits in `v1`
+/// (the rename happened, clearing the mark did not), and `AI` now leads to
+/// `v2`'s old report. Finding the committed bytes in the staging directory
+/// is no proof that P holds them: exit 1, the mark kept; with the link back
+/// on `v1`, exit 0.
+#[cfg(unix)]
+#[tokio::test]
+async fn publish_maintenance_refuses_a_repointed_link_with_the_temp_gone() {
+    let case = repointed_link(false).await;
+    let crashed = &case.crashed;
+    assert_eq!(fs::read(&case.v1_report).unwrap(), crashed.committed);
+
+    let summary = publish_maintenance::run(&crashed.cli)
+        .await
+        .expect("publish-maintenance runs");
+
+    assert_eq!(summary.exit_code(), ExitCode::RuntimeError, "{summary:?}");
+    assert_eq!(summary.pending_renames_left[0].reason, "failed");
+    assert!(
+        pending_rename_of(&crashed.db_path, crashed.publish_record_id)
+            .await
+            .is_some()
+    );
+    assert_eq!(fs::read(&case.v2_report).unwrap(), b"old report in v2");
+
+    fs::remove_file(&case.link).unwrap();
+    std::os::unix::fs::symlink("v1", &case.link).unwrap();
+    let again = publish_maintenance::run(&crashed.cli)
+        .await
+        .expect("publish-maintenance runs");
+    assert_eq!(again.exit_code(), ExitCode::Success, "{again:?}");
+    assert_eq!(
+        pending_rename_of(&crashed.db_path, crashed.publish_record_id).await,
+        None
+    );
+}
+
 /// R10-3 (F2) through the real CLI: `publish-maintenance` completes a
 /// rename the crash left (after one lease): exit 0, P holds the committed
 /// bytes, and P keeps the mode of the file it replaced (0644).

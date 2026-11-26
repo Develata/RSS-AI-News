@@ -73,6 +73,8 @@ impl PublishTarget for LocalFsTarget {
     /// mark) for the next attempt. A missing temp file is answered by what
     /// the destination holds: the committed report (its git blob id is in
     /// the temp file's name) → `AlreadyInPlace`; anything else → `Missing`.
+    /// R11-1: on both branches the directory `local_path` resolves to now
+    /// must be the one the report was staged in ([`same_directory_as_staged`]).
     async fn commit_staged_local(
         &self,
         temp_path: &str,
@@ -92,6 +94,7 @@ impl PublishTarget for LocalFsTarget {
                 "{temp_path}: not a publish temp file"
             )));
         }
+        same_directory_as_staged(dir, local_path).await?;
         let dest = dir.join(file_name);
         match fs::symlink_metadata(temp).await {
             Ok(_) => {}
@@ -318,6 +321,52 @@ fn next_content_temp_name(content_sha: &str) -> String {
         std::process::id(),
         TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     )
+}
+
+/// R11-1, round 6 BLOCKER 1: the directory the report path `local_path`
+/// resolves to now (a relative path against the working directory, as at
+/// staging) must be the directory its report was staged in, `staged_dir`,
+/// both canonicalised. A link on the way that was repointed since the
+/// stage (or a process running from another working directory) would make
+/// the rename, or the in-place check, act on a file P no longer leads to.
+/// Any mismatch, or any failure to resolve either, is an error naming both
+/// directories: nothing is renamed, the caller keeps the mark.
+async fn same_directory_as_staged(staged_dir: &Path, local_path: &str) -> Result<(), PublishError> {
+    let report_dir = match Path::new(local_path).parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let working_dir = || match std::env::current_dir() {
+        Ok(cwd) => cwd.display().to_string(),
+        Err(error) => format!("unknown ({error})"),
+    };
+    let staged = fs::canonicalize(staged_dir).await.map_err(|error| {
+        PublishError::InvalidPath(format!(
+            "the directory {} the report of {local_path} was staged in cannot be resolved \
+             ({error}); nothing was renamed",
+            staged_dir.display()
+        ))
+    })?;
+    let current = fs::canonicalize(report_dir).await.map_err(|error| {
+        PublishError::InvalidPath(format!(
+            "the directory {} of the report path {local_path} cannot be resolved ({error}; \
+             working directory {}); its report was staged in {}; nothing was renamed",
+            report_dir.display(),
+            working_dir(),
+            staged.display()
+        ))
+    })?;
+    if current != staged {
+        return Err(PublishError::InvalidPath(format!(
+            "the report path {local_path} now resolves to the directory {}, not {} where its \
+             report was staged (a link on the way was changed, or the working directory {} is \
+             not the one it was staged from); nothing was renamed",
+            current.display(),
+            staged.display(),
+            working_dir()
+        )));
+    }
+    Ok(())
 }
 
 /// R9 Q5: the temp file is gone. `AlreadyInPlace` only when `dest` is a
@@ -680,6 +729,38 @@ mod tests {
             relative_path: relative.to_string(),
             markdown_content: content.to_string(),
         }
+    }
+
+    /// R11-1: the stage keeps the configured spelling of a plain directory
+    /// (`AI`), while canonicalising resolves it to the spelling on disk
+    /// (`ai`) on a case-insensitive volume. Both sides are canonicalised
+    /// before they are compared, so that is the same directory: the rename
+    /// goes through. (Skipped on a case-sensitive volume, where `AI` and
+    /// `ai` are two directories.)
+    #[tokio::test]
+    async fn a_report_directory_spelled_in_another_case_is_the_same_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("ai")).unwrap();
+        if !dir.path().join("AI").exists() {
+            eprintln!("skipped: case-sensitive volume");
+            return;
+        }
+        let target = LocalFsTarget::new(dir.path().to_path_buf());
+        let staged = target
+            .stage_local(&report_at("AI/report.md", "new"))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let renamed = target
+            .commit_staged_local(&staged.temp_path, &staged.local_path)
+            .await;
+
+        assert_eq!(renamed.unwrap(), StagedRename::Renamed);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("ai/report.md")).unwrap(),
+            "new"
+        );
     }
 
     #[cfg(unix)]
