@@ -394,13 +394,16 @@ WHERE target_kind = 'article' AND target_id = ?;
       - `report_missing`：临时文件已不在，`P` 上也不是提交的那份报告（或不是普通文件）。按下一行的 `hint:`，在同一服务里（同上的
         `docker compose … run`）运行 `rss-ai-news --config-dir /app/configs rebuild-report --publish-id <ID> --output <P>`，再运行
         `publish-maintenance`。`rebuild-report --output` 原子写入（R11-5）：在 P 的目录里新建一个临时文件（0600）写入并 fsync，按发布
-        的同一规则给最终权限（沿用被替换文件的权限，没有旧文件时取该目录的默认创建权限），改名替换 P，再 fsync 目录（只在 Unix 上，
+        的同一规则给最终权限（沿用被替换文件的权限，没有旧文件时取该目录的默认创建权限；Linux 上还复制被替换文件的 POSIX 访问 ACL，
+        R12-1），改名替换 P，再 fsync 目录（只在 Unix 上，
         包括容器内；原生 Windows 不 fsync 目录，DR-R12-3）。P 已存在却
         不是普通文件（符号链接、FIFO、socket、设备、目录）时它拒绝，exit 1（JSON `errors[]` 的 kind `rebuild_output_not_a_regular_file`，
         消息 `rebuild-report --output <P>: it is a <symlink|FIFO|…>, not a regular file; nothing was written and it was not opened …`），
         什么都不写，也不打开 P：这时**停下**，查看 P 是什么、为什么在那里；不要手工删除或替换它，确需这样做，先把原因和做法写进
         handoff，再重建（DR-R11-3）。P 的目录不存在时它同样 exit 1，消息为 `publish: local IO failure: …`（JSON `errors[]` 的 kind
-        `runtime`，DR-R12-3）。
+        `runtime`，DR-R12-3）。Linux 上复制访问 ACL 失败时同样 exit 1、kind `runtime`：`publish: local IO failure: cannot read the
+        access ACL of <P>: …` 或 `… cannot copy the access ACL of <P>: …`；P 不被替换，临时文件已删除。修好文件系统或 ACL 再重建；
+        这时不能进入 G2 人工出口（G2 的第 1 步就是这次重建）。
         重建之后仍是 `report_missing`，说明提交之后改过渲染相关的配置（显示名、模板），重建的字节与提交时不同（ADR 0012 §3 B2）：先把
         配置恢复成提交时的那份再重建；做不到时走下面的 **G2 人工出口**。
 
@@ -435,9 +438,12 @@ WHERE target_kind = 'article' AND target_id = ?;
             -p <P 的目录>`；再运行 `publish-maintenance`，按它的新结果处理；
           - `the directory <暂存> the report of <P> was staged in cannot be resolved …`：暂存目录不在了——走 **G2 人工出口**。P 的目录若也
             不在，先照上一条重建它（`rebuild-report` 要写进去）；
+        - 复制访问 ACL 失败（Linux，R12-1）：`record <ID> <P> (failed): not completed: local IO failure: cannot read the access ACL of
+          <P>: …` 或 `… cannot copy the access ACL of <P>: …`。什么都没改名，P 不变，标记保留：修好文件系统或 ACL（消息末尾给出
+          errno），再运行 `publish-maintenance`。**不要**手工清标记，也不要走 G2 人工出口；
         - 没有 `local_path`（`record <ID> (no local_path) (failed): not completed: no local_path is recorded: where its report goes is
           unknown`），或 `local_stored_at` 为空、读不出（`… local_stored_at is missing or unreadable: when it committed is unknown`）
-          的行（R11-4）：程序不会这样写，停下排查。
+          的行（R11-4）：程序不会这样写，停下排查。后一种行 maintenance 不会去改名，只在最后的清单里列出（R12-2）。
 
       排除不了的 `report_missing` 或 `failed`：停下，不要继续回滚，不要绕过导出的拒绝。
 
