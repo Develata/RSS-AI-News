@@ -336,7 +336,8 @@ workflow 发布 GHCR images 并创建 GitHub Release（自 github-release job �
 ## 镜像版本提升
 
 部署侧：完整的升级清单与回滚步骤以 [troubleshooting.md §升级 / 回滚清单](./troubleshooting.md#升级--回滚清单) 为准，
-下面只给命令骨架。回滚就是恢复第 4 步的备份，跨 minor 回滚是重大事件：先停掉所有 writer、等满一个发布 lease，在 compose 目录用
+下面只给命令骨架。升到 v0.11.0 的起点只支持 v0.10.4（v0.10.0–v0.10.3 先按 v0.10.4 自己的发布说明升到 v0.10.4），回滚目标也是
+v0.10.4（DR-R12-4）。回滚就是恢复第 4 步的备份，跨 minor 回滚是重大事件：先停掉所有 writer、等满一个发布 lease，在 compose 目录用
 升级后的镜像跑 `publish-maintenance`，exit 0 之后（仍有待改名的本地报告时导出拒绝，DR-R10-1）再从升级后的库导出升级以来发布过的记录和文章，把备份恢复到
 **新的空库**（`createdb -T template0` 后 `pg_restore --exit-on-error`）或**空目录**（SQLite 整个备份集，目录继承原数据目录的
 属主、组、权限和 ACL，`PRAGMA integrity_check` 为 `ok`，切换前用旧镜像以 uid 10001 对它做一次写事务，DR-R9-5；那次写事务的未来
@@ -363,7 +364,7 @@ docker compose -f docker-compose.scheduler.yml stop rss-ai-news-scheduler
 
 # 5. 预检，再用同一服务一次性 migrate；entrypoint 换成 CLI，版本与随后启动的 scheduler 相同。
 #    migrate check：exit 0 = 无待应用迁移，跳过 migrate run；migrate_check_pending 且待应用集合恰为本次的
-#    （v0.10.x → v0.11.0：pending: [8, 9, 10, 11], applied: 7）= 继续；其它一律停下（清单第 6 步，DR-R9-7）
+#    （v0.10.4 → v0.11.0：pending: [8, 9, 10, 11], applied: 7）= 继续；其它一律停下（清单第 6 步，DR-R9-7）
 expected='pending: [8, 9, 10, 11], applied: 7'
 if out=$(docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
   --entrypoint /usr/local/bin/rss-ai-news \
@@ -383,7 +384,7 @@ docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
   --entrypoint /usr/local/bin/rss-ai-news \
   rss-ai-news-scheduler --config-dir /app/configs migrate check
 
-# 6. 从 v0.10.x 升级时（清单第 8 步）：先只读列出结果未知的发布记录（failed-unknown 与带标记、lease 已过期的
+# 6. 从 v0.10.4 升级时（清单第 8 步）：先只读列出结果未知的发布记录（failed-unknown 与带标记、lease 已过期的
 #    stored_local；自动核对从不释放文章）。列表只读打开数据库，必须在 5/5a 之后跑：迁移未完成时它 exit 1、不迁移。
 #    确认只在 scheduler 与所有写者停着时做（第 3 步），每条确认之前重新列一次、在新列表上决定，再 --found <ID> /
 #    --absent <ID>，每条一次调用；写者运行时的列表只供观察（DR-R10-3）。--found 要求普通文件、有候选时文件属于候选

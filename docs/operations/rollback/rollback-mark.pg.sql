@@ -3,7 +3,7 @@
 -- starts, from the directory that holds rollback-data.sql, and once more after
 -- the old version's first `ingest`; a second run changes nothing:
 --   psql "<restored database URL>" -X -v ON_ERROR_STOP=1 -f rollback-mark.pg.sql
--- One transaction. Writes the v0.10.x schema (migrations 0001-0007).
+-- One transaction. Writes the v0.10.4 schema (migrations 0001-0007), the only rollback target.
 \set QUIET on
 \pset tuples_only on
 \pset format unaligned
@@ -17,7 +17,7 @@ CREATE TEMP TABLE rollback_articles (
     canonical_link TEXT NOT NULL, publish_record_id BIGINT NOT NULL) ON COMMIT DROP;
 \i rollback-data.sql
 -- R1 (DR-R9-1): the keys to close for each exported (category, date). The
--- exported key, and the key v0.10.x's plain `publish` / `publish-all` would
+-- exported key, and the key v0.10.4's plain `publish` / `publish-all` would
 -- use: `<category>-<date>-v<render>` with the ACTIVE render rule (v0.10.4
 -- `PublishFlow::build_idempotency_key`, `active_rule_or_register`), whatever
 -- render the exported record had (an old `--force` record has its own,

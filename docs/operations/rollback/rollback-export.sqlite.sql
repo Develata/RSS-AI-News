@@ -6,7 +6,7 @@
 -- Writes rollback-list.txt (one line per record, for people) and
 -- rollback-data.sql (read by rollback-mark.sqlite.sql). Reads the v0.11 schema.
 .bail on
--- DR-R10-1 (Develata's F2): the restored v0.10.x database has no
+-- DR-R10-1 (Develata's F2): the restored v0.10.4 database has no
 -- local_pending_rename column, so a local report still in its temp file
 -- would be lost to the rollback. `rss-ai-news publish-maintenance` (upgraded
 -- image, every writer stopped, one publish lease waited) renames them with

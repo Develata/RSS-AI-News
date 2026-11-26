@@ -139,6 +139,9 @@ docker run --rm --env-file .env \
 
 ### 升级顺序：先停写者，单进程迁移（DR-S2）
 
+升到 v0.11.0 的起点只支持 v0.10.4；v0.10.0–v0.10.3 先按 v0.10.4 自己的发布说明升到 v0.10.4，回滚也只回到 v0.10.4
+（[./troubleshooting.md](./troubleshooting.md) §升级 / 回滚清单，DR-R12-4）。
+
 迁移只能由**一个**进程执行，且执行时不能有旧版进程在写库：
 
 - SQLite 上 sqlx 0.9.1 的迁移锁是空操作（`sqlx-sqlite-0.9.1/src/migrate.rs` 的 `lock` / `unlock` 直接返回 `Ok(())`）；
@@ -172,7 +175,7 @@ docker run --rm --env-file .env \
    预检（回滚只能靠这份备份，CLI 没有 down 迁移）；再用上面的 compose 一次性 `migrate run`，之后 `migrate check` 应 exit 0。
    各步逐条执行，任一步失败即停。若仍报活动 reindex job，
    写者已停、新二进制又不能续跑它，只能用新二进制 `reindex --abort <id>` 中止后再 `migrate run`。
-6. **从 v0.10.x 升级时，确认被隔离的旧发布记录**：按 [./troubleshooting.md](./troubleshooting.md) §升级 / 回滚清单第 8 步，
+6. **从 v0.10.4 升级时，确认被隔离的旧发布记录**：按 [./troubleshooting.md](./troubleshooting.md) §升级 / 回滚清单第 8 步，
    用同一服务一次性运行，分两次调用：先 `rss-ai-news --config-dir /app/configs publish-audit` 只读列表（第 5 步 `migrate run`
    之后、`migrate check` exit 0 之后；迁移未完成时列表直接 exit 1，不会替你迁移），再逐条
    `--found <ID>` / `--absent <ID>`。确认只在所有写者停着时做（第 4 步），每条确认之前重新列一次、在新列表上判断；写者运行时取的

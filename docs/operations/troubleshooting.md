@@ -156,6 +156,10 @@ WHERE target_kind = 'article' AND target_id = ?;
 
 ## 升级 / 回滚清单
 
+**升级起点只支持 v0.10.4**（DR-R12-4）：本清单从 v0.10.4 升到 v0.11.0。还在 v0.10.0–v0.10.3 的部署先按 v0.10.4 自己的
+发布说明升到 v0.10.4，再按本清单升到 v0.11.0；不要从 v0.10.0–v0.10.3 直接升。回滚也只回到 v0.10.4（升级前的备份就是 v0.10.4
+的库）。
+
 升级（详见 [./docker-and-scheduler.md](./docker-and-scheduler.md) §升级顺序）。**逐条执行，任何一步失败就停下**：不要把
 整段命令一次粘贴进终端（前一条失败后后面照样会跑），写成脚本时以 `set -e` 开头。
 1. 核对镜像：`docker compose -f docker-compose.scheduler.yml config --images` 显示 compose **实际生效**的镜像，应只输出目标
@@ -177,7 +181,7 @@ WHERE target_kind = 'article' AND target_id = ?;
 6. 预检：用新镜像跑 `migrate check`，按结果分三种：
    - exit 0：没有待应用迁移（例如本版不含新迁移），跳过第 7 步的 `migrate run`；
    - exit 1 且错误种类为 `migrate_check_pending`：消息列出本次要应用的版本和已应用的个数，与发布说明核对**完全一致**才继续。
-     从 v0.10.x 升到 v0.11.0 必须是 `pending: [8, 9, 10, 11], applied: 7`：已应用的历史先经校验、是合法前缀，7 个即 1–7。
+     从 v0.10.4 升到 v0.11.0 必须是 `pending: [8, 9, 10, 11], applied: 7`：已应用的历史先经校验、是合法前缀，7 个即 1–7。
      其它集合（例如指错 SQLite 路径时写池新建的空库是 `pending: [1, …, 11], applied: 0`）都停下（DR-R9-7）；
    - 其它（`migrate_check_drift`：checksum 不同、有未成功的行、有缺口或有本镜像不认识的版本——同时缺新版本时也是它；
      或连不上库、权限不足等）：停下排查，不要 `migrate run`。
@@ -201,7 +205,7 @@ WHERE target_kind = 'article' AND target_id = ?;
    同一迁移（从 0007 升级时报 `duplicate column name: stage_attempt_count`）；旧版进程遇到新迁移则因未知版本失败。
    之后再跑一次 `migrate check`，必须 exit 0，否则停下（脚本里不用 `if` 包它，让 `set -e` 生效）；若仍报活动 reindex job，只能用
    新二进制 `reindex --abort <id>` 中止后再迁移
-8. **处理被隔离的旧记录**（从 v0.10.x 升级时必做；ADR 0012 §3）。迁移 0011 会把旧版进入过远端阶段、却没有回执的发布记录
+8. **处理被隔离的旧记录**（从 v0.10.4 升级时必做；ADR 0012 §3）。迁移 0011 会把旧版进入过远端阶段、却没有回执的发布记录
    一律标成"结果未知"：旧版既不记录写到哪里，也不记录写了什么，这类记录的报告可能已经发到 GitHub。它们会一直占住快照里的文章，
    与它们重叠的、升级前已冻结的新快照也会停在发送前等待。自动核对（settle）只在 GitHub 上找到报告时确认记录，从不释放文章：
    其余结果未知的记录——failed-unknown，以及带标记、lease 已过期的 `stored_local`，不论新旧——都由 `publish-audit` 列出，只能由
@@ -359,7 +363,7 @@ WHERE target_kind = 'article' AND target_id = ?;
 回滚：**回滚就是恢复升级前的备份**（第 5 步）。CLI 没有 down 迁移（`migrate` 只有 `run` / `check`），而旧版二进制拒绝含有
 它不认识的迁移版本的库：写命令打开库时 sqlx 报版本缺失，只读命令报迁移历史不一致。所以只换回旧镜像不行。
 
-当前不保证跨 minor 的向下兼容。**跨 minor 回滚（例如从 v0.11.x 回到 v0.10.x）是重大事件**：按下面的步骤逐条执行，任何一步失败
+当前不保证跨 minor 的向下兼容。**跨 minor 回滚（从 v0.11.x 回到 v0.10.4，唯一支持的回滚目标，DR-R12-4）是重大事件**：按下面的步骤逐条执行，任何一步失败
 就停下，事后写 handoff（DR-R8-4）。恢复备份会同时撤回升级之后的发布回执和文章状态，而已经发到 GitHub（或写进 `output/`）的报告
 还在：跳过第 3、7、8 步，旧版会把这些文章再选进别的日报，或为同一天重新生成报告并覆盖它。所用脚本在 [rollback/](./rollback/)，
 取**升级后版本**对应 tag 里的那一份。镜像里没有数据库客户端：SQLite 用宿主上的 `sqlite3`（库在挂载的 `./data`）；PostgreSQL 的
@@ -372,7 +376,7 @@ WHERE target_kind = 'article' AND target_id = ?;
 2. 仍用**升级后**的镜像处理结果未知的记录：writer 已在第 1 步停下，先 `publish-audit` 列表，再逐条 `--found <ID>` /
    `--absent <ID>`，每条之前重新列一次（同升级第 8 步）。
    确认不了的会在下一步以 `unresolved` 导出，它们的文章按已发布处理、日期也被关上：宁可暂不发布，也不重复发布
-3. **恢复之前**，先让本地报告全部就位，再导出（DR-R10-1）。恢复出的 v0.10.x 库没有 `local_pending_rename` 列：本地已经提交、
+3. **恢复之前**，先让本地报告全部就位，再导出（DR-R10-1）。恢复出的 v0.10.4 库没有 `local_pending_rename` 列：本地已经提交、
    报告却还在临时文件里（没有改名到 `local_path`）的记录，回滚之后再没有任何东西会把它改名到位。
    1. 第 1 步已停掉所有 writer；从最后一个 writer 停下起，至少再等一个发布 lease（`[lease].publish_duration_seconds`，默认
       600 秒）。然后在 compose 目录（`docker-compose.scheduler.yml` 所在的目录）里，用**升级后**的镜像运行：
@@ -454,7 +458,7 @@ WHERE target_kind = 'article' AND target_id = ?;
       不一致（例如两步之间又有 writer 写过）：停下排查，不要继续回滚（DR-R11-3）。
 
    得到 `rollback-list.txt`（给人看：每条记录一行，`export_kind` 为 `published` 或 `unresolved`，末列是快照文章 id）和
-   `rollback-data.sql`（第 7、8 步读它）。`publish-maintenance` 的输出与这两个文件一起随 handoff 保存。恢复出的 v0.10.x 库没有
+   `rollback-data.sql`（第 7、8 步读它）。`publish-maintenance` 的输出与这两个文件一起随 handoff 保存。恢复出的 v0.10.4 库没有
    0008–0011 加的列（`unverified_write_*` 等），这些信息此后只在导出清单里。"升级以来"从 `_sqlx_migrations` 里本次升级的第一条迁移
    （版本 ≥ 8）的 `installed_on` 往前留一天余量：SQLite 的 `installed_on` 是秒级的 `YYYY-MM-DD HH:MM:SS`（UTC），程序写的时间是
    RFC 3339（`…T…Z`），脚本两边都经 `datetime()` 规范化后再比较；PostgreSQL 的 `installed_on` 取数据库时钟，余量也覆盖它与程序
@@ -526,7 +530,7 @@ WHERE target_kind = 'article' AND target_id = ?;
      文章。这个集合里仍为 `persisted` / `ai_pending` / `ai_done` / `ready_for_publish` / `publish_skipped` 的改为 `published`；
      `published` / `retired` 不动。下一条关闭快照也用**同一个**集合（DR-R9-2）
    - 把导出的报告日期"关上"。每个导出的（分类，日期）关两个幂等键：导出记录自己的键，以及旧版普通 `publish` / `publish-all`
-     会用的键——v0.10.x 的键是 `<分类>-<日期>-v<render 规则 id>`，普通发布取恢复库里**当前 active** 的 render 规则（v0.10.4
+     会用的键——v0.10.4 的键是 `<分类>-<日期>-v<render 规则 id>`，普通发布取恢复库里**当前 active** 的 render 规则（v0.10.4
      `PublishFlow::build_idempotency_key`、`active_rule_or_register`），与导出记录用的 render 无关（例如旧版 `--force` 留下的记录
      用的是它自己的 pending 规则，DR-R9-1）。尚未完成的记录，只要幂等键是这两类之一，或它的快照含有导出的文章（例如升级后被
      `--absent` 释放、文章又进了别的日报的记录；旧版续发它会把文章再发一次），就改为 `failed`
