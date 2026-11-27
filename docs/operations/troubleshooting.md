@@ -467,7 +467,8 @@ WHERE target_kind = 'article' AND target_id = ?;
           - `not completed: local IO failure: the temp file <T> is <种类>, not a regular file; it is left as it is and nothing was
             renamed`，`<种类>` 是 `a symbolic link`、`a directory`、`a FIFO`、`a socket`、`a device` 或 `a special file`：程序不会把
             临时文件写成这样，有别的东西换掉了它。**停下**：用 `ls -la -- <T>`（不加 `/.`，看的是 T 本身）查看它是什么、是链接时指向
-            哪里；不要删除或改动它，也不要动它指向的文件；不要手工清标记、不要重建。按下面的**停下清单**记下，等人决定；
+            哪里；不要删除或改动它，也不要动它指向的文件；不要手工清标记、不要重建。按下面的**停下清单**记下（这条消息只给出 T，清单里"消息里的目录"取 T 所在的目录，即 P 的目录），
+            等人决定；
           - `cannot read the temp file <T>: …`（`lstat`）、`cannot open the temp file <T>: …`、`cannot read the owner of the temp file
             <T>: …`（`fstat`）、`cannot make the temp file <T> private (mode 600): <错误>; its permissions are not confirmed and nothing was
             renamed`：按括号里的操作系统错误排除原因（例如 T 的属主不是 scheduler 时 `Operation not permitted`），再运行
