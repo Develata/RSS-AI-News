@@ -131,10 +131,11 @@ migration 0011 从 v0.10.4 遗留数据隔离的记录（"legacy"，没有记录
     not <暂存目录> where its report was staged (a link on the way was changed, or the working directory <cwd> is not the one it was
     staged from); nothing was renamed`；任一目录解析不出也是 `failed`，同样写出两处目录；没有 `local_path`（R11-4）→ `not completed:
     no local_path is recorded: where its report goes is unknown`；`local_stored_at` 为空或读不出 → `not completed: local_stored_at is
-    missing or unreadable: when it committed is unknown`；Linux 上 P 有访问 ACL 而 P 是链接、或属主 / 属组与写入者不同（R13-1）→
-    `not completed: local IO failure: cannot keep the access ACL of <P>: <it is a symbolic link | owner <uid> ≠ <写入者 uid> |
-    group <gid> ≠ <写入者 gid>，以 ", " 连接>; <P> keeps its ACL and is left as it is`（什么都没改名，临时文件仍为 0600，标记保留；
-    重跑结果相同，直到 P 被处理）；Linux 上临时文件已不是普通文件（R14-1）→ `not completed: local IO failure: the temp file <T> is
+    missing or unreadable: when it committed is unknown`；Linux 上 P 有访问 ACL 而 P 是链接、或属主 / 属组与临时文件 T 不同（R13-1；
+    比较的是 T 的数字 uid / gid，setgid 目录里 T 的 gid 是目录的）→ `not completed: local IO failure: cannot keep the access ACL of
+    <P>: <it is a symbolic link | owner <P 的 uid> ≠ <T 的 uid> | group <P 的 gid> ≠ <T 的 gid>，以 ", " 连接>; <P> keeps its ACL
+    and is left as it is`（什么都没改名，标记保留；R14-1 先把 T 收紧为 0600 再比较，所以收紧成功之后的拒绝，T 是 0600；重跑结果
+    相同，直到 P 被处理）；Linux 上临时文件已不是普通文件（R14-1）→ `not completed: local IO failure: the temp file <T> is
     <a symbolic link | a FIFO | a socket | a device | a directory | a special file>, not a regular file; it is left as it is and nothing
     was renamed`（临时文件与它指向的文件都不动，标记保留）
 - pretty 输出：`Publish maintenance done: no pending local renames left.`，或 `Publish maintenance done: <n> pending local rename(s)
