@@ -410,14 +410,17 @@ WHERE target_kind = 'article' AND target_id = ?;
       被覆盖：
       ```sh
       n=1; while [ -e "maintenance-$n.json" ]; do n=$((n + 1)); done
-      docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T --entrypoint /usr/local/bin/rss-ai-news \
-        rss-ai-news-scheduler --config-dir /app/configs --output-format json publish-maintenance </dev/null >"maintenance-$n.json"
-      echo $? >"maintenance-$n.exit"
+      rc=0
+      COMPOSE_STATUS_STDOUT=0 docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T \
+        --entrypoint /usr/local/bin/rss-ai-news rss-ai-news-scheduler --config-dir /app/configs --output-format json \
+        publish-maintenance </dev/null >"maintenance-$n.json" || rc=$?
+      printf '%s\n' "$rc" >"maintenance-$n.exit"
       ```
       它只运行发布 maintenance（回收过期的 lease、终结预算耗尽的记录、把待改名的本地报告改名到位），与每次发布入口用同一套改名、
       最终权限（沿用被替换文件的权限）、fsync 与内容核对；只处理本地文件，不访问 GitHub；按正常写入路径打开数据库。`-T` 不分配
       终端，stdout 里只有 JSON（日志在 stderr）；`</dev/null` 让 compose 不去读终端里接着粘贴进来的行（否则它会把下一行
-      `echo $?` 当作容器的输入吞掉，退出码就没有存下来）；全局 flag `--output-format` 写在子命令**之前**，写在后面会以参数错误 exit 2
+      保存退出码的那一行当作容器的输入吞掉）；`|| rc=$?` 让 shell 开着 `set -e`（`errexit`）时也不会在预期的 exit 1 处直接退出，
+      退出码照样写进 `.exit`；`COMPOSE_STATUS_STDOUT=0` 让 Compose 自己的状态输出留在 stderr，不混进 JSON（DR-R16-2）；全局 flag `--output-format` 写在子命令**之前**，写在后面会以参数错误 exit 2
       （DR-R14-1）。必须 **exit 0**（`maintenance-$n.exit` 是 `0`，JSON 的 `summary.pending_renames_left` 是 `[]`）才继续。
       exit 1 时 `summary.pending_renames_left[]` 每条给出 `publish_record_id`、`local_path`（P）、`temp_path`（T）、`reason`、
       `detail`，`report_missing` 还有 `hint`；按 `reason` 处理，下面引用的消息都是 `detail`。判断与取证都读**这一次**保存的输出：
