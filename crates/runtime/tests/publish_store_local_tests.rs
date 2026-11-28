@@ -1189,8 +1189,9 @@ async fn a_temp_replaced_by_a_link_keeps_its_mark_and_the_link_target() {
 
 /// R15-4 (L1 item 1, round 10 BLOCKER 1): the report path P is a final
 /// symbolic link (to Q). The store is refused at the stage, before anything
-/// is committed: the record is not stored (no pending rename, no commit
-/// time), its articles are not promoted, P stays the link and Q unchanged.
+/// is committed: the record is `failed` (`invalid_path` is permanent), not
+/// stored (no pending rename, no commit time), its articles are not
+/// promoted, P stays the link and Q unchanged.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_report_path_that_is_a_link_is_refused_before_the_commit() {
@@ -1217,6 +1218,7 @@ async fn a_report_path_that_is_a_link_is_refused_before_the_commit() {
             error_kind: "invalid_path".to_string()
         }
     );
+    assert_record_state(&pool, id, "failed").await;
     assert_eq!(pending_rename(&pool, id).await, None);
     let stored_at: Option<String> =
         sqlx::query_scalar("SELECT local_stored_at FROM publish_records WHERE id = ?")
