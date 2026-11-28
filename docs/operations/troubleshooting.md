@@ -382,19 +382,26 @@ WHERE target_kind = 'article' AND target_id = ?;
 3. **恢复之前**，先让本地报告全部就位，再导出（DR-R10-1）。恢复出的 v0.10.4 库没有 `local_pending_rename` 列：本地已经提交、
    报告却还在临时文件里（没有改名到 `local_path`）的记录，回滚之后再没有任何东西会把它改名到位。
    1. 第 1 步已停掉所有 writer；从最后一个 writer 停下起，至少再等一个发布 lease（`[lease].publish_duration_seconds`，默认
-      600 秒）。然后在 compose 目录（`docker-compose.scheduler.yml` 所在的目录）里，用**升级后**的镜像运行：
+      600 秒）。然后在 compose 目录（`docker-compose.scheduler.yml` 所在的目录）里，用**升级后**的镜像运行，并保存**这一次**的输出
+      与退出码（`n` 是第几次运行，第一次是 1，之后每次重跑加 1）：
       ```sh
-      docker compose -f docker-compose.scheduler.yml run --rm --no-deps --entrypoint /usr/local/bin/rss-ai-news \
-        rss-ai-news-scheduler --config-dir /app/configs publish-maintenance
+      n=1
+      docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T --entrypoint /usr/local/bin/rss-ai-news \
+        rss-ai-news-scheduler --config-dir /app/configs --output-format json publish-maintenance >"maintenance-$n.json"
+      echo $? >"maintenance-$n.exit"
       ```
       它只运行发布 maintenance（回收过期的 lease、终结预算耗尽的记录、把待改名的本地报告改名到位），与每次发布入口用同一套改名、
-      最终权限（沿用被替换文件的权限）、fsync 与内容核对；只处理本地文件，不访问 GitHub；按正常写入路径打开数据库。必须
-      **exit 0**（`Publish maintenance done: no pending local renames left.`）才继续。exit 1 时它逐条列出
-      `record <ID> <P> (<原因>): …`：
+      最终权限（沿用被替换文件的权限）、fsync 与内容核对；只处理本地文件，不访问 GitHub；按正常写入路径打开数据库。`-T` 不分配
+      终端，stdout 里只有 JSON（日志在 stderr）；全局 flag `--output-format` 写在子命令**之前**，写在后面会以参数错误 exit 2
+      （DR-R14-1）。必须 **exit 0**（`maintenance-$n.exit` 是 `0`，JSON 的 `summary.pending_renames_left` 是 `[]`）才继续。
+      exit 1 时 `summary.pending_renames_left[]` 每条给出 `publish_record_id`、`local_path`（P）、`temp_path`（T）、`reason`、
+      `detail`，`report_missing` 还有 `hint`；按 `reason` 处理，下面引用的消息都是 `detail`。判断与取证都读**这一次**保存的输出：
+      不要为了看 JSON 再跑一次 maintenance——它会写库、改名、处理上一次没轮到的记录，第二次的输出已不是这一次的现场（DR-R15-1）。
+      下面说"再运行 `publish-maintenance`"时，都用这同一段命令、换下一个 `n` 保存：
       - `within_lease`：提交不到一个 lease，没有处理。说明刚有 writer 写过：回到第 1 步确认都已停下，等满一个 lease 再运行。等满之后
         仍是 `within_lease`（例如 `local_stored_at` 记在未来：主机时钟偏差），停下排查；
       - `not_taken`：一次至多处理 500 条，本次没轮到：再运行一次；
-      - `report_missing`：临时文件已不在，`P` 上也不是提交的那份报告（或不是普通文件）。按下一行的 `hint:`，在同一服务里（同上的
+      - `report_missing`：临时文件已不在，`P` 上也不是提交的那份报告（或不是普通文件）。按这条的 `hint`，在同一服务里（同上的
         `docker compose … run`）运行 `rss-ai-news --config-dir /app/configs rebuild-report --publish-id <ID> --output <P>`，再运行
         `publish-maintenance`。`rebuild-report --output` 原子写入（R11-5）：在 P 的目录里新建一个临时文件（0600）写入并 fsync，按发布
         的同一规则给最终权限（沿用被替换文件的权限，没有旧文件时取该目录的默认创建权限；Linux 上经临时文件的一个描述符、按固定顺序
@@ -422,8 +429,8 @@ WHERE target_kind = 'article' AND target_id = ?;
         2. 确认重建的报告就是这条记录的快照（`rebuild-report` 按记录的快照渲染，文章相同），写进 handoff；
         3. 在升级后的库上手工清掉这一条的标记，**必须恰好影响 1 行**：
            `UPDATE publish_records SET local_pending_rename = NULL WHERE id = <ID> AND local_pending_rename = '<temp_path>';`
-           （`temp_path` 取自 `rss-ai-news --config-dir /app/configs --output-format json publish-maintenance` 输出的
-           `pending_renames_left[]`；SQLite 在同一个 `sqlite3` 会话里接着
+           （`temp_path` 取自最近一次保存的 maintenance 输出里这条记录的 `temp_path`（`summary.pending_renames_left[]`）；
+           SQLite 在同一个 `sqlite3` 会话里接着
            `SELECT changes();` 应为 `1`，PostgreSQL 的 psql 应打印 `UPDATE 1`）。0 行说明 id 或 `temp_path` 不对，或标记已经变了：不要
            换别的值重试，重新运行 `publish-maintenance` 看当前状态；
         4. 然后再运行 `publish-maintenance`；
@@ -447,16 +454,19 @@ WHERE target_kind = 'article' AND target_id = ?;
             - 其它错误（`Permission denied`、`Too many levels of symbolic links`、I/O 错误等）：排除原因，再运行 `publish-maintenance`；
 
             重跑之后若报上面 R11-1 的目录不一致，或暂存目录解析不出，按上面**停下**；
-        - P 的访问 ACL 不能保留（Linux，R13-1，Develata J1）：`record <ID> <P> (failed): not completed: local IO failure: cannot keep
-          the access ACL of <P>: <原因>; <P> keeps its ACL and is left as it is`。`<原因>` 按这个顺序、以 `, ` 连接：`it is a symbolic
+        - P 的访问 ACL 不能保留（Linux，R13-1，Develata J1）：`detail` 为 `not completed: local IO failure: cannot keep the access ACL
+          of <P>: <原因>; <P> keeps its ACL and is left as it is`。`<原因>` 按这个顺序、以 `, ` 连接：`it is a symbolic
           link`（或 `it is not a regular file`）、`owner <P 的 uid> ≠ <T 的 uid>`、`group <P 的 gid> ≠ <T 的 gid>`；P 是链接时，属主与
           属组是链接目标的。ACL 只在 P 是普通文件、P 的属主与属组都和临时文件 T 的相同时才会被复制，否则换上新文件可能让别人读到原来
           读不到的报告。比较的是 T 的数字 uid 与 gid——拒绝消息里 `≠` 右边的值——**不是**固定的 10001:10001：在设了 setgid 的目录里，
-          T 的 gid 是目录的 gid（DR-R14-2）。消息只列出不同的那一项；两项都可以用 `ls -ln <T>` 直接看（T 是 maintenance JSON 输出里的
-          `temp_path`）。其它失败：`cannot read the access ACL of <P>: …`（ACL 的大小一直在变时以 `(os error 34)` 结尾）、
+          T 的 gid 是目录的 gid（DR-R14-2）。消息只列出不同的那一项。T 的两项从哪里取（DR-R15-1）：maintenance 的拒绝，T 是保存的
+          JSON 里这条的 `temp_path`，用 `ls -ldn -- "<T>"` 看；`rebuild-report` 的拒绝（上面 `report_missing` 一条）涉及的是重建自己
+          新建的 T——它已被尽力删除，也**不是** JSON 里的 `temp_path`（`report_missing` 时那个 T 已经不在）：只从拒绝消息取，列出的那
+          一项取 `≠` 右边，没列出的那一项与 P 的相同。其它失败：`cannot read the access ACL of <P>: …`（ACL 的大小一直在变时以 `(os error 34)` 结尾）、
           `cannot copy the access ACL of <P>: …`、`cannot read the owner of <P>: …`、`cannot remove the access ACL the temp file <T>
           inherited (it replaces <P>, which has none): …`、`cannot set the mode <八进制> on the temp file <T>: …`。这几种都是：什么都没
-          改名，P 和它的 ACL 不变，标记保留；它们都发生在 T 收紧为 0600 之后，所以留下的 T 是 0600（R14-1）。先查看 P：`ls -ln <P>`（数字 uid、gid）和 `getfacl <P>`（P 是链接时也看它的目标）。scheduler 镜像里没有 `getfacl` /
+          改名，P 和它的 ACL 不变，标记保留；它们都发生在 T 收紧为 0600 之后，所以留下的 T 是 0600（R14-1）。先查看 P：
+          `ls -ldn -- "<P>"`（数字 uid、gid）和 `getfacl <P>`（P 是链接时也看它的目标）。scheduler 镜像里没有 `getfacl` /
           `setfacl`：在宿主上对同一个挂载运行（标准 compose 的 `./output` 就是宿主目录；消息里容器内的 `/app/output/…` 在宿主上是
           `./output/…`），具名卷则用一个装了 `acl` 包的辅助容器挂同一个卷来运行（DR-R14-2）。然后**有意识地**决定怎么办——例如把 P 的
           属主与属组改成 T 的 uid 与 gid（`chown <T 的 uid>:<T 的 gid> <P>`；这同样会改变谁能读它：ACL 的 `group::` 条目从此作用于 T 的
@@ -466,14 +476,15 @@ WHERE target_kind = 'article' AND target_id = ?;
           某次尝试留下的最终权限与 ACL，别的 uid 可能读得到：
           - `not completed: local IO failure: the temp file <T> is <种类>, not a regular file; it is left as it is and nothing was
             renamed`，`<种类>` 是 `a symbolic link`、`a directory`、`a FIFO`、`a socket`、`a device` 或 `a special file`：程序不会把
-            临时文件写成这样，有别的东西换掉了它。**停下**：用 `ls -la -- <T>`（不加 `/.`，看的是 T 本身）查看它是什么、是链接时指向
-            哪里；不要删除或改动它，也不要动它指向的文件；不要手工清标记、不要重建。按下面的**停下清单**记下（这条消息只给出 T，清单里"消息里的目录"取 T 所在的目录，即 P 的目录），
+            临时文件写成这样，有别的东西换掉了它。**停下**：在同一服务里用 `docker compose -f docker-compose.scheduler.yml run --rm
+            --no-deps --entrypoint /bin/ls rss-ai-news-scheduler -ldn -- "<T>"` 查看它是什么、是链接时指向哪里（`-d` 只列 T 这一项
+            本身：T 是目录时不列它的内容，读不了这个目录时也照样列出它，DR-R15-1）；不要删除或改动它，也不要动它指向的文件；不要手工清标记、不要重建。按下面的**停下清单**记下（这条消息只给出 T，清单里"消息里的目录"取 T 所在的目录，即 P 的目录），
             等人决定；
           - `cannot read the temp file <T>: …`（`lstat`）、`cannot open the temp file <T>: …`、`cannot read the owner of the temp file
             <T>: …`（`fstat`）、`cannot make the temp file <T> private (mode 600): <错误>; its permissions are not confirmed and nothing was
             renamed`：按括号里的操作系统错误排除原因（例如 T 的属主不是 scheduler 时 `Operation not permitted`），再运行
-            `publish-maintenance`；排除之前先确认 T 当前的权限（`ls -ln <T>`，ACL 见上面一条的工具），必要时把这一情况写进 handoff；
-        - 没有 `local_path`（`record <ID> (no local_path) (failed): not completed: no local_path is recorded: where its report goes is
+            `publish-maintenance`；排除之前先确认 T 当前的权限（`ls -ldn -- "<T>"`，ACL 见上面一条的工具），必要时把这一情况写进 handoff；
+        - 没有 `local_path`（`local_path` 为 `null`，`detail` 为 `not completed: no local_path is recorded: where its report goes is
           unknown`），或 `local_stored_at` 为空、读不出（`… local_stored_at is missing or unreadable: when it committed is unknown`）
           的行（R11-4）：程序不会这样写，停下排查。后一种行 maintenance 不会去改名，只在最后的清单里列出（R12-2）。
 
@@ -481,6 +492,7 @@ WHERE target_kind = 'article' AND target_id = ?;
       - 这条记录：`SELECT id, category_key, report_date, state, local_path, local_pending_rename, local_stored_at FROM publish_records
         WHERE id = <ID>;`
       - P（`local_path`）、`temp_path`，以及消息里的两个目录（`<当前>` / `<P 的目录>` 与 `<暂存>`）；
+      - T 本身（还在时）：同一服务里 `… --entrypoint /bin/ls rss-ai-news-scheduler -ldn -- "<T>"`（DR-R15-1）；
       - 两个目录各自的内容，在同一服务里看（与 maintenance 看到的一样）：`docker compose -f docker-compose.scheduler.yml run --rm
         --no-deps --entrypoint /bin/ls rss-ai-news-scheduler -la -- "<目录>/."`。结尾的 `/.` 让 `ls` 列出目录里面的东西：最后一级是
         目录链接时列它的目标，是悬空链接时报错；不加时 `ls -la` 只列链接本身，悬空链接也照样 exit 0（DR-R14-1）。解析不出的目录记下
@@ -492,16 +504,17 @@ WHERE target_kind = 'article' AND target_id = ?;
         `<D>` 放在单引号里，它自己的每个 `'` 都要写成两个 `''`（DR-R14-1）：目录 `output/L'équipe/2026` 写成
         `substr(local_path, 1, length('output/L''équipe/2026/')) = 'output/L''équipe/2026/'`；`_` 与 `%` 不用转义（这里不是 `LIKE`）。
         （它只找到拼写相同的路径；经别的链接、别的拼写到达同一目录的记录不会出现，`ls -la` 里的文件要逐个对上）；
-      - maintenance 的 JSON 完整输出（`pending_renames_left[]` 里有 `temp_path` 与 `detail`）。全局 flag `--output-format` 写在子命令
-        **之前**，写在后面会以参数错误 exit 2（DR-R14-1）：`docker compose -f docker-compose.scheduler.yml run --rm --no-deps
-        --entrypoint /usr/local/bin/rss-ai-news rss-ai-news-scheduler --config-dir /app/configs --output-format json publish-maintenance`。
+      - 停下时那一次 maintenance 保存的输出与退出码：`maintenance-$n.json` 与 `maintenance-$n.exit`（`summary.pending_renames_left[]`
+        里有 `temp_path` 与 `detail`）。不要为了取证再跑一次 maintenance：它会写库、改名，记下的就不是停下时的现场（DR-R15-1）。
 
       排除不了的 `report_missing` 或 `failed`：停下，不要继续回滚，不要绕过导出的拒绝。
 
       不要手工 `mv` 临时文件。留下的临时文件 T 的权限（Linux，R14-1，DR-R14-2）：
       - 拒绝或 ACL 失败之后，T 是 0600，**前提是**收紧（`fchmod 0600`）已经成功——上面 ACL 一条的几种都是这样。手工改名得到的报告别的
         uid 读不了，原来的权限也丢了（DR-R10-1）；
-      - T 不是普通文件，或读 T（`lstat`）、打开 T、读 T 的属主（`fstat`）、收紧本身失败时，T 保持原样，权限没有确认；
+      - T 不是普通文件，或读 T（`lstat`）、打开 T、读 T 的属主（`fstat`）、收紧本身失败时，T 保持原样，权限没有确认；在收紧之前
+        读 P 的权限（`stat`，例如 P 路径上的链接循环）或探测目录默认的创建权限就失败时（消息只有 `local IO failure: <操作系统错误>`）
+        也一样；
       - P 是没有 ACL 的链接时，T——包括之前某次尝试留下、这次复用的 T——保留它已有的访问 ACL：从目录默认 ACL 继承来的，或之前某次
         尝试装上的；替换后的报告也带着它；
       - 只有权限这一步已经做完（复制了 P 的 ACL，或设好了 P 的权限位）而改名本身失败时，留下的 T 才带着 P 的权限（以及复制来的
@@ -527,7 +540,7 @@ WHERE target_kind = 'article' AND target_id = ?;
       不一致（例如两步之间又有 writer 写过）：停下排查，不要继续回滚（DR-R11-3）。
 
    得到 `rollback-list.txt`（给人看：每条记录一行，`export_kind` 为 `published` 或 `unresolved`，末列是快照文章 id）和
-   `rollback-data.sql`（第 7、8 步读它）。`publish-maintenance` 的输出与这两个文件一起随 handoff 保存。恢复出的 v0.10.4 库没有
+   `rollback-data.sql`（第 7、8 步读它）。第 3 步保存的每一份 `maintenance-$n.json` / `.exit` 与这两个文件一起随 handoff 保存。恢复出的 v0.10.4 库没有
    0008–0011 加的列（`unverified_write_*` 等），这些信息此后只在导出清单里。"升级以来"从 `_sqlx_migrations` 里本次升级的第一条迁移
    （版本 ≥ 8）的 `installed_on` 往前留一天余量：SQLite 的 `installed_on` 是秒级的 `YYYY-MM-DD HH:MM:SS`（UTC），程序写的时间是
    RFC 3339（`…T…Z`），脚本两边都经 `datetime()` 规范化后再比较；PostgreSQL 的 `installed_on` 取数据库时钟，余量也覆盖它与程序
@@ -628,7 +641,7 @@ WHERE target_kind = 'article' AND target_id = ?;
 9. 第 8 步的两项都处理完以后，启动旧镜像（`docker compose ... up -d`），再恢复宿主 cron。`doctor --deep` 会对第 7、8 步标记的文章报 I5
    （`articles.published => successful publish record`）：它们的发布记录在导出清单里，不在这个库里。这是回滚的预期结果，不要
    "修复"
-10. 写 handoff：回滚原因与时间、第 3 步 `publish-maintenance` 的输出（以及走 G2 人工出口的每条记录，和按第 3 步停下清单记下的
+10. 写 handoff：回滚原因与时间、第 3 步保存的每一份 maintenance 输出与退出码（以及走 G2 人工出口的每条记录，和按第 3 步停下清单记下的
     每条记录，DR-R13-1）、`rollback-list.txt`、第 7、8 步的输出，以及逐条接受的
     `article not in this database` 与仍开放的日期
 
