@@ -192,8 +192,11 @@ docker run --rm --env-file .env \
    普通文件时它拒绝、什么都不写，停下检查，DR-R11-3、DR-R12-3）；
    `publish_local_rename_pending` 说 `now resolves to the directory …`（路径上的链接在提交之后改指过），或暂存目录 `cannot be
    resolved` 时，停下：不要改指链接（链接常被同一分类同一年的多份日报共用，改回去会遮住只在当前目标里的报告），不要重建，不要手工
-   清标记；按清单回滚第 3 步的停下清单记下，等人决定（DR-R13-1）；说明是临时文件 `is <种类>, not a regular file` 时（Linux，
-   R14-1）同样停下，不要动临时文件和它指向的文件；模板渲染出空段、`.`、`..` 的路径发送时报 `invalid_path`，记录转为 `failed`，
+   清标记；按清单回滚第 3 步的停下清单记下，等人决定（DR-R13-1）；说明是临时文件 `is <种类>, not a regular file` 或 `has <n>
+   links, not 1` 时（Linux，R14-1、R15-1）同样停下，不要动临时文件、它的别的名字和它指向的文件；说明是 `the report path <P> is a
+   symbolic link; replace or remove it by hand` 时（R15-4），有意识地手工替换或删除这个链接、写进 handoff 再重跑；发布时报告路径
+   的最后一级就是符号链接，记录以 `invalid_path` 失败、什么都不提交，处理链接之后按第 8 步的同日守卫补发；说明是 `the access ACL
+   of <P> changed while it was read` 时，等没人在改 P 时重跑；模板渲染出空段、`.`、`..` 的路径发送时报 `invalid_path`，记录转为 `failed`，
    改正模板后按第 8 步的同日守卫补发（细节见第 8 步）。
    自动核对从不释放文章，未确认的记录
    （failed-unknown，以及带标记、lease 已过期的 `stored_local`）会一直占住其文章，与之重叠的快照也停在发送前等待；

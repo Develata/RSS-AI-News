@@ -258,14 +258,26 @@ WHERE target_kind = 'article' AND target_id = ?;
         [ADR 0012 §Consequences](../adr/0012-per-stage-publish-budget-and-snapshot-ownership.md#负面后果--代价) 里 `--force` 记录无法
         定向续跑的已知限制人工处理
       - 本地报告已提交、临时文件却没改名到位：每次 `publish` / `publish-all` 入口的维护步骤都会重试，失败时发 `publish_local_rename_pending`
-        警告（`report recorded but not yet in place at <P>: <错误>; later maintenance runs retry it, and while the cause of a refusal
-        remains the mark stays`，R14-2）。临时文件已不在、`P` 也不是那份报告时发
+        警告（`report recorded but not yet in place at <P>: <错误>; later maintenance runs retry it; while the cause of a refusal
+        remains the mark stays, unless a newer commit of the same path supersedes it`，R15-5：同一路径有更新的提交时，旧的临时文件被
+        丢弃、旧标记被清掉，即使拒绝的原因还在）。临时文件已不在、`P` 也不是那份报告时发
         `publish_local_file_missing`，消息给出补救命令 `rss-ai-news rebuild-report --publish-id <ID> --output <P>`：在同一容器挂载里
-        照做，改名标记在报告就位之前一直保留。P 不是普通文件（符号链接、FIFO、socket、设备、目录）时这条命令拒绝、什么都不写，
+        照做，改名标记在报告就位之前一直保留（同样除非被同一路径更新的提交取代）。P 不是普通文件（符号链接、FIFO、socket、设备、目录）时这条命令拒绝、什么都不写，
         按回滚第 3 步的同一做法停下检查（DR-R11-3）。`publish_local_rename_pending` 的说明是 `now resolves to the directory …`（路径上
         的链接在提交之后改指过），或 `the directory <暂存> … was staged in cannot be resolved` 时，不要改指链接、不要重建、不要手工清
         标记：按回滚第 3 步的停下清单记下来，等人决定（DR-R13-1）。说明是 `the temp file <T> is <种类>, not a regular file; …` 时
-        （Linux，R14-1：临时文件被换成了链接、FIFO 等）同样停下，不要动 T 和它指向的文件，做法见回滚第 3 步 `failed` 里临时文件的一条
+        （Linux，R14-1：临时文件被换成了链接、FIFO 等），或 `the temp file <T> has <n> links, not 1 …` 时（Linux，R15-1：临时文件
+        还有别的名字），同样停下，不要动 T、它的别的名字和它指向的文件，做法见回滚第 3 步 `failed` 里临时文件的一条。说明是
+        `invalid path: the report path <P> is a symbolic link; replace or remove it by hand` 时（R15-4：P 在暂存之后才变成符号链接），
+        按回滚第 3 步 `failed` 里 P 是符号链接的一条处理；是 `the access ACL of <P> changed while it was read; nothing was renamed`
+        时（Linux，R15-3），等没有人在改 P 的 ACL 或权限时重跑即可
+      - 报告路径的最后一级是符号链接（R15-4，Develata L1，所有平台）：发布**不替换**它，在写任何东西、提交任何东西之前拒绝——
+        `publish` exit 1，`store_local=Failed { error_kind: "invalid_path" }`，记录转为 `failed`；消息在这条记录的 `last_error` 和
+        `publish_failed` 事件里：`invalid path: the report path <P> is a symbolic link; replace or remove it by hand`。链接的目标不变。
+        路径上**目录**里的链接照旧跟随（I2/J2），这里只管最后一级。处理：先看清这个链接（`ls -ldn -- "<P>"`）和它的目标，**有意识地**
+        手工替换或删除它——删除链接不动它的目标；不要改它的目标——把决定和理由写进 handoff。之后同一天的普通重跑只报
+        `publish record is in conflicting state: failed`：按下面的同日守卫补发（先跑同日查询，查不到才 `--force`，查得到就留给之后的
+        日报），与模板渲染出非法路径时相同
       - `path_template` 或 `github_path_prefix` 渲染出空段、`.` 或 `..`（例如含 `//`、`./`）的报告路径：发送时以 `invalid_path` 拒绝，
         不授权、不写 GitHub；但这是永久错误，本地报告已经写出，记录转为 `failed`（DR-R10-4）。改正模板后，同一天的普通重跑只报
         conflict（`publish-all` 记 `record_failed`）。要补发这一天，按下面的同日守卫处理：先跑同日查询，查不到才 `--force`，查得到就留给
@@ -405,9 +417,9 @@ WHERE target_kind = 'article' AND target_id = ?;
         `docker compose … run`）运行 `rss-ai-news --config-dir /app/configs rebuild-report --publish-id <ID> --output <P>`，再运行
         `publish-maintenance`。`rebuild-report --output` 原子写入（R11-5）：在 P 的目录里新建一个临时文件（0600）写入并 fsync，按发布
         的同一规则给最终权限（沿用被替换文件的权限，没有旧文件时取该目录的默认创建权限；Linux 上经临时文件的一个描述符、按固定顺序
-        做，R14-1：先核对临时文件是普通文件，再把它设为 0600；P 有访问 ACL 时只在 P 是普通文件、P 的属主与属组都和临时文件相同时复制
-        它，否则拒绝，复制是最后一次权限修改；P 没有 ACL 时去掉临时文件从目录默认 ACL 继承来的 ACL，再设 P 的权限位，R13-1），改名替换
-        P，再 fsync 目录（只在 Unix 上，包括容器内；原生 Windows 不 fsync 目录，DR-R12-3）。P 已存在却
+        做，R14-1、R15：先核对临时文件是普通文件、只有一个链接，给它加锁、设为 0600，**然后**才看 P、探测默认创建权限；P 的访问 ACL
+        读两次，不一致即拒绝；P 有 ACL 时只在 P 的属主与属组都和临时文件相同时复制它，否则拒绝，复制是最后一次权限修改；P 没有 ACL 时
+        去掉临时文件从目录默认 ACL 继承来的 ACL，再设 P 的权限位，R13-1），改名替换 P（改名之后才放开锁），再 fsync 目录（只在 Unix 上，包括容器内；原生 Windows 不 fsync 目录，DR-R12-3）。P 已存在却
         不是普通文件（符号链接、FIFO、socket、设备、目录）时它拒绝，exit 1（JSON `errors[]` 的 kind `rebuild_output_not_a_regular_file`，
         消息 `rebuild-report --output <P>: it is a <symlink|FIFO|…>, not a regular file; nothing was written and it was not opened …`），
         什么都不写，也不打开 P：这时**停下**，查看 P 是什么、为什么在那里；不要手工删除或替换它，确需这样做，先把原因和做法写进
@@ -415,9 +427,13 @@ WHERE target_kind = 'article' AND target_id = ?;
         `runtime`，DR-R12-3）。Linux 上权限这一步不成时同样 exit 1、kind `runtime`，P 不被替换、保留它的 ACL，临时文件**尽力**删除（删除
         本身失败时只记一条 warning 日志 `failed to remove publish temp file`，字段 `temp` 是临时文件的路径，按它人工处理）：拒绝是
         `publish: local IO failure: cannot keep the access ACL of <P>: <原因>; <P> keeps its ACL and is left as it is`（原因见下面
-        `failed` 里的 ACL 一条），其它失败是 `cannot read the access ACL of <P>: …`、`cannot copy the access ACL of <P>: …`、`cannot read
-        the owner of <P>: …`、`cannot remove the access ACL the temp file <T> inherited (it replaces <P>, which has none): …`、
-        `cannot set the mode <八进制> on the temp file <T>: …`，以及临时文件本身的几种（见下面 `failed` 里临时文件的一条）。按
+        `failed` 里的 ACL 一条），其它失败是 `cannot read the access ACL of <P>: …`、`the access ACL of <P> changed while it was read;
+        nothing was renamed`、`cannot copy the access ACL of <P>: <错误>; the temp file was made private again (mode 600)`（或
+        `…; the temp file could not be made private again (<错误>): its permissions are not confirmed`）、`cannot read the owner of
+        <P>: …`、`cannot remove the access ACL the temp file <T> inherited (it replaces <P>, which has none): …`、`cannot set the mode
+        <八进制> on the temp file <T>: …`，临时文件本身的几种（见下面 `failed` 里临时文件的一条，这里的 T 是重建自己的，已尽力删除），
+        以及只有重建（和不分步的发布）才会报的 `the temp file <T> disappeared before its rename; nothing was renamed`：重建自己的临时
+        文件在改名之前不见了，说明有别的进程动了这个目录（第 1 步应已停掉所有 writer），查明之后再重建。按
         下面 ACL 一条的做法处理后再重建；在那之前不能进入 G2 人工出口（G2 的第 1 步就是这次重建，DR-R13-2）。
         重建之后仍是 `report_missing`，说明提交之后改过渲染相关的配置（显示名、模板），重建的字节与提交时不同（ADR 0012 §3 B2）：先把
         配置恢复成提交时的那份再重建；做不到时走下面的 **G2 人工出口**。
@@ -455,34 +471,48 @@ WHERE target_kind = 'article' AND target_id = ?;
 
             重跑之后若报上面 R11-1 的目录不一致，或暂存目录解析不出，按上面**停下**；
         - P 的访问 ACL 不能保留（Linux，R13-1，Develata J1）：`detail` 为 `not completed: local IO failure: cannot keep the access ACL
-          of <P>: <原因>; <P> keeps its ACL and is left as it is`。`<原因>` 按这个顺序、以 `, ` 连接：`it is a symbolic
-          link`（或 `it is not a regular file`）、`owner <P 的 uid> ≠ <T 的 uid>`、`group <P 的 gid> ≠ <T 的 gid>`；P 是链接时，属主与
-          属组是链接目标的。ACL 只在 P 是普通文件、P 的属主与属组都和临时文件 T 的相同时才会被复制，否则换上新文件可能让别人读到原来
-          读不到的报告。比较的是 T 的数字 uid 与 gid——拒绝消息里 `≠` 右边的值——**不是**固定的 10001:10001：在设了 setgid 的目录里，
+          of <P>: <原因>; <P> keeps its ACL and is left as it is`。`<原因>` 是 `owner <P 的 uid> ≠ <T 的 uid>`、`group <P 的 gid> ≠
+          <T 的 gid>` 之一，或两者以 `, ` 连接（R15-4 之后 P 是链接时不到这一步，见下面 P 是符号链接的一条）。ACL 只在 P 的属主与属组
+          都和临时文件 T 的相同时才会被复制，否则换上新文件可能让别人读到原来读不到的报告。比较的是 T 的数字 uid 与 gid——拒绝消息里 `≠` 右边的值——**不是**固定的 10001:10001：在设了 setgid 的目录里，
           T 的 gid 是目录的 gid（DR-R14-2）。消息只列出不同的那一项。T 的两项从哪里取（DR-R15-1）：maintenance 的拒绝，T 是保存的
           JSON 里这条的 `temp_path`，用 `ls -ldn -- "<T>"` 看；`rebuild-report` 的拒绝（上面 `report_missing` 一条）涉及的是重建自己
           新建的 T——它已被尽力删除，也**不是** JSON 里的 `temp_path`（`report_missing` 时那个 T 已经不在）：只从拒绝消息取，列出的那
           一项取 `≠` 右边，没列出的那一项与 P 的相同。其它失败：`cannot read the access ACL of <P>: …`（ACL 的大小一直在变时以 `(os error 34)` 结尾）、
-          `cannot copy the access ACL of <P>: …`、`cannot read the owner of <P>: …`、`cannot remove the access ACL the temp file <T>
-          inherited (it replaces <P>, which has none): …`、`cannot set the mode <八进制> on the temp file <T>: …`。这几种都是：什么都没
-          改名，P 和它的 ACL 不变，标记保留；它们都发生在 T 收紧为 0600 之后，所以留下的 T 是 0600（R14-1）。先查看 P：
-          `ls -ldn -- "<P>"`（数字 uid、gid）和 `getfacl <P>`（P 是链接时也看它的目标）。scheduler 镜像里没有 `getfacl` /
+          `cannot copy the access ACL of <P>: <错误>; the temp file was made private again (mode 600)`、`cannot read the owner of <P>:
+          …`、`cannot remove the access ACL the temp file <T> inherited (it replaces <P>, which has none): …`、`cannot set the mode
+          <八进制> on the temp file <T>: …`。这几种都是：什么都没改名，P 和它的 ACL 不变，标记保留；它们都发生在 T 收紧为 0600 之后，
+          所以留下的 T 是 0600（R14-1、R15-5）。唯一的例外是复制失败之后再收紧也失败：`cannot copy the access ACL of <P>: <错误>; the
+          temp file could not be made private again (<错误>): its permissions are not confirmed`——这时先查看 T 的权限与 ACL
+          （`ls -ldn -- "<T>"`、`getfacl`），必要时把这一情况写进 handoff。先查看 P：`ls -ldn -- "<P>"`（数字 uid、gid）和
+          `getfacl <P>`。scheduler 镜像里没有 `getfacl` /
           `setfacl`：在宿主上对同一个挂载运行（标准 compose 的 `./output` 就是宿主目录；消息里容器内的 `/app/output/…` 在宿主上是
           `./output/…`），具名卷则用一个装了 `acl` 包的辅助容器挂同一个卷来运行（DR-R14-2）。然后**有意识地**决定怎么办——例如把 P 的
           属主与属组改成 T 的 uid 与 gid（`chown <T 的 uid>:<T 的 gid> <P>`；这同样会改变谁能读它：ACL 的 `group::` 条目从此作用于 T 的
           组），或去掉它的 ACL（`setfacl -b <P>`，这会改变谁能读它）——把决定和理由写进 handoff，再运行 `publish-maintenance`。
           **不要**手工清标记，也不要走 G2 人工出口（DR-R13-2）；
-        - 临时文件本身不对（Linux，R14-1）。这几种都是：什么都没改名，P 不变，标记保留，**T 保持原样**——它的权限没有确认，可能是之前
+        - P 的访问 ACL 在读取期间变了（Linux，R15-3）：`not completed: local IO failure: the access ACL of <P> changed while it was
+          read; nothing was renamed`。ACL 读了两次，两次不同：有人正在改 P 的 ACL 或权限（与发布并发的修改不在 ADR 0012 支持的模型
+          里，Develata L2）。什么都没改名，P 不变，标记保留，T 是 0600。确认没有人（管理员、别的工具）还在改 P 之后，再运行
+          `publish-maintenance`；
+        - P 是符号链接（R15-4，Develata L1）：`not completed: invalid path: the report path <P> is a symbolic link; replace or remove it
+          by hand`。P 在这条记录暂存之后才变成了链接；发布从不替换最后一级的链接（替换会让链接目标所在目录的访问限制失效）。什么都没
+          改名，P 和它的目标不变，标记保留，T 是 0600。先看清这个链接（`ls -ldn -- "<P>"`）和它的目标，**有意识地**手工替换或删除
+          它——删除链接不动它的目标；不要改它的目标——把决定和理由写进 handoff，再运行 `publish-maintenance`：P 上没有链接之后，改名
+          把这条记录的报告放到 P。这只管最后一级；路径上目录里的链接改指过时，按上面 R11-1 的一条停下；
+        - 临时文件本身不对（Linux，R14-1、R15）。这几种都是：什么都没改名，P 不变，标记保留，**T 保持原样**——它的权限没有确认，可能是之前
           某次尝试留下的最终权限与 ACL，别的 uid 可能读得到：
-          - `not completed: local IO failure: the temp file <T> is <种类>, not a regular file; it is left as it is and nothing was
-            renamed`，`<种类>` 是 `a symbolic link`、`a directory`、`a FIFO`、`a socket`、`a device` 或 `a special file`：程序不会把
+          - `not completed: local IO failure: the temp file <T> is <种类>, not a regular file; nothing was renamed`，`<种类>` 是 `a symbolic link`、`a directory`、`a FIFO`、`a socket`、`a device` 或 `a special file`：程序不会把
             临时文件写成这样，有别的东西换掉了它。**停下**：在同一服务里用 `docker compose -f docker-compose.scheduler.yml run --rm
             --no-deps --entrypoint /bin/ls rss-ai-news-scheduler -ldn -- "<T>"` 查看它是什么、是链接时指向哪里（`-d` 只列 T 这一项
             本身：T 是目录时不列它的内容，读不了这个目录时也照样列出它，DR-R15-1）；不要删除或改动它，也不要动它指向的文件；不要手工清标记、不要重建。按下面的**停下清单**记下（这条消息只给出 T，清单里"消息里的目录"取 T 所在的目录，即 P 的目录），
             等人决定；
+          - `not completed: local IO failure: the temp file <T> has <n> links, not 1 (another name of the same file exists); nothing was
+            renamed`（R15-1）：T 还有别的名字（硬链接），那可能是另一份报告；程序不会这样建临时文件。**停下**，交给人：用同一服务里的
+            `ls -ldn -- "<T>"` 记下它（第二列是链接数）；不要删除 T 或它的别的名字，不要改它们的权限，**不要**手工清标记，不要重建。
+            按下面的**停下清单**记下，等人决定；
           - `cannot read the temp file <T>: …`（`lstat`）、`cannot open the temp file <T>: …`、`cannot read the owner of the temp file
-            <T>: …`（`fstat`）、`cannot make the temp file <T> private (mode 600): <错误>; its permissions are not confirmed and nothing was
-            renamed`：按括号里的操作系统错误排除原因（例如 T 的属主不是 scheduler 时 `Operation not permitted`），再运行
+            <T>: …`（`fstat`）、`cannot lock the temp file <T>: <错误>; nothing was renamed`（R15-2）、`cannot make the temp file <T>
+            private (mode 600): <错误>; its permissions are not confirmed and nothing was renamed`：按括号里的操作系统错误排除原因（例如 T 的属主不是 scheduler 时 `Operation not permitted`），再运行
             `publish-maintenance`；排除之前先确认 T 当前的权限（`ls -ldn -- "<T>"`，ACL 见上面一条的工具），必要时把这一情况写进 handoff；
         - 没有 `local_path`（`local_path` 为 `null`，`detail` 为 `not completed: no local_path is recorded: where its report goes is
           unknown`），或 `local_stored_at` 为空、读不出（`… local_stored_at is missing or unreadable: when it committed is unknown`）
@@ -509,14 +539,14 @@ WHERE target_kind = 'article' AND target_id = ?;
 
       排除不了的 `report_missing` 或 `failed`：停下，不要继续回滚，不要绕过导出的拒绝。
 
-      不要手工 `mv` 临时文件。留下的临时文件 T 的权限（Linux，R14-1，DR-R14-2）：
-      - 拒绝或 ACL 失败之后，T 是 0600，**前提是**收紧（`fchmod 0600`）已经成功——上面 ACL 一条的几种都是这样。手工改名得到的报告别的
-        uid 读不了，原来的权限也丢了（DR-R10-1）；
-      - T 不是普通文件，或读 T（`lstat`）、打开 T、读 T 的属主（`fstat`）、收紧本身失败时，T 保持原样，权限没有确认；在收紧之前
-        读 P 的权限（`stat`，例如 P 路径上的链接循环）或探测目录默认的创建权限就失败时（消息只有 `local IO failure: <操作系统错误>`）
-        也一样；
-      - P 是没有 ACL 的链接时，T——包括之前某次尝试留下、这次复用的 T——保留它已有的访问 ACL：从目录默认 ACL 继承来的，或之前某次
-        尝试装上的；替换后的报告也带着它；
+      不要手工 `mv` 临时文件。留下的临时文件 T 的权限（Linux，R14-1、R15-5，DR-R15-2）：T 先被核对、加锁、收紧为 0600，**之后**才看
+      P、探测默认创建权限、处理 ACL，所以：
+      - 收紧（`fchmod 0600`）之后的任何失败，T 都是 0600：P 是符号链接、ACL 读取期间变了、J1 拒绝、读或复制 ACL 失败、读 P 的属主
+        或权限失败、默认权限探测失败、设权限位失败。唯一的例外是复制 ACL 失败后再收紧也失败（消息说 `its permissions are not
+        confirmed`）。手工改名得到的报告别的 uid 读不了，原来的权限也丢了（DR-R10-1）；
+      - T 保持它之前的权限（可能是之前某次尝试留下的最终权限与 ACL，权限没有确认）：R11-1 的目录拒绝（报告路径通向另一个目录、
+        目录解析不出——这时还没有打开 T），T 不是普通文件、链接数不是 1，读 T（`lstat`）、打开 T、`fstat` 失败，加锁失败，以及收紧
+        本身失败；
       - 只有权限这一步已经做完（复制了 P 的 ACL，或设好了 P 的权限位）而改名本身失败时，留下的 T 才带着 P 的权限（以及复制来的
         ACL，DR-R13-2）。
    2. 再从升级后的库导出升级以来发布过的记录，以及仍结果未知的记录：记录 id、分类、日期、远端回执
