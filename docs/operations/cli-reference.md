@@ -131,13 +131,17 @@ migration 0011 从 v0.10.4 遗留数据隔离的记录（"legacy"，没有记录
     not <暂存目录> where its report was staged (a link on the way was changed, or the working directory <cwd> is not the one it was
     staged from); nothing was renamed`；任一目录解析不出也是 `failed`，同样写出两处目录；没有 `local_path`（R11-4）→ `not completed:
     no local_path is recorded: where its report goes is unknown`；`local_stored_at` 为空或读不出 → `not completed: local_stored_at is
-    missing or unreadable: when it committed is unknown`；Linux 上 P 有访问 ACL 而 P 是链接、或属主 / 属组与临时文件 T 不同（R13-1；
+    missing or unreadable: when it committed is unknown`；P 已变成符号链接（R15-4，所有平台）→ `not completed: invalid path: the
+    report path <P> is a symbolic link; replace or remove it by hand`；Linux 上 P 有访问 ACL 而属主 / 属组与临时文件 T 不同（R13-1；
     比较的是 T 的数字 uid / gid，setgid 目录里 T 的 gid 是目录的）→ `not completed: local IO failure: cannot keep the access ACL of
-    <P>: <it is a symbolic link | owner <P 的 uid> ≠ <T 的 uid> | group <P 的 gid> ≠ <T 的 gid>，以 ", " 连接>; <P> keeps its ACL
-    and is left as it is`（什么都没改名，标记保留；R14-1 先把 T 收紧为 0600 再比较，所以收紧成功之后的拒绝，T 是 0600；重跑结果
-    相同，直到 P 被处理）；Linux 上临时文件已不是普通文件（R14-1）→ `not completed: local IO failure: the temp file <T> is
-    <a symbolic link | a FIFO | a socket | a device | a directory | a special file>, not a regular file; it is left as it is and nothing
-    was renamed`（临时文件与它指向的文件都不动，标记保留）
+    <P>: <owner <P 的 uid> ≠ <T 的 uid> | group <P 的 gid> ≠ <T 的 gid>，以 ", " 连接>; <P> keeps its ACL and is left as it is`
+    （什么都没改名，标记保留；重跑结果相同，直到 P 被处理）；P 的 ACL 在读取期间变了（R15-3）→ `not completed: local IO failure:
+    the access ACL of <P> changed while it was read; nothing was renamed`（重跑即可）；Linux 上临时文件已不是普通文件（R14-1）→
+    `not completed: local IO failure: the temp file <T> is <a symbolic link | a FIFO | a socket | a device | a directory | a special
+    file>, not a regular file; nothing was renamed`，或它还有别的名字（R15-1）→ `… the temp file <T> has <n> links, not 1 (another
+    name of the same file exists); nothing was renamed`（两者都保留临时文件与标记，它指向或共用的文件都不动）。R15-5：Linux 上这些
+    拒绝之前 T 已收紧为 0600（T 本身不是只有一个名字的普通文件时除外）。同一临时文件同时被两次 maintenance 处理时（R15-2），后者
+    等前者的锁，之后看到它已改名，按 `AlreadyInPlace` 收尾
 - pretty 输出：`Publish maintenance done: no pending local renames left.`，或 `Publish maintenance done: <n> pending local rename(s)
   left:` 之后每条一行 `  record <id> <P> (<reason>): <说明>`，`report_missing` 另有一行 `    hint: rss-ai-news rebuild-report
   --publish-id <id> --output <P>`；没有 `local_path` 的记录 `<P>` 显示为 `(no local_path)`。JSON：`summary.pending_renames_left[]`
@@ -186,13 +190,18 @@ migration 0011 从 v0.10.4 遗留数据隔离的记录（"legacy"，没有记录
 - `--output <PATH>`：写入文件；省略时 pretty 模式 stdout 只输出 Markdown 正文，JSON 模式放入 `summary.markdown`
   - 原子、持久地写入（R11-5，与发布写本地报告同一套步骤）：在同一目录建新的临时文件（`create_new`，Unix 上 0600）、写入并 fsync，
     再设最终权限（被替换文件的权限，否则该目录默认的创建权限）。Linux 上这一步经临时文件的一个描述符、按固定顺序完成（R13-1 /
-    R14-1）：先把临时文件设为 0600（`cannot make the temp file <T> private (mode 600): <errno>; its permissions are not confirmed and
-    nothing was renamed`）；替换时再处理被替换文件的 POSIX 访问 ACL（`system.posix_acl_access`）：`<PATH>` 有 ACL 时只在其属主与
+    R14-1 / R15）：临时文件必须是只有一个名字的普通文件，取它的 `flock` 并持有到改名之后，先把它设为 0600（`cannot make the temp
+    file <T> private (mode 600): <errno>; its permissions are not confirmed and nothing was renamed`），之后才看 `<PATH>`；`<PATH>` 在
+    此期间变成符号链接时拒绝（`invalid path: the report path <PATH> is a symbolic link; replace or remove it by hand`）；替换时再处理
+    被替换文件的 POSIX 访问 ACL（`system.posix_acl_access`，读两次，不一致即拒绝：`the access ACL of <PATH> changed while it was
+    read; nothing was renamed`）：`<PATH>` 有 ACL 时只在其属主与
     属组都与临时文件相同时复制，否则拒绝、不替换（exit 1），`<PATH>` 保持原样并保留 ACL：`publish: local IO failure: cannot keep
     the access ACL of <PATH>: owner <uid> ≠ <临时文件 uid>, group <gid> ≠ <临时文件 gid>; <PATH> keeps its ACL and is left as it is`
     （只列出不符的一项或两项）；复制是最后一次权限修改，之后不再 chmod（`<PATH>` 的 setuid / setgid / sticky 位不带过来）；`<PATH>`
     没有 ACL 时移除临时文件从目录默认 ACL 继承的访问 ACL，再设 `<PATH>` 的权限位；其它失败同样不替换，`cannot read the access ACL
-    of <PATH>: <errno>`、`cannot copy the access ACL of <PATH>: <errno>`、`cannot read the owner of <PATH>: <errno>`、`cannot remove
+    of <PATH>: <errno>`、`cannot copy the access ACL of <PATH>: <errno>; the temp file was made private again (mode 600)`（或 `…; the
+    temp file could not be made private again (<errno>): its permissions are not confirmed`）、`cannot read the owner of <PATH>:
+    <errno>`、`cannot remove
     the access ACL the temp file <T> inherited (it replaces <PATH>, which has none): <errno>` 或 `cannot set the mode <八进制> on the
     temp file <T>: <errno>`；macOS 等其它 Unix 按路径 chmod、不处理 ACL，见 ADR 0012 残留），改名覆盖 `<PATH>`，再 fsync 目录（目录
     fsync 只在 Unix 上；原生 Windows 上持久性只及于文件数据）。失败时**尽力**删除临时文件：删除本身失败时只记一条 warning 日志

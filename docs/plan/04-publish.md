@@ -217,10 +217,17 @@ uid> | group <gid> ≠ <写入者 gid>，以 ", " 连接>; <P> keeps its ACL and
 的临时文件仍为 0600、标记保留；新报告（没有 P）不变。只有权限位的 P 替换后属主与属组是写入者的（ADR 0012 残留）。
 **R14-1 的顺序**（第 9 轮 K-a … K-e，ADR 0012 §3）：Linux 上这一步经临时文件 T 的一个描述符完成。T 先按 `lstat` 与描述符上的
 `fstat` 核对为普通文件（`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` 打开），否则拒绝：`the temp file <T> is <a symbolic link | a FIFO | …>,
-not a regular file; it is left as it is and nothing was renamed`；然后先 `fchmod(0600)`；P 有 ACL 时 `fsetxattr` 是最后一次权限修改
+not a regular file; nothing was renamed`；然后先 `fchmod(0600)`；P 有 ACL 时 `fsetxattr` 是最后一次权限修改
 （之后不 chmod，P 的特殊权限位不带过来）；P 没有 ACL 而是链接时不移除继承的 ACL、设链接目标的权限（同 489cf90）；是普通文件时
 `fremovexattr` 再 `fchmod`；`ENOTSUP` 时只 `fchmod`。收紧成功之后的任何拒绝或 ACL 失败，T 都是 0600；T 不是普通文件、打开失败
 或收紧本身失败时 T 保持原样。其它 Unix 仍按路径 chmod。
+**R15**（第 10 轮，L1 / L2；ADR 0012 §3，含"支持的威胁模型"）：发布在所有平台上拒绝替换 P 处的末级符号链接——暂存时（不提交，
+记录以 `invalid_path` 失败）与提交时（P 之后才变成链接，保留标记）都是 `the report path <P> is a symbolic link; replace or remove it
+by hand`，上面"链接 P 不移除继承的 ACL"一项不再适用；Linux 上 T 的描述符在 `fstat` 之后要求 `st_nlink == 1`（否则 `the temp file <T>
+has <n> links, not 1 (…); nothing was renamed`），再取 `flock(LOCK_EX)` 并持有到改名之后，取得锁后 T 的路径必须仍指向同一 inode，
+否则什么都不动、按临时文件已不在处理（P 是提交的内容即 `AlreadyInPlace`）；T 收紧之后才看 P、做默认权限探测；P 的 ACL 读两次，
+不一致即拒绝（`the access ACL of <P> changed while it was read; nothing was renamed`）；`fsetxattr` 失败后尽力再收紧 T 并在消息里
+说明。去掉属主读位的 umask 与管理员的并发修改在支持模型之外（残留）。
 **Windows 限制**：临时文件继承目录 ACL，`set_permissions` 只能复制只读位，被替换文件的显式 DACL 不会保留，
 写入期间临时文件的可读范围也由目录 ACL 决定；需要时应收紧输出目录本身的 ACL。
 
