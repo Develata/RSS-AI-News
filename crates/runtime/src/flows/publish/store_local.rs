@@ -502,8 +502,8 @@ impl PublishFlow {
                         Some(publish_record_id),
                         &format!(
                             "report recorded but not yet in place at {local_path}: {}; later \
-                             maintenance runs retry it, and while the cause of a refusal remains \
-                             the mark stays",
+                             maintenance runs retry it; while the cause of a refusal remains the \
+                             mark stays, unless a newer commit of the same path supersedes it",
                             error.display_user()
                         ),
                         Some(json!({

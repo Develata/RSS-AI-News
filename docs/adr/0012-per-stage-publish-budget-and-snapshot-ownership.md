@@ -19,7 +19,9 @@
   的范围）、I4（第 8 轮为收尾审查）；2026-11-27 R13：J1（Linux 上替换时只在 P 按 `lstat` 是普通文件、属主与属组都与写入者相同
   时复制访问 ACL，否则拒绝、P 保持原样；P 没有 ACL 时移除临时文件继承的访问 ACL；所有可能失败的 ACL 操作都在临时文件仍为 0600 时
   进行）、J2（回滚在 R11-1 的目录不一致与暂存目录解析不出时停止：不改指链接、不重建、不清标记；G2 收回到 `report_missing`，撤回
-  I2 对目录情形的扩大））
+  I2 对目录情形的扩大）；2026-11-27 R15：L1（R15 修第 10 轮的 (1)(2)(3)(5)：发布一律拒绝替换 P 处的末级符号链接；P 的 ACL
+  读两次、不一致即拒绝；`st_nlink != 1` 的临时文件在任何权限写入之前拒绝；同一临时文件的提交以 `flock` 串行，取得锁后复核路径
+  仍指向该 inode；(4) umask 列为残留）、L2（第 11 轮为收尾审查，ADR 写明支持的威胁模型，见 §3"支持的威胁模型"））
 - 来源：RSS-AI-News 审计报告 2026-11-21（main `f420d95`），§2 P1 第 5、6、7 项与 §2 表格"多报告重试会重复建 commit"；
   Codex 盲审与对抗核查均判 BLOCKER / SHOULD_FIX，复核后机制全部成立
 
@@ -447,7 +449,8 @@ none): …`。拒绝与失败都发生在 chmod 之前：分步发布保留的�
 再遇到同样的拒绝，直到运维处理 P（runbook 由实现者 B 维护）；`rebuild-report --output`（exit 1）与不分步的本地写入删除临时文件。新报告（没有 P）不变：
 目录默认的创建权限，并继承默认 ACL。测试只在 Linux 上编译运行；改属主、属组的用例需要 root，否则跳过：
 `a_report_whose_group_differs_is_not_replaced`、`a_report_whose_owner_differs_is_not_replaced`、
-`a_link_to_a_report_with_an_acl_is_not_replaced`、`a_link_to_a_report_without_an_acl_is_replaced_with_its_mode`、
+`a_link_to_a_report_with_an_acl_is_not_replaced`、`a_link_to_a_report_without_an_acl_is_not_replaced`（R15-4 起两者都是末级链接的
+拒绝）、
 `a_report_without_an_acl_does_not_inherit_one`、`a_refused_commit_keeps_the_staged_temp_private`、
 `a_size_that_keeps_changing_keeps_the_last_errno`；经 runtime 的真实暂存路径：`a_refused_acl_copy_keeps_the_mark_and_the_temp_private`。
 R14-1 取代了上面按路径的调用与顺序（第 9 轮的五项 BLOCKER 都出自这两点），J1 的判定不变，见下。
@@ -476,11 +479,43 @@ K-e：ACL 装上之后 chmod 失败（例如系统调用过滤返回 `EPERM`）�
 …`、`cannot read the owner of the temp file <T>: …`；其余消息同 R13-1。所以收紧成功之后的任何拒绝或 ACL 失败，T 都是 0600；T 不是普通文件、打开或 `fstat`
 失败、收紧本身失败时，T 保持原样（权限未确认）；只有 ACL 已装上（或权限已设好）之后改名本身失败，T 才带着 P 的权限留下。
 重用的 T（P 是没有 ACL 的链接时）保留它已有的访问 ACL：可能是继承的默认 ACL，也可能是上一次尝试装上的 ACL。其它 Unix 仍按路径 chmod（不变）。测试（Linux，改属主、属组与切换用户
-读取的需 root）：`a_link_to_a_report_without_an_acl_keeps_the_inherited_acl`（K-a，以文件属组里的另一个 uid 实际读取）、
+读取的需 root）：`a_link_to_a_report_without_an_acl_keeps_the_inherited_acl`（K-a，以文件属组里的另一个 uid 实际读取；R15-4 之后
+链接 P 一律被拒，该用例与它保留继承 ACL 的分支一并删除）、
 `a_temp_that_is_not_a_regular_file_is_refused`（K-b：链接与 FIFO）、`a_reused_temp_is_made_private_before_a_refusal`（K-c，同一 T 两次
 提交：第一次 P 处是目录、改名失败，T 留在默认创建权限 `0640`、继承的具名项有效；第二次被拒）、`an_installed_acl_is_the_last_permission_change`（K-d / K-e：同一 inode 上的过时权限位无法确定性地构造；
 以 P 的 setgid 位观察"装 ACL 之后没有 chmod"——只有 chmod 会带上它），runtime 经 maintenance：
 `a_temp_replaced_by_a_link_keeps_its_mark_and_the_link_target`。
+R15（L1，第 10 轮代码审查的四项与 dry run 的五项 BLOCKER，去重后五项，其中 (4) 按 L1 列为残留）：
+- R15-4，(1)：P 是指向无 ACL 的 Q 的链接时，R14-1 保留临时文件 T 继承（或上一次尝试装上）的具名项，再按 Q 的权限位打开掩码，
+  具名读者因此多出来。现在发布在**所有平台**上一律拒绝替换末级符号链接：暂存时（`stage`，任何东西写入或提交之前）
+  `invalid path: the report path <P> is a symbolic link; replace or remove it by hand`，记录以 `invalid_path` 失败、不提交；暂存之后
+  P 才变成链接时，提交（`commit_temp`）以同一条消息拒绝、保留标记。R14-1 里"链接 P、没有 ACL、不移除"的分支与 J1 拒绝里
+  `it is a symbolic link` 一项随之删除。路径途中的目录链接照旧（`resolve_dir_under_root`；I2 / J2 不变）。
+- R15-3，(2)：P 的 ACL 读两次（A1、`lstat(P)`、A2），两次的有无或字节不同即拒绝：`local IO failure: the access ACL of <P> changed
+  while it was read; nothing was renamed`，标记保留、下次重试。（"无 ACL"与随后读到的权限位来自两个时刻时，组权限位可能其实是另一
+  份 ACL 的掩码。）
+- R15-1，(3)：T 在描述符 `fstat` 之后、任何权限写入与加锁之前，`st_nlink` 必须是 1；否则 `local IO failure: the temp file <T> has
+  <n> links, not 1 (another name of the same file exists); nothing was renamed`。此前对另一份报告 Q 的硬链接 T 会先被 `fchmod(0600)`，
+  拒绝时 Q 已失去读者。
+- R15-2，(5)：两个 maintenance 选中同一标记时，后者的描述符可能在前者改名之后收紧已经就位的 P（`0600`、标记已清）。现在 T 的描述符
+  取 `flock(LOCK_EX)`（阻塞），一直持有到改名之后；取得锁后 `lstat(T)` 的设备号与 inode 必须等于描述符的 `fstat`，否则（T 已不在或
+  是另一个 inode）什么权限都不动，按临时文件已不在处理（`in_place_or_missing`：P 是提交的内容 → `AlreadyInPlace`，否则 `Missing`）。
+  不分步的写入与 `rebuild-report` 的 T 只有自己用，锁无竞争；自己的 T 不见时报 `the temp file <T> disappeared before its rename;
+  nothing was renamed`。加锁失败：`cannot lock the temp file <T>: <errno>; nothing was renamed`。
+- R15-5（第 10 轮的 PARTIAL）：Linux 上 `commit_temp` 先打开、核对、加锁并收紧 T，**之后**才看 P（`lstat`）与做默认权限探测，所以
+  这些步骤失败时 T 已是 0600。`fsetxattr` 报错之后尽力再 `fchmod(0600)`（ext4 可能在报错前已改了 T 的模式），消息写明是否做到：
+  `cannot copy the access ACL of <P>: <errno>; the temp file was made private again (mode 600)` 或 `…; the temp file could not be made
+  private again (<errno>): its permissions are not confirmed`。T 不是普通文件的拒绝只说 `nothing was renamed`（T 的去向由调用方
+  决定：分步发布保留它，`rebuild-report` 尽力删除）：`the temp file <T> is <a symbolic link | …>, not a regular file; nothing was
+  renamed`。改名待完成的警告改为 `…; later maintenance runs retry it; while the cause of a refusal remains the mark stays, unless a
+  newer commit of the same path supersedes it`。
+
+测试（Linux 容器内以 root 运行，均在 b94d676 失败；两项竞态与 ACL 变化用 `cfg(test)` 的暂停点得到确定的交错）：
+`a_report_path_that_is_a_link_is_refused_at_the_stage`、`a_report_path_that_became_a_link_is_refused_at_the_commit`（所有 Unix）、
+`a_link_to_a_report_without_an_acl_is_not_replaced`、`a_temp_with_another_link_is_refused`、
+`a_commit_that_loses_the_race_leaves_the_report_alone`、`a_commit_waits_for_another_commit_of_the_same_temp`、
+`an_acl_that_changes_while_it_is_read_is_refused`、`a_failed_acl_copy_makes_the_temp_private_again`；runtime：
+`a_report_path_that_is_a_link_is_refused_before_the_commit`、`a_temp_replaced_by_a_link_keeps_its_mark_and_the_link_target`（新消息）。
 J2（2026-11-27，仅文档；回滚 runbook 由实现者 B 维护）：撤回 I2 对目录情形的扩大，G2 的手工出口收回到 `report_missing`。R11-1 的
 "now resolves to the directory …"与"the directory <暂存目录> the report of <P> was staged in cannot be resolved"在回滚第 3 步都是
 停止：不改指链接、不重建、不清标记，回滚等人工处理。"the directory <P 所在目录> of the report path <P> cannot be resolved"按消息里的
@@ -543,16 +578,26 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
 需运维处理（恢复凭据 / 分支，或按 §Consequences 的人工核对步骤）。比对之前的永久错误不在此列：目标漂移（`remote_target_mismatch`）
 与永久的渲染错误仍直接 `failed`（C 非空时为 failed-unknown：永久渲染错误的行由 settle 查找、运维判定，目标漂移的行属于上文
 "settle 够不到的行"）。
-**残留（2026-11-25，R9 之后仍未处理；2026-11-26 R10、R11、R12 与 2026-11-27 R13、R14 增补，每条待 Develata 的 D3 签认；D3：本版本引入的问题与承诺修复而未修复的问题
+#### 支持的威胁模型（L2，2026-11-27）
+
+本地报告写入（发布的本地存储、maintenance 的改名、`rebuild-report --output`）按下面的模型保证；需要模型之外条件的发现记为残留，
+不算 BLOCKER（第 11 轮起只有 R15 引入、且在模型之内的 BLOCKER 才阻断）：
+- 没有恶意的本地用户对输出树有写权限（有写权限的人本来就能替换报告）；
+- 没有管理员在发布进行的同时修改 P 的 ACL 或权限位（R15-3 只能发现两次 ACL 读取之间的变化）；
+- 进程的 umask 保留属主的读、写位。
+
+在此之内，同一临时文件的并发提交由 `flock` 串行（只约束同样取锁的本服务进程）；途中目录被换成越界链接等检查—使用竞态按
+plan/04 §4.1 的"已接受风险"处理。
+
+**残留（2026-11-25，R9 之后仍未处理；2026-11-26 R10、R11、R12 与 2026-11-27 R13、R14、R15 增补，每条待 Develata 的 D3 签认；D3：本版本引入的问题与承诺修复而未修复的问题
 之外，v0.10.4 既有的问题一并列于此）**：
-- **替换末级链接会丢掉目标所在目录的访问限制**（PRE_EXISTING，自 B6 起改名替换即如此，待 Develata 的 D3 签认）：P 是指向 Q 的链接
-  时，替换把 P 处的链接换成普通文件，Q 不变；读者经 P 读取时原本还要搜索 Q 所在的各级目录，新文件不再受这些目录的限制。R14-1 对
-  没有 ACL 的链接保留临时文件继承的默认 ACL、设 Q 的权限位（K-a），P 的目录没有默认 ACL 时只剩 Q 的权限位。
-- **发布会替换 P 处稳定存在的 FIFO 或其它特殊文件**（PRE_EXISTING，待 Develata 的 D3 签认）：`existing_permissions` 对不是普通文件
-  的 P 返回 `None`，发布按新报告处理（默认创建权限），改名覆盖 P 处的 FIFO、socket 或设备节点（`rebuild-report --output` 拒绝它们，
-  R11-5）。
-- **链接目标所在文件系统不支持 ACL、P 的目录有默认 ACL 时可能放宽**（PRE_EXISTING，待 Develata 的 D3 签认）：读 Q 的 ACL 得
-  `ENOTSUP`，临时文件保留从 P 的目录继承的默认 ACL，最后的 `fchmod` 按 Q 的权限位设掩码，可能放开其中的具名项。
+- **去掉属主读位的 umask**（R15 / L1 第 10 轮 (4)，L2 支持模型之外，待 Develata 的 D3 签认）：umask 去掉属主的读位（例如 `0477`）时，
+  T 以 `0200` 创建；写入用创建时的描述符完成，但 Linux 上提交以 `O_RDONLY` 重新打开 T，非 root 进程得 `EACCES`，提交（与之后每次
+  maintenance）一直失败，标记保留。
+- **管理员与发布并发修改 P 的 ACL 或权限**（R15，L2 支持模型之外，待 Develata 的 D3 签认）：R15-3 只比较 P 的两次 ACL 读取；两次
+  读取之外（之后到安装之前，或只改权限位）的修改不会被发现，替换可能用上过时的结果。
+- **发布会替换 P 处稳定存在的 FIFO 或其它特殊文件**（PRE_EXISTING，待 Develata 的 D3 签认）：P 处（按 `lstat`）既不是普通文件也不是
+  链接时，发布按新报告处理（默认创建权限），改名覆盖 P 处的 FIFO、socket 或设备节点（`rebuild-report --output` 拒绝它们，R11-5）。
 - **ACL 分支不带特殊权限位**（R14，待 Develata 的 D3 签认）：P 有 ACL 而被复制时，ACL 的安装是对临时文件的最后一次权限修改，不再
   chmod，P 的 setuid / setgid / sticky 位不带到新文件上（K-d / K-e 的代价）。
 - **只有权限位的 P 换了属主或属组**（R13，取代 R11 的"`0640` 的读者"，待 Develata 的 D3 签认）：P 没有扩展 ACL 时，替换复制权限位，
@@ -578,9 +623,9 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
   测试失败时另起线程以读方式打开 FIFO，没有写入者时该线程一直阻塞（只影响测试进程，进程退出时结束）。
 - **Windows 上 `rebuild-report` 不 fsync 目录**（R12，待 Develata 的 D3 签认）：目录 fsync 只在 Unix 上；原生 Windows 上持久性只及于
   文件数据。
-- **临时文件路径上是特殊文件**（R11，PRE_EXISTING_R9 或更早，待 Develata 的 D3 签认；R14-1 更新）：Linux 上 `commit_temp` 现在要求
-  临时文件是普通文件（`lstat` 与描述符上的 `fstat`），否则拒绝、保留标记；其它 Unix 仍只凭 `symlink_metadata` 就设权限并改名（chmod
-  跟随链接）。临时文件已不在时，P 处若是设备节点，以 `O_NONBLOCK` 打开它在核对描述符类型之前就可能有副作用（不变）。
+- **临时文件路径上是特殊文件**（R11，PRE_EXISTING_R9 或更早，待 Develata 的 D3 签认；R14-1、R15 更新）：Linux 上 `commit_temp` 现在
+  要求临时文件是只有一个名字的普通文件（`lstat` 与描述符上的 `fstat`、`st_nlink == 1`），否则拒绝、保留标记；其它 Unix 仍只凭
+  `symlink_metadata` 就设权限并改名（chmod 跟随链接、不看链接数），也不加锁。临时文件已不在时，P 处若是设备节点，以 `O_NONBLOCK` 打开它在核对描述符类型之前就可能有副作用（不变）。
 - **lease 的起点**（R11，PRE_EXISTING_R9 或更早，待 Develata 的 D3 签认）：两种方言的提交时刻都在晋升文章之前取样；行锁等待超过一个
   lease 时，一次新鲜的提交可能已经越过 maintenance 的截止时刻。回滚在停写之后等满一个 lease，仍然成立。
 - **未发送的本地副本**（R11，PRE_EXISTING_R9 或更早，待 Develata 的 D3 签认）：没有发送候选的 `stored_local` 记录不在导出之列；回滚

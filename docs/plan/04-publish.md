@@ -208,7 +208,7 @@ path_template = "zh-news/{category_key}/{YYYY}/{YYYYMMDD}.md"  # 覆盖全局；
 从不含报告内容。store_local 的分步写入（下文 B2 / R8 D2）同样以 0600 创建临时文件，但**直到记录提交之后、改名之前**才设最终权限
 （R9 Q9）；其临时文件名另带报告内容的 git blob id（`.rss-ai-news.<blob>.<pid>.<纳秒>.<计数>.tmp`，R9 Q5），临时文件不见时据此判断
 目标路径上是否就是提交的内容；写入后 fsync 临时文件、其目录与为它新建的每一级目录，任何失败都返回错误、不提交（R9 Q5）。
-**Linux 上替换时的访问 ACL**（2026-11-27 R13-1，J1；ADR 0012 §3）：设最终权限之前、临时文件仍为 0600 时处理。P（跟随链接）有
+**Linux 上替换时的访问 ACL**（2026-11-27 R13-1，J1；ADR 0012 §3）：设最终权限之前、临时文件仍为 0600 时处理。P（R15-4 起不会是链接）有
 `system.posix_acl_access` 时，只在 P 按 `lstat` 是普通文件、属主与属组都与临时文件（写入者）相同时把它装到临时文件上；否则拒绝、
 不改名，P 保持原样并保留 ACL：`local IO failure: cannot keep the access ACL of <P>: <it is a symbolic link | owner <uid> ≠ <写入者
 uid> | group <gid> ≠ <写入者 gid>，以 ", " 连接>; <P> keeps its ACL and is left as it is`。P 没有 ACL（`ENODATA`，也可能是对调用者
@@ -217,10 +217,17 @@ uid> | group <gid> ≠ <写入者 gid>，以 ", " 连接>; <P> keeps its ACL and
 的临时文件仍为 0600、标记保留；新报告（没有 P）不变。只有权限位的 P 替换后属主与属组是写入者的（ADR 0012 残留）。
 **R14-1 的顺序**（第 9 轮 K-a … K-e，ADR 0012 §3）：Linux 上这一步经临时文件 T 的一个描述符完成。T 先按 `lstat` 与描述符上的
 `fstat` 核对为普通文件（`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` 打开），否则拒绝：`the temp file <T> is <a symbolic link | a FIFO | …>,
-not a regular file; it is left as it is and nothing was renamed`；然后先 `fchmod(0600)`；P 有 ACL 时 `fsetxattr` 是最后一次权限修改
+not a regular file; nothing was renamed`；然后先 `fchmod(0600)`；P 有 ACL 时 `fsetxattr` 是最后一次权限修改
 （之后不 chmod，P 的特殊权限位不带过来）；P 没有 ACL 而是链接时不移除继承的 ACL、设链接目标的权限（同 489cf90）；是普通文件时
 `fremovexattr` 再 `fchmod`；`ENOTSUP` 时只 `fchmod`。收紧成功之后的任何拒绝或 ACL 失败，T 都是 0600；T 不是普通文件、打开失败
 或收紧本身失败时 T 保持原样。其它 Unix 仍按路径 chmod。
+**R15**（第 10 轮，L1 / L2；ADR 0012 §3，含"支持的威胁模型"）：发布在所有平台上拒绝替换 P 处的末级符号链接——暂存时（不提交，
+记录以 `invalid_path` 失败）与提交时（P 之后才变成链接，保留标记）都是 `the report path <P> is a symbolic link; replace or remove it
+by hand`，上面"链接 P 不移除继承的 ACL"一项不再适用；Linux 上 T 的描述符在 `fstat` 之后要求 `st_nlink == 1`（否则 `the temp file <T>
+has <n> links, not 1 (…); nothing was renamed`），再取 `flock(LOCK_EX)` 并持有到改名之后，取得锁后 T 的路径必须仍指向同一 inode，
+否则什么都不动、按临时文件已不在处理（P 是提交的内容即 `AlreadyInPlace`）；T 收紧之后才看 P、做默认权限探测；P 的 ACL 读两次，
+不一致即拒绝（`the access ACL of <P> changed while it was read; nothing was renamed`）；`fsetxattr` 失败后尽力再收紧 T 并在消息里
+说明。去掉属主读位的 umask 与管理员的并发修改在支持模型之外（残留）。
 **Windows 限制**：临时文件继承目录 ACL，`set_permissions` 只能复制只读位，被替换文件的显式 DACL 不会保留，
 写入期间临时文件的可读范围也由目录 ACL 决定；需要时应收紧输出目录本身的 ACL。
 
@@ -230,7 +237,8 @@ not a regular file; it is left as it is and nothing was renamed`；然后先 `fc
 （容器卷 / 服务用户目录），威胁模型里没有在其中并发写入的不可信进程。运维要求：不要把输出目录与不可信写者共享。
 后续可选实现：持有已验证目录的句柄，以相对句柄的 `openat` / `renameat` 逐级完成解析、创建与替换（需引入平台相关依赖，
 另行评估）。路径逐级在输出根（canonical）之下解析：既有符号链接仅在其 canonical 目标仍位于
-输出根内时才跟随；越界的父目录链接或目标链接 → `PublishError::InvalidPath`，根外不创建任何目录或文件。
+输出根内时才跟随；越界的父目录链接 → `PublishError::InvalidPath`，根外不创建任何目录或文件。报告路径本身（末级）是符号链接时，
+不论是否越界，一律 `InvalidPath`（R15-4，暂存与提交时都检查）。
 
 ### 4.1.1 跨分类碰撞检测
 
