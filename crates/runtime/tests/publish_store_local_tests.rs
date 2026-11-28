@@ -1173,13 +1173,68 @@ async fn a_temp_replaced_by_a_link_keeps_its_mark_and_the_link_target() {
     .unwrap();
     assert_eq!(messages.len(), 1, "{messages:?}");
     assert!(
-        messages[0].contains("is a symbolic link"),
+        messages[0].contains("is a symbolic link, not a regular file; nothing was renamed"),
         "{}",
         messages[0]
     );
     assert!(
-        messages[0].contains("later maintenance runs retry it"),
+        messages[0].contains(
+            "later maintenance runs retry it; while the cause of a refusal remains the mark \
+             stays, unless a newer commit of the same path supersedes it"
+        ),
         "{}",
         messages[0]
     );
+}
+
+/// R15-4 (L1 item 1, round 10 BLOCKER 1): the report path P is a final
+/// symbolic link (to Q). The store is refused at the stage, before anything
+/// is committed: the record is not stored (no pending rename, no commit
+/// time), its articles are not promoted, P stays the link and Q unchanged.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_report_path_that_is_a_link_is_refused_before_the_commit() {
+    let (_dir, pool) = make_test_pool().await;
+    let rendered_at = fixed_time();
+    let id = seed_rendered_publish_record(&pool, None, rendered_at).await;
+    let output_dir = tempfile::tempdir().unwrap();
+    let mut opts = store_opts(rendered_at);
+    opts.path_template = Some("{category_key}/latest.md".to_string());
+    let dir = output_dir.path().join("ai");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("q.md"), "another report").unwrap();
+    std::os::unix::fs::symlink("q.md", dir.join("latest.md")).unwrap();
+    let flow = flow(
+        pool.clone(),
+        Arc::new(LocalFsTarget::new(output_dir.path().to_path_buf())),
+    );
+
+    let stored = flow.store_local_record(id, opts).await;
+
+    assert_eq!(
+        stored.status,
+        PublishStoreLocalStatus::Failed {
+            error_kind: "invalid_path".to_string()
+        }
+    );
+    assert_eq!(pending_rename(&pool, id).await, None);
+    let stored_at: Option<String> =
+        sqlx::query_scalar("SELECT local_stored_at FROM publish_records WHERE id = ?")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored_at, None, "nothing committed");
+    assert_referenced_articles_state(&pool, id, "ready_for_publish").await;
+    assert!(
+        std::fs::symlink_metadata(dir.join("latest.md"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("q.md")).unwrap(),
+        "another report"
+    );
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no temp file");
 }
