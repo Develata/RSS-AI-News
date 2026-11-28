@@ -525,7 +525,12 @@ R16（第 11 轮，M1–M4；M2：代码只有 R16-1、R16-2，其余列为残�
   现在以 `O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` 打开（不带 `O_TRUNC`、`O_APPEND`、`O_CREAT`；描述符不读写内容）；**只在**
   `EACCES` 时（属主没有写权限的旧 T，例如改名失败后留下 P 的 `0444`）改以 `O_RDONLY` 打开，本地文件系统上照常加锁与提交。加锁之前
   从不修改 T 的权限（否则重新打开第 10 轮的 (5)）。分步提交、不分步的发布与 `rebuild-report --output` 都经同一函数；其余步骤不变。
-  NFS 上的实测：〔待实现者 B 的 DR-R16-4 结果〕。
+  NFS 上的实测（DR-R16-4，实施者 B）：内核 nfsd 在 privileged 容器里导出一个 ext4 卷，只开 NFSv4；客户端是 Docker 的 nfs 卷
+  （`vers=4.2`、`local_lock=none`，锁由服务器管），scheduler 镜像以 uid 10001 运行，SQLite 在本地盘。8666289 的镜像上，单进程的分步
+  提交与两个并发的 maintenance 都停在 `cannot lock the temp file <T>: Bad file descriptor (os error 9); nothing was renamed`，标记
+  保留（strace：`O_RDONLY` 打开之后 `flock(LOCK_EX) = -1 EBADF`）。R16 的镜像上两者都通过：两个进程都以 `O_RDWR` 打开 T，后到者的
+  `LOCK_EX` 阻塞约 1 秒、在前者改名之后才返回，只改名一次；P 是提交的字节、`0644`，标记只清了一次（触发器计数 1），两者 exit 0。
+  `0444` 的旧 T 回退只读打开，得 `EBADF`、标记保留；按运维手册在写者停下时 `chmod u+w` 之后再跑 maintenance，改名完成。
 - R16-2：`a_commit_waits_for_another_commit_of_the_same_temp` 在 A 停在改名之前时另开一个描述符，`flock(LOCK_EX | LOCK_NB)` 必须得
   `EWOULDBLOCK`，然后才放行 A；"去掉锁"的变异由此确定地失败（不再依赖等待时长）。
 
