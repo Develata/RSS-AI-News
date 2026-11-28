@@ -677,9 +677,10 @@ fn named(message: String, error: &std::io::Error) -> PublishError {
 /// at P at all (R15-5: a failure later leaves T private):
 /// 1. T must be a regular file: checked by `lstat` before it is opened (a
 ///    device found there is not opened; one swapped in between the `lstat`
-///    and the open still is), then opened with `O_RDONLY | O_NOFOLLOW |
-///    O_NONBLOCK` (and `O_CLOEXEC`, std's default) and checked again on the
-///    descriptor (`fstat`); anything else is refused, naming T.
+///    and the open still is), then opened with `O_RDWR | O_NOFOLLOW |
+///    O_NONBLOCK` (and `O_CLOEXEC`, std's default; R16-1: on `EACCES` only,
+///    `O_RDONLY` instead) and checked again on the descriptor (`fstat`);
+///    anything else is refused, naming T.
 /// 2. R15-1: its inode must have one link (`st_nlink == 1`): a T that is
 ///    also another name of a report Q is refused before any permission
 ///    write, so a refusal never changes Q.
@@ -714,11 +715,24 @@ fn prepare_temp_blocking(temp: &Path) -> Result<Option<PreparedTemp>, PublishErr
             ));
         }
     }
-    let file = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(temp)
-    {
+    let open = |write: bool| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(write)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(temp)
+    };
+    // R16-1 (round 11 N1, M3): read-write, because on NFS an exclusive
+    // flock needs a descriptor open for writing (flock(2)); never
+    // truncated, appended to or created, and nothing is written through it.
+    // A temp file its owner may not write (an old one left with P's mode
+    // after a failed rename) gives `EACCES`, and only then is it opened
+    // read-only: its permissions are not changed before the lock.
+    let opened = match open(true) {
+        Err(error) if error.raw_os_error() == Some(libc::EACCES) => open(false),
+        opened => opened,
+    };
+    let file = match opened {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
@@ -2075,6 +2089,85 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&dest).unwrap(), "old");
         }
 
+        /// `flock(LOCK_EX | LOCK_NB)` on `file`.
+        fn try_lock(file: &std::fs::File) -> io::Result<()> {
+            use std::os::fd::AsRawFd;
+            // SAFETY: the descriptor is open for the duration of the call.
+            match unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } {
+                0 => Ok(()),
+                _ => Err(io::Error::last_os_error()),
+            }
+        }
+
+        /// The access mode (`O_RDONLY`, `O_WRONLY` or `O_RDWR`) `file` was
+        /// opened with.
+        fn access_mode(file: &std::fs::File) -> libc::c_int {
+            use std::os::fd::AsRawFd;
+            // SAFETY: the descriptor is open for the duration of the call.
+            let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+            assert!(flags >= 0, "{}", io::Error::last_os_error());
+            flags & libc::O_ACCMODE
+        }
+
+        /// R16-1 (round 11 N1, M3): the temp file is opened for reading and
+        /// writing (never truncated, appended to or created), so that its
+        /// exclusive `flock` works on NFS too, where flock(2) requires a
+        /// descriptor open for writing.
+        #[tokio::test]
+        async fn a_temp_is_opened_for_reading_and_writing() {
+            let dir = tempfile::tempdir().unwrap();
+            let temp = write_temp(dir.path(), b"new").await.unwrap();
+            assert_eq!(mode_of(&temp), 0o600);
+
+            let prepared = prepare_temp_blocking(&temp).unwrap().unwrap();
+
+            assert_eq!(access_mode(&prepared.file), libc::O_RDWR);
+            assert_eq!(
+                std::fs::read_to_string(&temp).unwrap(),
+                "new",
+                "not truncated"
+            );
+        }
+
+        /// R16-1 (M3): a temp file its owner may not write (an old one left
+        /// with P's `0444` after a failed rename) is opened read-only instead
+        /// (`EACCES` only) and still commits. Needs a uid that is not root:
+        /// root never gets `EACCES` (skipped, with a message).
+        #[tokio::test]
+        async fn a_read_only_temp_is_opened_read_only_and_still_commits() {
+            // SAFETY: geteuid has no preconditions.
+            if unsafe { libc::geteuid() } == 0 {
+                eprintln!("skipped: root never gets EACCES");
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("ai")).unwrap();
+            let dest = dir.path().join("ai/report.md");
+            std::fs::write(&dest, "old").unwrap();
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let target = LocalFsTarget::new(dir.path().to_path_buf());
+            let staged = target
+                .stage_local(&report_at("ai/report.md", "new"))
+                .await
+                .unwrap()
+                .unwrap();
+            let temp = Path::new(&staged.temp_path);
+            std::fs::set_permissions(temp, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+            let renamed = target
+                .commit_staged_local(&staged.temp_path, &staged.local_path)
+                .await;
+
+            assert!(matches!(renamed, Ok(StagedRename::Renamed)), "{renamed:?}");
+            assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
+            assert_eq!(mode_of(&dest), 0o644);
+            let other = write_temp(dir.path(), b"other").await.unwrap();
+            std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o444)).unwrap();
+            let prepared = prepare_temp_blocking(&other).unwrap().unwrap();
+            assert_eq!(access_mode(&prepared.file), libc::O_RDONLY, "the fallback");
+            assert_eq!(mode_of(&other), 0o600, "tightened after the lock");
+        }
+
         /// Starts a commit of `staged` on its own task.
         fn spawn_commit(
             target: &LocalFsTarget,
@@ -2160,6 +2253,14 @@ mod tests {
             let (reached, release) = pause_at("before_rename", Path::new(&staged.temp_path));
             let a = spawn_commit(&target, &staged);
             reached.await.unwrap();
+            // R16-2: A holds T's lock, so another descriptor cannot take it.
+            let probe = std::fs::File::open(&staged.temp_path).unwrap();
+            assert_eq!(
+                try_lock(&probe).map_err(|error| error.raw_os_error()),
+                Err(Some(libc::EWOULDBLOCK)),
+                "A holds an exclusive lock on T"
+            );
+            drop(probe);
 
             let b = spawn_commit(&target, &staged);
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;

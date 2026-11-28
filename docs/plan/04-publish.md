@@ -209,18 +209,23 @@ path_template = "zh-news/{category_key}/{YYYY}/{YYYYMMDD}.md"  # 覆盖全局；
 （R9 Q9）；其临时文件名另带报告内容的 git blob id（`.rss-ai-news.<blob>.<pid>.<纳秒>.<计数>.tmp`，R9 Q5），临时文件不见时据此判断
 目标路径上是否就是提交的内容；写入后 fsync 临时文件、其目录与为它新建的每一级目录，任何失败都返回错误、不提交（R9 Q5）。
 **Linux 上替换时的访问 ACL**（2026-11-27 R13-1，J1；ADR 0012 §3）：设最终权限之前、临时文件仍为 0600 时处理。P（R15-4 起不会是链接）有
-`system.posix_acl_access` 时，只在 P 按 `lstat` 是普通文件、属主与属组都与临时文件（写入者）相同时把它装到临时文件上；否则拒绝、
-不改名，P 保持原样并保留 ACL：`local IO failure: cannot keep the access ACL of <P>: <it is a symbolic link | owner <uid> ≠ <写入者
-uid> | group <gid> ≠ <写入者 gid>，以 ", " 连接>; <P> keeps its ACL and is left as it is`。P 没有 ACL（`ENODATA`，也可能是对调用者
+`system.posix_acl_access` 时，只在 P 的属主与属组都与临时文件 T（描述符的 `fstat`）相同时把它装到 T 上；否则拒绝、不改名，P 保持
+原样并保留 ACL：`local IO failure: cannot keep the access ACL of <P>: <owner <P 的 uid> ≠ <T 的 uid> | group <P 的 gid> ≠ <T 的 gid>，
+以 ", " 连接>; <P> keeps its ACL and is left as it is`。P 没有 ACL（`ENODATA`，也可能是对调用者
 不可见）时移除临时文件从目录默认 ACL 继承的访问 ACL，P 的权限位即全部权限；不支持 ACL（`ENOTSUP`）时不处理。其它失败（读 / 装 /
-移除 ACL、读属主）报错并写明 P 与 errno，`ERANGE` 重试用尽时报最后一次的 `ERANGE`。拒绝与失败都在 chmod 之前，所以分步发布保留
-的临时文件仍为 0600、标记保留；新报告（没有 P）不变。只有权限位的 P 替换后属主与属组是写入者的（ADR 0012 残留）。
+移除 ACL、读属主）报错并写明 P 与 errno，`ERANGE` 重试用尽时报最后一次的 `ERANGE`。拒绝与失败都在最终权限之前，分步发布保留临时
+文件与标记（T 此时的样子按最后完成的一步，见 ADR 0012 §3 R16 的表）；新报告（没有 P）不变。只有权限位的 P 替换后属主与属组是写入者的（ADR 0012 残留）。
 **R14-1 的顺序**（第 9 轮 K-a … K-e，ADR 0012 §3）：Linux 上这一步经临时文件 T 的一个描述符完成。T 先按 `lstat` 与描述符上的
 `fstat` 核对为普通文件（`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` 打开），否则拒绝：`the temp file <T> is <a symbolic link | a FIFO | …>,
 not a regular file; nothing was renamed`；然后先 `fchmod(0600)`；P 有 ACL 时 `fsetxattr` 是最后一次权限修改
 （之后不 chmod，P 的特殊权限位不带过来）；P 没有 ACL 而是链接时不移除继承的 ACL、设链接目标的权限（同 489cf90）；是普通文件时
-`fremovexattr` 再 `fchmod`；`ENOTSUP` 时只 `fchmod`。收紧成功之后的任何拒绝或 ACL 失败，T 都是 0600；T 不是普通文件、打开失败
-或收紧本身失败时 T 保持原样。其它 Unix 仍按路径 chmod。
+`fremovexattr` 再 `fchmod`；`ENOTSUP` 时只 `fchmod`。T 在各步之后的样子按最后完成的一步（ADR 0012 §3 R16 的表：收紧之后、最终权限
+之前的拒绝为 0600，最终 chmod 失败时权限未确认，`fsetxattr` 失败后再次收紧，最终权限装上之后改名失败则带最终权限）；收紧之前的
+拒绝或失败 T 保持原样。其它 Unix 仍按路径 chmod。
+**R16**（第 11 轮，M1–M4）：Linux 上 T 以 `O_RDWR`（不截断、不追加、不创建）打开，NFS 上的排他 `flock` 才可行；只在 `EACCES`
+（属主不能写的旧 T）时改以 `O_RDONLY` 打开，加锁之前从不修改 T 的权限。输出树必须位于 `flock` 对所有发布进程都有效的文件系统：本地
+文件系统、带服务端锁的 NFS，或所有写入者都在同一主机时的 `local_lock=flock`；锁不起作用（`ENOLCK`、`EOPNOTSUPP`）的挂载不受支持，
+发布停在 `cannot lock the temp file <T>: …; nothing was renamed`、保留标记。
 **R15**（第 10 轮，L1 / L2；ADR 0012 §3，含"支持的威胁模型"）：发布在所有平台上拒绝替换 P 处的末级符号链接——暂存时（不提交，
 记录以 `invalid_path` 失败）与提交时（P 之后才变成链接，保留标记）都是 `the report path <P> is a symbolic link; replace or remove it
 by hand`，上面"链接 P 不移除继承的 ACL"一项不再适用；Linux 上 T 的描述符在 `fstat` 之后要求 `st_nlink == 1`（否则 `the temp file <T>
