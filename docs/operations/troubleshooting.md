@@ -496,10 +496,10 @@ WHERE target_kind = 'article' AND target_id = ?;
           一项取 `≠` 右边，没列出的那一项与 P 的相同。其它失败：`cannot read the access ACL of <P>: …`（ACL 的大小一直在变时以 `(os error 34)` 结尾）、
           `cannot copy the access ACL of <P>: <错误>; the temp file was made private again (mode 600)`、`cannot read the owner of <P>:
           …`、`cannot remove the access ACL the temp file <T> inherited (it replaces <P>, which has none): …`、`cannot set the mode
-          <八进制> on the temp file <T>: …`。这几种都是：什么都没改名，P 和它的 ACL 不变，标记保留；它们都发生在 T 收紧为 0600 之后，
-          所以留下的 T 是 0600（R14-1、R15-5）。唯一的例外是复制失败之后再收紧也失败：`cannot copy the access ACL of <P>: <错误>; the
-          temp file could not be made private again (<错误>): its permissions are not confirmed`——这时先查看 T 的权限与 ACL
-          （`ls -ldn -- "<T>"`、`getfacl`），必要时把这一情况写进 handoff。先查看 P：`ls -ldn -- "<P>"`（数字 uid、gid）和
+          <八进制> on the temp file <T>: …`。这几种都是：什么都没改名，P 和它的 ACL 不变，标记保留。T 的权限看最后做完的一步（见下面
+          "不要手工 `mv`"一段，DR-R16-3）：`cannot set the mode …` 是最终 chmod 失败，T 的权限没有确认；复制失败的消息说 T 有没有
+          再次收紧（`the temp file could not be made private again (<错误>): its permissions are not confirmed` 时没有）；其余几种都在
+          设最终权限之前，T 是 0600。权限没有确认时，先查看 T 的权限与 ACL（`ls -ldn -- "<T>"`、`getfacl`），必要时写进 handoff。先查看 P：`ls -ldn -- "<P>"`（数字 uid、gid）和
           `getfacl <P>`。scheduler 镜像里没有 `getfacl` /
           `setfacl`：在宿主上对同一个挂载运行（标准 compose 的 `./output` 就是宿主目录；消息里容器内的 `/app/output/…` 在宿主上是
           `./output/…`），具名卷则用一个装了 `acl` 包的辅助容器挂同一个卷来运行（DR-R14-2）。然后**有意识地**决定怎么办——例如把 P 的
@@ -507,8 +507,8 @@ WHERE target_kind = 'article' AND target_id = ?;
           组），或去掉它的 ACL（`setfacl -b <P>`，这会改变谁能读它）——把决定和理由写进 handoff，再运行 `publish-maintenance`。
           **不要**手工清标记，也不要走 G2 人工出口（DR-R13-2）；
         - P 的访问 ACL 在读取期间变了（Linux，R15-3）：`not completed: local IO failure: the access ACL of <P> changed while it was
-          read; nothing was renamed`。ACL 读了两次，两次不同：有人正在改 P 的 ACL 或权限（与发布并发的修改不在 ADR 0012 支持的模型
-          里，Develata L2）。什么都没改名，P 不变，标记保留，T 是 0600。确认没有人（管理员、别的工具）还在改 P 之后，再运行
+          read; nothing was renamed`。ACL 读了两次，两次不同：有人正在改 P 的 ACL 或权限。ADR 0012 支持的模型（Develata L2、M1）里，
+          发布进行时只有服务账号的进程写输出树，人工改动只在写者都停下时做，也没有管理员与发布并发地改 P 的 ACL 或权限。什么都没改名，P 不变，标记保留，T 是 0600。确认没有人（管理员、别的工具）还在改 P 之后，再运行
           `publish-maintenance`；
         - P 是符号链接（R15-4，Develata L1）：`not completed: invalid path: the report path <P> is a symbolic link; replace or remove it
           by hand`。P 在这条记录暂存之后才变成了链接；发布从不替换最后一级的链接（替换会让链接目标所在目录的访问限制失效）。什么都没
@@ -525,11 +525,22 @@ WHERE target_kind = 'article' AND target_id = ?;
           - `not completed: local IO failure: the temp file <T> has <n> links, not 1 (another name of the same file exists); nothing was
             renamed`（R15-1）：T 还有别的名字（硬链接），那可能是另一份报告；程序不会这样建临时文件。**停下**，交给人：用同一服务里的
             `ls -ldn -- "<T>"` 记下它（第二列是链接数）；不要删除 T 或它的别的名字，不要改它们的权限，**不要**手工清标记，不要重建。
-            按下面的**停下清单**记下（同上，清单里"消息里的目录"取 T 所在的目录，即 P 的目录），等人决定；
+            按下面的**停下清单**记下（同上，清单里"消息里的目录"取 T 所在的目录，即 P 的目录），等人决定。`has 0 links` 不一样
+            （DR-R16-3）：括号里的"另一个名字"不成立，没有别的名字可找——这个进程打开 T 之后，另一个服务进程把 T 删掉了（例如同一路径
+            更新的提交丢弃旧临时文件）。不用停下：重新运行 `publish-maintenance`，按它新的结果处理；
           - `cannot read the temp file <T>: …`（`lstat`）、`cannot open the temp file <T>: …`、`cannot read the owner of the temp file
-            <T>: …`（`fstat`）、`cannot lock the temp file <T>: <错误>; nothing was renamed`（R15-2）、`cannot make the temp file <T>
-            private (mode 600): <错误>; its permissions are not confirmed and nothing was renamed`：按括号里的操作系统错误排除原因（例如 T 的属主不是 scheduler 时 `Operation not permitted`），再运行
+            <T>: …`（`fstat`）、`cannot make the temp file <T> private (mode 600): <错误>; its permissions are not confirmed and nothing
+            was renamed`：按括号里的操作系统错误排除原因（例如 T 的属主不是 scheduler 时 `Operation not permitted`），再运行
             `publish-maintenance`；排除之前先确认 T 当前的权限（`ls -ldn -- "<T>"`，ACL 见上面一条的工具），必要时把这一情况写进 handoff；
+          - `cannot lock the temp file <T>: <错误>; nothing was renamed`（R15-2），按 `<错误>`（DR-R16-3，Develata M3）：
+            - `Bad file descriptor (os error 9)`，输出目录在 NFS 上：T 的属主没有写权限——一般是之前一次改名失败留下的只读 T（NFS 上的
+              排他锁要求可写打开，R16-1）。写者都停下之后：用 `ls -ldn -- "<T>"` 确认它是普通文件、链接数 1、属主是服务的 uid（10001）；
+              加上属主的写权限：`docker compose -f docker-compose.scheduler.yml run --rm --no-deps --entrypoint /bin/chmod
+              rss-ai-news-scheduler u+w -- "<T>"`；再运行 `publish-maintenance`；
+            - `No locks available (os error 37)`（`ENOLCK`）或 `Operation not supported (os error 95)`（`EOPNOTSUPP`）：这个挂载不能
+              加锁，不受支持（见 [docker-and-scheduler.md 的挂载约定](./docker-and-scheduler.md#挂载约定)）。**停下**，交接，把输出目录
+              迁到受支持的文件系统上；
+            - 其它错误：按操作系统错误排除原因，再运行 `publish-maintenance`；
         - 没有 `local_path`（`local_path` 为 `null`，`detail` 为 `not completed: no local_path is recorded: where its report goes is
           unknown`），或 `local_stored_at` 为空、读不出（`… local_stored_at is missing or unreadable: when it committed is unknown`）
           的行（R11-4）：程序不会这样写，停下排查。后一种行 maintenance 不会去改名，只在最后的清单里列出（R12-2）。
@@ -555,16 +566,19 @@ WHERE target_kind = 'article' AND target_id = ?;
 
       排除不了的 `report_missing` 或 `failed`：停下，不要继续回滚，不要绕过导出的拒绝。
 
-      不要手工 `mv` 临时文件。留下的临时文件 T 的权限（Linux，R14-1、R15-5，DR-R15-2）：T 先被核对、加锁、收紧为 0600，**之后**才看
-      P、探测默认创建权限、处理 ACL，所以：
-      - 收紧（`fchmod 0600`）之后的任何失败，T 都是 0600：P 是符号链接、ACL 读取期间变了、J1 拒绝、读或复制 ACL 失败、读 P 的属主
-        或权限失败、默认权限探测失败、设权限位失败。唯一的例外是复制 ACL 失败后再收紧也失败（消息说 `its permissions are not
-        confirmed`）。手工改名得到的报告别的 uid 读不了，原来的权限也丢了（DR-R10-1）；
-      - T 保持它之前的权限（可能是之前某次尝试留下的最终权限与 ACL，权限没有确认）：R11-1 的目录拒绝（报告路径通向另一个目录、
-        目录解析不出——这时还没有打开 T），T 不是普通文件、链接数不是 1，读 T（`lstat`）、打开 T、`fstat` 失败，加锁失败，以及收紧
-        本身失败；
-      - 只有权限这一步已经做完（复制了 P 的 ACL，或设好了 P 的权限位）而改名本身失败时，留下的 T 才带着 P 的权限（以及复制来的
-        ACL，DR-R13-2）。
+      不要手工 `mv` 临时文件。留下的临时文件 T 的权限看**最后做完的一步**（Linux，R14-1、R15-5、R16；DR-R16-3）。T 先被核对、加锁、
+      收紧为 0600，之后才看 P、探测默认创建权限、设最终权限，最后改名：
+      - 收紧之前就停下：T 保持它之前的权限（可能是之前某次尝试留下的最终权限与 ACL，权限没有确认）。包括 R11-1 的目录拒绝（报告路径
+        通向另一个目录、目录解析不出——这时还没有打开 T），T 不是普通文件、链接数不是 1，读 T（`lstat`）、打开 T、`fstat` 失败，加锁
+        失败，以及收紧本身失败；
+      - 收紧做完、最终权限还没设：T 是 0600。包括 P 是符号链接、ACL 读取期间变了、J1 拒绝、读 ACL 或 P 的属主、权限失败、默认权限
+        探测失败、移除继承来的 ACL 失败。手工改名得到的报告别的 uid 读不了，原来的权限也丢了（DR-R10-1）；
+      - 最终 chmod 失败（`cannot set the mode <八进制> on the temp file <T>: …`）：T 的权限没有确认；
+      - 复制 ACL（`fsetxattr`）失败：T 已尽力再收紧，消息说成没成（`the temp file was made private again (mode 600)`，或
+        `… could not be made private again (<错误>): its permissions are not confirmed`）；
+      - 最终权限已装上、改名失败：T 带着最终权限——替换 P 时是 P 的（权限位与 ACL，DR-R13-2），新报告时是默认创建权限，以及从目录
+        默认 ACL 继承来的具名项；
+      - 已改名、目录 fsync 失败：T 的名字已经不在，P 已就位。
    2. 再从升级后的库导出升级以来发布过的记录，以及仍结果未知的记录：记录 id、分类、日期、远端回执
       （`remote_target` / `commit_sha` / `remote_published_at`）、本地回执（`local_path` / `local_stored_at`）、未决写入的证据
       （`unverified_write_path` / `unverified_write_blob_shas` / `unverified_write_authorized_at`）和快照文章 id。在 compose

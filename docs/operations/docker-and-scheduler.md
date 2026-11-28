@@ -225,6 +225,12 @@ docker run --rm --env-file .env \
 | `/app/logs` | tracing 日轮转目标 | rw |
 | `/app/crontab` | supercronic crontab（scheduler 才需要） | `:ro` |
 
+`/app/output` 必须在一个让**每个**往里发布的进程之间 `flock` 都起作用的文件系统上（Develata M3，DR-R16-3）：本地文件系统（宿主目录、
+本地具名卷）；或由服务器管锁的 NFS（NFSv4 的默认挂载，`local_lock=none`）；`local_lock=flock` 的 NFS 挂载只在所有写者都在同一台
+主机上时可以。同一个报告的两次提交靠这把锁串行（Linux，R15-2）。锁不住的挂载（`ENOLCK`、`EOPNOTSUPP`）不受支持：发布在改名之前
+停下，报 `cannot lock the temp file <T>: …; nothing was renamed`，标记保留，处理见 troubleshooting 回滚第 3 步 `failed` 里临时文件
+的一条。之前一次改名失败留下的只读临时文件在 NFS 上同样锁不住（`Bad file descriptor`），那一条也给了做法。
+
 ## 端口
 
 | 端口 | 来源 | 是否需 publish |
