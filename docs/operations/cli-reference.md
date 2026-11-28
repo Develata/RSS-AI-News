@@ -207,7 +207,8 @@ migration 0011 从 v0.10.4 遗留数据隔离的记录（"legacy"，没有记录
     fsync 只在 Unix 上；原生 Windows 上持久性只及于文件数据）。失败时**尽力**删除临时文件：删除本身失败时只记一条 warning 日志
     （`failed to remove publish temp file`，字段 `temp` 为临时文件路径），临时文件留在原处，按该路径人工处理。目录不存在时报错
     （exit 1），与之前相同
-  - `<PATH>` 的**内容**从不为读或写而打开；会读取它的元数据（Linux 上还有它的访问 ACL），且跟随链接
+  - `<PATH>` 的**内容**从不为读或写而打开；会读取它的元数据（`lstat`；Linux 上还有它的访问 ACL）。末级链接在写入之前就被拒绝
+    （见下一条），提交时 `<PATH>` 变成链接也拒绝（R15-4）
   - `<PATH>` 已存在而不是普通文件（symlink、FIFO、socket、设备、目录）→ 拒绝，exit 1，什么都不写，也不打开它；JSON `errors[]` 的
     kind 为 `rebuild_output_not_a_regular_file`，消息 `rebuild-report --output <PATH>: it is a <symlink|FIFO|socket|device|directory>,
     not a regular file; nothing was written and it was not opened (inspect it; replace or remove it only deliberately, then run

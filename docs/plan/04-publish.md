@@ -208,7 +208,7 @@ path_template = "zh-news/{category_key}/{YYYY}/{YYYYMMDD}.md"  # 覆盖全局；
 从不含报告内容。store_local 的分步写入（下文 B2 / R8 D2）同样以 0600 创建临时文件，但**直到记录提交之后、改名之前**才设最终权限
 （R9 Q9）；其临时文件名另带报告内容的 git blob id（`.rss-ai-news.<blob>.<pid>.<纳秒>.<计数>.tmp`，R9 Q5），临时文件不见时据此判断
 目标路径上是否就是提交的内容；写入后 fsync 临时文件、其目录与为它新建的每一级目录，任何失败都返回错误、不提交（R9 Q5）。
-**Linux 上替换时的访问 ACL**（2026-11-27 R13-1，J1；ADR 0012 §3）：设最终权限之前、临时文件仍为 0600 时处理。P（跟随链接）有
+**Linux 上替换时的访问 ACL**（2026-11-27 R13-1，J1；ADR 0012 §3）：设最终权限之前、临时文件仍为 0600 时处理。P（R15-4 起不会是链接）有
 `system.posix_acl_access` 时，只在 P 按 `lstat` 是普通文件、属主与属组都与临时文件（写入者）相同时把它装到临时文件上；否则拒绝、
 不改名，P 保持原样并保留 ACL：`local IO failure: cannot keep the access ACL of <P>: <it is a symbolic link | owner <uid> ≠ <写入者
 uid> | group <gid> ≠ <写入者 gid>，以 ", " 连接>; <P> keeps its ACL and is left as it is`。P 没有 ACL（`ENODATA`，也可能是对调用者
@@ -237,7 +237,8 @@ has <n> links, not 1 (…); nothing was renamed`），再取 `flock(LOCK_EX)` �
 （容器卷 / 服务用户目录），威胁模型里没有在其中并发写入的不可信进程。运维要求：不要把输出目录与不可信写者共享。
 后续可选实现：持有已验证目录的句柄，以相对句柄的 `openat` / `renameat` 逐级完成解析、创建与替换（需引入平台相关依赖，
 另行评估）。路径逐级在输出根（canonical）之下解析：既有符号链接仅在其 canonical 目标仍位于
-输出根内时才跟随；越界的父目录链接或目标链接 → `PublishError::InvalidPath`，根外不创建任何目录或文件。
+输出根内时才跟随；越界的父目录链接 → `PublishError::InvalidPath`，根外不创建任何目录或文件。报告路径本身（末级）是符号链接时，
+不论是否越界，一律 `InvalidPath`（R15-4，暂存与提交时都检查）。
 
 ### 4.1.1 跨分类碰撞检测
 
