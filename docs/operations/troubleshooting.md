@@ -531,7 +531,10 @@ WHERE target_kind = 'article' AND target_id = ?;
           - `cannot read the temp file <T>: …`（`lstat`）、`cannot open the temp file <T>: …`、`cannot read the owner of the temp file
             <T>: …`（`fstat`）、`cannot make the temp file <T> private (mode 600): <错误>; its permissions are not confirmed and nothing
             was renamed`：按括号里的操作系统错误排除原因（例如 T 的属主不是 scheduler 时 `Operation not permitted`），再运行
-            `publish-maintenance`；排除之前先确认 T 当前的权限（`ls -ldn -- "<T>"`，ACL 见上面一条的工具），必要时把这一情况写进 handoff；
+            `publish-maintenance`；排除之前先确认 T 当前的权限（`ls -ldn -- "<T>"`，ACL 见上面一条的工具），必要时把这一情况写进 handoff。
+            T 以读写方式打开（R16-1），所以只读挂载（`cannot open the temp file <T>: Read-only file system (os error 30)`）与不可改的
+            T（`… Operation not permitted (os error 1)`，例如 `chattr +i`）在打开时就报出来：前者把输出目录换到可写的挂载上，后者查明是谁
+            设的、去掉之后再运行；
           - `cannot lock the temp file <T>: <错误>; nothing was renamed`（R15-2），按 `<错误>`（DR-R16-3，Develata M3）：
             - `Bad file descriptor (os error 9)`，输出目录在 NFS 上：T 的属主没有写权限——一般是之前一次改名失败留下的只读 T（NFS 上的
               排他锁要求可写打开，R16-1）。写者都停下之后：用 `ls -ldn -- "<T>"` 确认它是普通文件、链接数 1、属主是服务的 uid（10001）；
