@@ -274,10 +274,21 @@ WHERE target_kind = 'article' AND target_id = ?;
       - 报告路径的最后一级是符号链接（R15-4，Develata L1，所有平台）：发布**不替换**它，在写任何东西、提交任何东西之前拒绝——
         `publish` exit 1，`store_local=Failed { error_kind: "invalid_path" }`，记录转为 `failed`；消息在这条记录的 `last_error` 和
         `publish_failed` 事件里：`invalid path: the report path <P> is a symbolic link; replace or remove it by hand`。链接的目标不变。
-        路径上**目录**里的链接照旧跟随（I2/J2），这里只管最后一级。处理：先看清这个链接（`ls -ldn -- "<P>"`）和它的目标，**有意识地**
-        手工替换或删除它——删除链接不动它的目标；不要改它的目标——把决定和理由写进 handoff。之后同一天的普通重跑只报
-        `publish record is in conflicting state: failed`：按下面的同日守卫补发（先跑同日查询，查不到才 `--force`，查得到就留给之后的
-        日报），与模板渲染出非法路径时相同
+        路径上**目录**里的链接照旧跟随（I2/J2），这里只管最后一级。处理（写者都已停下；DR-R16-1）：
+        1. **先**查这个路径上的其他记录，不分分类、日期与状态，在动这个链接、做任何 `--force` 之前：
+           `SELECT id, category_key, report_date, state, local_stored_at, local_pending_rename FROM publish_records WHERE local_path =
+           '<P>' AND id <> <ID> AND local_stored_at IS NOT NULL ORDER BY id;`
+           `<P>` 是消息里的路径，拼写与 `local_path` 相同（其中的 `'` 写成 `''`），`<ID>` 是被拒的这条记录。与发布时的路径占用检查一样按
+           `local_path = …` 的拼写比较：经别的拼写、别的链接到达同一文件的记录查不出来。
+           - 查得到任何一行：**停下**——链接留着，不要 `--force`，交给人。这是路径碰撞（另一条记录，可能是另一个分类、另一天的，登记
+             的就是这个 P：删掉或换掉链接，它的报告就从登记的路径上消失了，而它没有标记可供恢复），或是一条已提交、还没就位的记录
+             （`stored_local`、带 `local_pending_rename`：`--force` 的新记录会取代它，它的临时文件被丢弃、标记被清掉，这份报告就丢了）。
+             把查询结果、链接和它的目标写进 handoff；
+           - 查不到：先看清这个链接（`ls -ldn -- "<P>"`）和它的目标，**有意识地**手工替换或删除它——删除链接不动它的目标；不要改它的
+             目标——把决定和理由写进 handoff。
+        2. 然后补发这一天：只有被拒的记录持有这个分类这一天的 active 键（普通发布的记录）时，同一天的普通重跑才命中它，报
+           `publish record is in conflicting state: failed`；它本身是 `--force` 记录时不会命中。要补发，按下面的同日守卫（先跑同日查询，
+           查不到才 `--force`，查得到就留给之后的日报），与模板渲染出非法路径时相同
       - `path_template` 或 `github_path_prefix` 渲染出空段、`.` 或 `..`（例如含 `//`、`./`）的报告路径：发送时以 `invalid_path` 拒绝，
         不授权、不写 GitHub；但这是永久错误，本地报告已经写出，记录转为 `failed`（DR-R10-4）。改正模板后，同一天的普通重跑只报
         conflict（`publish-all` 记 `record_failed`）。要补发这一天，按下面的同日守卫处理：先跑同日查询，查不到才 `--force`，查得到就留给

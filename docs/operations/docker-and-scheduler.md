@@ -195,7 +195,9 @@ docker run --rm --env-file .env \
    清标记；按清单回滚第 3 步的停下清单记下，等人决定（DR-R13-1）；说明是临时文件 `is <种类>, not a regular file` 或 `has <n>
    links, not 1` 时（Linux，R14-1、R15-1）同样停下，不要动临时文件、它的别的名字和它指向的文件；说明是 `the report path <P> is a
    symbolic link; replace or remove it by hand` 时（R15-4），有意识地手工替换或删除这个链接、写进 handoff 再重跑；发布时报告路径
-   的最后一级就是符号链接，记录以 `invalid_path` 失败、什么都不提交，处理链接之后按第 8 步的同日守卫补发；说明是 `the access ACL
+   的最后一级就是符号链接，记录以 `invalid_path` 失败、什么都不提交：动这个链接之前，先按 troubleshooting 本地报告一节对这个 P 跑
+   一次占用查询（`local_path` 相同、`local_stored_at` 不为空的其他记录，不分分类、日期与状态），查得到就停下交接，不动链接、不
+   `--force`（DR-R16-1）；查不到再处理链接，按第 8 步的同日守卫补发；说明是 `the access ACL
    of <P> changed while it was read` 时，等没人在改 P 时重跑；模板渲染出空段、`.`、`..` 的路径发送时报 `invalid_path`，记录转为 `failed`，
    改正模板后按第 8 步的同日守卫补发（细节见第 8 步）。
    自动核对从不释放文章，未确认的记录
