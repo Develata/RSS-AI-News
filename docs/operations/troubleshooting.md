@@ -395,21 +395,23 @@ WHERE target_kind = 'article' AND target_id = ?;
    报告却还在临时文件里（没有改名到 `local_path`）的记录，回滚之后再没有任何东西会把它改名到位。
    1. 第 1 步已停掉所有 writer；从最后一个 writer 停下起，至少再等一个发布 lease（`[lease].publish_duration_seconds`，默认
       600 秒）。然后在 compose 目录（`docker-compose.scheduler.yml` 所在的目录）里，用**升级后**的镜像运行，并保存**这一次**的输出
-      与退出码（`n` 是第几次运行，第一次是 1，之后每次重跑加 1）：
+      与退出码。`n` 是第几次运行：第一行取下一个还没用过的序号，所以每次运行（包括之后的重跑）都原样执行这一整段，已保存的输出不会
+      被覆盖：
       ```sh
-      n=1
+      n=1; while [ -e "maintenance-$n.json" ]; do n=$((n + 1)); done
       docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T --entrypoint /usr/local/bin/rss-ai-news \
-        rss-ai-news-scheduler --config-dir /app/configs --output-format json publish-maintenance >"maintenance-$n.json"
+        rss-ai-news-scheduler --config-dir /app/configs --output-format json publish-maintenance </dev/null >"maintenance-$n.json"
       echo $? >"maintenance-$n.exit"
       ```
       它只运行发布 maintenance（回收过期的 lease、终结预算耗尽的记录、把待改名的本地报告改名到位），与每次发布入口用同一套改名、
       最终权限（沿用被替换文件的权限）、fsync 与内容核对；只处理本地文件，不访问 GitHub；按正常写入路径打开数据库。`-T` 不分配
-      终端，stdout 里只有 JSON（日志在 stderr）；全局 flag `--output-format` 写在子命令**之前**，写在后面会以参数错误 exit 2
+      终端，stdout 里只有 JSON（日志在 stderr）；`</dev/null` 让 compose 不去读终端里接着粘贴进来的行（否则它会把下一行
+      `echo $?` 当作容器的输入吞掉，退出码就没有存下来）；全局 flag `--output-format` 写在子命令**之前**，写在后面会以参数错误 exit 2
       （DR-R14-1）。必须 **exit 0**（`maintenance-$n.exit` 是 `0`，JSON 的 `summary.pending_renames_left` 是 `[]`）才继续。
       exit 1 时 `summary.pending_renames_left[]` 每条给出 `publish_record_id`、`local_path`（P）、`temp_path`（T）、`reason`、
       `detail`，`report_missing` 还有 `hint`；按 `reason` 处理，下面引用的消息都是 `detail`。判断与取证都读**这一次**保存的输出：
       不要为了看 JSON 再跑一次 maintenance——它会写库、改名、处理上一次没轮到的记录，第二次的输出已不是这一次的现场（DR-R15-1）。
-      下面说"再运行 `publish-maintenance`"时，都用这同一段命令、换下一个 `n` 保存：
+      下面说"再运行 `publish-maintenance`"时，都是原样再执行这一整段（它自己换到下一个 `n`）：
       - `within_lease`：提交不到一个 lease，没有处理。说明刚有 writer 写过：回到第 1 步确认都已停下，等满一个 lease 再运行。等满之后
         仍是 `within_lease`（例如 `local_stored_at` 记在未来：主机时钟偏差），停下排查；
       - `not_taken`：一次至多处理 500 条，本次没轮到：再运行一次；
@@ -509,7 +511,7 @@ WHERE target_kind = 'article' AND target_id = ?;
           - `not completed: local IO failure: the temp file <T> has <n> links, not 1 (another name of the same file exists); nothing was
             renamed`（R15-1）：T 还有别的名字（硬链接），那可能是另一份报告；程序不会这样建临时文件。**停下**，交给人：用同一服务里的
             `ls -ldn -- "<T>"` 记下它（第二列是链接数）；不要删除 T 或它的别的名字，不要改它们的权限，**不要**手工清标记，不要重建。
-            按下面的**停下清单**记下，等人决定；
+            按下面的**停下清单**记下（同上，清单里"消息里的目录"取 T 所在的目录，即 P 的目录），等人决定；
           - `cannot read the temp file <T>: …`（`lstat`）、`cannot open the temp file <T>: …`、`cannot read the owner of the temp file
             <T>: …`（`fstat`）、`cannot lock the temp file <T>: <错误>; nothing was renamed`（R15-2）、`cannot make the temp file <T>
             private (mode 600): <错误>; its permissions are not confirmed and nothing was renamed`：按括号里的操作系统错误排除原因（例如 T 的属主不是 scheduler 时 `Operation not permitted`），再运行
