@@ -557,8 +557,8 @@ R16（第 11 轮，M1–M4；M2：代码只有 R16-1、R16-2，其余列为残�
 R17（第 12 轮，P1–P3；P1 取代 M3）：
 - R17-1（P1）：撤回 R16-1。T 回到以 `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` 打开（同 8666289，第 11、12 轮都审过），没有
   读写打开、没有回退；锁、各项检查与顺序不变。原因是第 12 轮的 X1–X7（实施者 B 的实验 E1–E4，`<scratchpad>/r16/round12/`）：
-  - X1：OverlayFS `index=off` 时，写方式打开会把下层与 Q 硬链接的 T 复制上来，在 `nlink` 检查之前拆开链接，Q 的字节被提交（读代码与
-    内核文档得出，未实测）。
+  - X1：OverlayFS `index=off` 时，写方式打开会把下层与 Q 硬链接的 T 复制上来，在 `nlink` 检查之前拆开链接，Q 的字节被提交（DR-R17-4 实测：b6b554b 上
+    `openat(O_RDWR)` 把 T 复制上层、Q 的字节被提交、标记清掉；R17 上 `O_RDONLY` 不复制，以 `has 2 links` 拒绝、标记保留）。
   - X2：不可变且与 Q 硬链接的 T，写方式打开得 `EPERM`，53a0132 的运维文字要求清除不可变位，会连 Q 一起改。E4(b)：8666289 以
     `has 2 links` 拒绝，R16 报 `cannot open … Operation not permitted`。
   - X3：fs-verity 的 T 写方式打开得 `EPERM`、没有回退，标记永久保留（8666289 照常提交；读 `fs/verity/open.c` 推断，E4(c) 因虚拟机
@@ -579,6 +579,9 @@ R17（第 12 轮，P1–P3；P1 取代 M3）：
 `a_temp_removed_after_its_open_is_refused_as_removed`（经 `cfg(test)` 的 `after_open` 暂停点在打开与 `fstat` 之间删除 T，得新消息；
 在 b6b554b 加上同一暂停点后失败）、守卫 `a_temp_its_owner_cannot_write_still_commits`（`0444` 的 T 在本地文件系统上照常提交，以
 uid 10001 运行）；R16-2 的锁探测保留。
+DR-R17-4（实施者 B，R17 镜像）：NFSv4.2（`local_lock=none`）上单进程与两进程都以 `O_RDONLY` 打开、`flock` 得 `EBADF`，标记保留、
+P 未建、没有 `fchmod`，E1 的 ACL 原样保留；E4 (a) `cannot make the temp file … private`（`EPERM`）、(b) `has 2 links`，与 8666289
+一致；X4 照旧存在（残留）。fs-verity（X3）、多主机、`local_lock=flock|all` 未测。
 J2（2026-11-27，仅文档；回滚 runbook 由实现者 B 维护）：撤回 I2 对目录情形的扩大，G2 的手工出口收回到 `report_missing`。R11-1 的
 "now resolves to the directory …"与"the directory <暂存目录> the report of <P> was staged in cannot be resolved"在回滚第 3 步都是
 停止：不改指链接、不重建、不清标记，回滚等人工处理。"the directory <P 所在目录> of the report path <P> cannot be resolved"按消息里的
