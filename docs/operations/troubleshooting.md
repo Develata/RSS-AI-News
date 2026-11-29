@@ -268,7 +268,8 @@ WHERE target_kind = 'article' AND target_id = ?;
         标记：按回滚第 3 步的停下清单记下来，等人决定（DR-R13-1）。说明是 `the temp file <T> is <种类>, not a regular file; …` 时
         （Linux，R14-1：临时文件被换成了链接、FIFO 等），或 `the temp file <T> has <n> links, not 1 …` 且 `<n>` 大于 1 时（Linux，
         R15-1：临时文件还有别的名字），同样停下，不要动 T、它的别的名字和它指向的文件，做法见回滚第 3 步 `failed` 里临时文件的一条；
-        链接数是 0 时不同（R17-2）：T 在这次打开之后被另一个服务进程删掉了，没有别的名字，重新运行 `publish-maintenance` 即可。说明是
+        说明是 `the temp file <T> was removed after it was opened (it has no other name); nothing was renamed` 时不同（R17-2，链接数为 0）：T 在这次打开之后被另一个服务进程删掉了，没有别的名字，重新运行
+        `publish-maintenance` 即可。说明是
         `invalid path: the report path <P> is a symbolic link; replace or remove it by hand` 时（R15-4：P 在暂存之后才变成符号链接），
         按回滚第 3 步 `failed` 里 P 是符号链接的一条处理；是 `the access ACL of <P> changed while it was read; nothing was renamed`
         时（Linux，R15-3），等没有人在改 P 的 ACL 或权限时重跑即可
@@ -528,9 +529,10 @@ WHERE target_kind = 'article' AND target_id = ?;
           - `not completed: local IO failure: the temp file <T> has <n> links, not 1 (another name of the same file exists); nothing was
             renamed`（R15-1）：T 还有别的名字（硬链接），那可能是另一份报告；程序不会这样建临时文件。**停下**，交给人：用同一服务里的
             `ls -ldn -- "<T>"` 记下它（第二列是链接数）；不要删除 T 或它的别的名字，不要改它们的权限，**不要**手工清标记，不要重建。
-            按下面的**停下清单**记下（同上，清单里"消息里的目录"取 T 所在的目录，即 P 的目录），等人决定。`has 0 links` 不一样
-            （DR-R16-3）：括号里的"另一个名字"不成立，没有别的名字可找——这个进程打开 T 之后，另一个服务进程把 T 删掉了（例如同一路径
-            更新的提交丢弃旧临时文件）。不用停下：重新运行 `publish-maintenance`，按它新的结果处理；
+            按下面的**停下清单**记下（同上，清单里"消息里的目录"取 T 所在的目录，即 P 的目录），等人决定；
+          - `not completed: local IO failure: the temp file <T> was removed after it was opened (it has no other name); nothing was renamed`（R17-2；链接数为 0，R17 之前这种情况也报 `has 0 links, not 1`）：没有别的名字可找
+            ——这个进程打开 T 之后，另一个服务进程把 T 删掉了（例如同一路径更新的提交丢弃旧临时文件）。标记保留；不用停下：重新运行
+            `publish-maintenance`，它这次按"临时文件已不在"处理，按它新的结果办；
           - `cannot read the temp file <T>: …`（`lstat`）、`cannot open the temp file <T>: …`、`cannot read the owner of the temp file
             <T>: …`（`fstat`）、`cannot make the temp file <T> private (mode 600): <错误>; its permissions are not confirmed and nothing
             was renamed`：按括号里的操作系统错误排除原因（例如 T 的属主不是 scheduler 时 `Operation not permitted`），再运行
