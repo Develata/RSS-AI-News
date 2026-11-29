@@ -544,14 +544,30 @@ WHERE target_kind = 'article' AND target_id = ?;
               不是 1 时 T 还有别的名字，那可能是另一份报告，清它的标志会连那份一起改）。都符合时查明是谁、为什么设的标志，清掉后再运行；
             - `Read-only file system (os error 30)`：输出所在的挂载变成了只读。让**原来的**挂载恢复可写，再运行；不要换一个卷挂上去，
               那会遮住已经提交的报告；
-          - `cannot lock the temp file <T>: <错误>; nothing was renamed`（R15-2），按 `<错误>`（DR-R17-1，Develata P1）：
-            - `Bad file descriptor (os error 9)`（输出目录在 NFS 上：T 以只读方式打开，NFS 上的排他锁要求可写打开，所以必然失败），或
-              `No locks available (os error 37)`（`ENOLCK`）、`Operation not supported (os error 95)`（`EOPNOTSUPP`）：输出目录不在受
-              支持的本地文件系统上（见 [docker-and-scheduler.md 的挂载约定](./docker-and-scheduler.md#挂载约定)）。**停下**，交接。写者
-              都停下之后，把**整个**输出目录——包括隐藏的 `.rss-ai-news.*.tmp` 临时文件——原样迁到本地文件系统上（属主、权限、ACL、
-              扩展属性与时间戳都保留，例如 `rsync -aHAX --numeric-ids <NFS 上的目录>/ <本地目录>/`），挂回同一个配置路径
-              （容器里仍是 `/app/output`）；按下面"从备份恢复或迁移过输出目录之后"核对每个带标记的 T；再运行 `publish-maintenance`；
-            - 其它错误：按操作系统错误排除原因，再运行 `publish-maintenance`；
+          - `cannot lock the temp file <T>: <错误>; nothing was renamed`（R15-2），按 `<错误>`（Develata P1、S1；DR-R18-1、DR-R18-3）：
+            - `Bad file descriptor (os error 9)`：输出目录在 NFS 上，而且锁由服务器管（NFS 的默认；在 NFSv4.2、`local_lock=none` 上
+              实测）。T 以只读方式打开，服务器管的排他锁要求可写打开，所以失败。`local_lock=flock` / `all` 的挂载上锁只在本机生效、可能
+              成功，同样不受支持（见 [docker-and-scheduler.md 的挂载约定](./docker-and-scheduler.md#挂载约定)）。标记保留，什么都没改名。
+              **停下**，交接：把输出目录迁到本地文件系统由接手的人做，必须满足下面的迁移要求，手册不给迁移命令；
+            - `No locks available (os error 37)`（`ENOLCK`）或 `Operation not supported (os error 95)`（`EOPNOTSUPP`）：标记保留。先查清
+              输出目录实际在什么文件系统上——同一服务里 `stat -f /app/output`（`Type:` 一项），宿主上 `findmnt -T <宿主上的输出目录>`
+              （具名卷看它在宿主上的挂载点）——以及锁资源：`ENOLCK` 在本地 Linux 上也可能是锁表耗尽（宿主上看 `/proc/locks` 的行数）。
+              只有确认它不在受支持的本地文件系统上，才按下面的迁移要求停下、交接；在本地文件系统上时，排除锁资源的原因后再运行
+              `publish-maintenance`；
+            - 其它错误：按操作系统错误排除原因，再运行 `publish-maintenance`。
+
+            迁移到本地文件系统（Develata S1）由接手的人做，下面每一条都要满足；任何一条做不到，就在切换之前**停下**：
+            - 所有写者都已停下；
+            - 从 NFS **服务器**那一侧的底层文件系统复制（ACL 在那里才是准的），绝不从 NFS 客户端的挂载复制：客户端读不到 POSIX ACL
+              （`system.posix_acl_access` 得 `EOPNOTSUPP`），从那里复制会丢掉具名项、放宽属组；
+            - 在接收的一侧以 root 运行，数字属主与属组原样保留；
+            - 目标是一个新的、空的本地目录；
+            - 迁移核对完成之前，源目录不做任何改动；
+            - 切换之前，树里的每个普通文件——已提交的报告与隐藏的 `.rss-ai-news.*.tmp` 都算——逐一比对：相对路径、字节（比较内容本身，
+              不是大小加修改时间）、数字 uid 与 gid、权限位、访问 ACL 与默认 ACL；服务的 uid 10001 必须能写每一个目录；
+            - 确认不了 ACL 等同，就在切换之前停下；
+            - 都确认之后，把目标挂到同一个配置路径（容器里仍是 `/app/output`），再按下面"从备份恢复或迁移过输出目录之后"一段运行
+              `publish-maintenance`；
         - 没有 `local_path`（`local_path` 为 `null`，`detail` 为 `not completed: no local_path is recorded: where its report goes is
           unknown`），或 `local_stored_at` 为空、读不出（`… local_stored_at is missing or unreadable: when it committed is unknown`）
           的行（R11-4）：程序不会这样写，停下排查。后一种行 maintenance 不会去改名，只在最后的清单里列出（R12-2）。

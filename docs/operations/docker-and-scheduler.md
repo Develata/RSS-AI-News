@@ -228,10 +228,11 @@ docker run --rm --env-file .env \
 
 `/app/output` 必须在**本地文件系统**上（Develata P1，取代 M3；DR-R17-1）：Linux 宿主上本地文件系统的 bind mount（标准 compose 的
 `./output`），或本地具名卷。NFS 的任何配置（包括 `local_lock=flock` / `all`，锁看起来能用也不行），以及其它网络文件系统、FUSE
-文件系统，都不受支持。同一个临时文件 T 的两次提交靠 `flock` 串行（只在 Linux 上，R15-2）。在 NFS 上，T 以只读方式打开，排他锁
-必然失败，发布在改名之前停下：`cannot lock the temp file <T>: Bad file descriptor (os error 9); nothing was renamed`，标记保留——
-这是有意的 fail closed；处理（停下、交接、把整个输出目录迁到本地文件系统）见 troubleshooting 回滚第 3 步 `failed` 里临时文件的
-一条。
+文件系统，都不受支持。同一个临时文件 T 的两次提交靠 `flock` 串行（只在 Linux 上，R15-2）。NFS 上锁由服务器管时（NFS 的默认；
+在 NFSv4.2、`local_lock=none` 上实测），T 以只读方式打开，排他锁失败，发布在改名之前停下：`cannot lock the temp file <T>: Bad
+file descriptor (os error 9); nothing was renamed`，标记保留——这是有意的 fail closed。`local_lock=flock` / `all` 的挂载上锁只在
+本机生效、可能成功，同样不受支持（DR-R18-3）。处理（停下、交接，迁移由接手的人按 S1 的要求做，手册不给命令）见 troubleshooting
+回滚第 3 步 `failed` 里临时文件的一条。
 
 ## 端口
 
