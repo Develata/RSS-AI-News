@@ -532,17 +532,20 @@ WHERE target_kind = 'article' AND target_id = ?;
             <T>: …`（`fstat`）、`cannot make the temp file <T> private (mode 600): <错误>; its permissions are not confirmed and nothing
             was renamed`：按括号里的操作系统错误排除原因（例如 T 的属主不是 scheduler 时 `Operation not permitted`），再运行
             `publish-maintenance`；排除之前先确认 T 当前的权限（`ls -ldn -- "<T>"`，ACL 见上面一条的工具），必要时把这一情况写进 handoff。
-            T 以读写方式打开（R16-1），所以只读挂载（`cannot open the temp file <T>: Read-only file system (os error 30)`）与不可改的
-            T（`… Operation not permitted (os error 1)`，例如 `chattr +i`）在打开时就报出来：前者把输出目录换到可写的挂载上，后者查明是谁
-            设的、去掉之后再运行；
-          - `cannot lock the temp file <T>: <错误>; nothing was renamed`（R15-2），按 `<错误>`（DR-R16-3，Develata M3）：
-            - `Bad file descriptor (os error 9)`，输出目录在 NFS 上：T 的属主没有写权限——一般是之前一次改名失败留下的只读 T（NFS 上的
-              排他锁要求可写打开，R16-1）。写者都停下之后：用 `ls -ldn -- "<T>"` 确认它是普通文件、链接数 1、属主是服务的 uid（10001）；
-              加上属主的写权限：`docker compose -f docker-compose.scheduler.yml run --rm --no-deps --entrypoint /bin/chmod
-              rss-ai-news-scheduler u+w -- "<T>"`；再运行 `publish-maintenance`；
-            - `No locks available (os error 37)`（`ENOLCK`）或 `Operation not supported (os error 95)`（`EOPNOTSUPP`）：这个挂载不能
-              加锁，不受支持（见 [docker-and-scheduler.md 的挂载约定](./docker-and-scheduler.md#挂载约定)）。**停下**，交接，把输出目录
-              迁到受支持的文件系统上；
+            T 以只读方式打开，所以挂载只读、T 不可改这类问题都在收紧时报出来，是 `cannot make the temp file <T> private (mode 600): …`
+            （DR-R17-1）：
+            - `Operation not permitted (os error 1)`：T 的属主不是服务的 uid，或 T 带着不可改一类的标志（例如 `chattr +i`）。清掉任何
+              标志之前，先用 `ls -ldn -- "<T>"` 确认它是普通文件、链接数 1、属主是服务的 uid（10001）；任何一条不符就**停下**交接（链接数
+              不是 1 时 T 还有别的名字，那可能是另一份报告，清它的标志会连那份一起改）。都符合时查明是谁、为什么设的标志，清掉后再运行；
+            - `Read-only file system (os error 30)`：输出所在的挂载变成了只读。让**原来的**挂载恢复可写，再运行；不要换一个卷挂上去，
+              那会遮住已经提交的报告；
+          - `cannot lock the temp file <T>: <错误>; nothing was renamed`（R15-2），按 `<错误>`（DR-R17-1，Develata P1）：
+            - `Bad file descriptor (os error 9)`（输出目录在 NFS 上：T 以只读方式打开，NFS 上的排他锁要求可写打开，所以必然失败），或
+              `No locks available (os error 37)`（`ENOLCK`）、`Operation not supported (os error 95)`（`EOPNOTSUPP`）：输出目录不在受
+              支持的本地文件系统上（见 [docker-and-scheduler.md 的挂载约定](./docker-and-scheduler.md#挂载约定)）。**停下**，交接。写者
+              都停下之后，把**整个**输出目录——包括隐藏的 `.rss-ai-news.*.tmp` 临时文件——原样迁到本地文件系统上（属主、权限、ACL、
+              扩展属性与时间戳都保留，例如 `rsync -aHAX --numeric-ids <NFS 上的目录>/ <本地目录>/`），挂回同一个配置路径
+              （容器里仍是 `/app/output`）；按下面"从备份恢复或迁移过输出目录之后"核对每个带标记的 T；再运行 `publish-maintenance`；
             - 其它错误：按操作系统错误排除原因，再运行 `publish-maintenance`；
         - 没有 `local_path`（`local_path` 为 `null`，`detail` 为 `not completed: no local_path is recorded: where its report goes is
           unknown`），或 `local_stored_at` 为空、读不出（`… local_stored_at is missing or unreadable: when it committed is unknown`）
