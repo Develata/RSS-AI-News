@@ -585,6 +585,25 @@ WHERE target_kind = 'article' AND target_id = ?;
       - 最终权限已装上、改名失败：T 带着最终权限——替换 P 时是 P 的（权限位与 ACL，DR-R13-2），新报告时是默认创建权限，以及从目录
         默认 ACL 继承来的具名项；
       - 已改名、目录 fsync 失败：T 的名字已经不在，P 已就位。
+
+      从备份恢复、复制或迁移过输出目录之后（例如上面把输出目录从 NFS 迁到本地文件系统），重新运行 `publish-maintenance` 之前，先核对
+      每个带标记的临时文件 T 的内容（Develata P2，DR-R17-2）：T 的名字 `.rss-ai-news.<40 位十六进制>.<…>.tmp` 里的 40 位十六进制是这份
+      报告内容的 git blob id，而 maintenance 只在 T 已不在时才核对内容，T 在时直接改名（ADR 0012 残留）。在宿主上（不需要 git；
+      标准 compose 的 `./output` 就是容器里的 `/app/output`）：
+      ```sh
+      sqlite3 -readonly data/rss-ai-news.db \
+        "SELECT local_pending_rename FROM publish_records WHERE local_pending_rename IS NOT NULL ORDER BY id" |
+        while IFS= read -r t; do
+          T="./output/${t#/app/output/}"
+          [ -e "$T" ] || { echo "absent $T"; continue; }
+          want=$(basename "$T" | sed -n 's/^\.rss-ai-news\.\([0-9a-f]\{40\}\)\..*$/\1/p')
+          got=$({ printf 'blob %s\0' "$(wc -c <"$T" | tr -d ' ')"; cat -- "$T"; } | sha1sum | cut -d' ' -f1)
+          if [ -n "$want" ] && [ "$want" = "$got" ]; then echo "ok $T"; else echo "MISMATCH $T"; fi
+        done
+      ```
+      PostgreSQL 把第一条命令换成 `psql "<升级后的库 URL>" -X -At -c "<同一条 SELECT>"`。有 git 时，`git hash-object -- "$T"` 给出的就是
+      同一个值。`absent` 的那几条，maintenance 自己会核对 P 上的内容。有任何一行 `MISMATCH`：**停下**，交接，不要运行
+      maintenance——它会把内容不对的 T 改名成 P、清掉标记。
    2. 再从升级后的库导出升级以来发布过的记录，以及仍结果未知的记录：记录 id、分类、日期、远端回执
       （`remote_target` / `commit_sha` / `remote_published_at`）、本地回执（`local_path` / `local_stored_at`）、未决写入的证据
       （`unverified_write_path` / `unverified_write_blob_shas` / `unverified_write_authorized_at`）和快照文章 id。在 compose
