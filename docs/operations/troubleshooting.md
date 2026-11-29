@@ -268,8 +268,8 @@ WHERE target_kind = 'article' AND target_id = ?;
         标记：按回滚第 3 步的停下清单记下来，等人决定（DR-R13-1）。说明是 `the temp file <T> is <种类>, not a regular file; …` 时
         （Linux，R14-1：临时文件被换成了链接、FIFO 等），或 `the temp file <T> has <n> links, not 1 …` 且 `<n>` 大于 1 时（Linux，
         R15-1：临时文件还有别的名字），同样停下，不要动 T、它的别的名字和它指向的文件，做法见回滚第 3 步 `failed` 里临时文件的一条；
-        说明是 `the temp file <T> was removed after it was opened (it has no other name); nothing was renamed` 时不同（R17-2，链接数为 0）：T 在这次打开之后被另一个服务进程删掉了，没有别的名字，重新运行
-        `publish-maintenance` 即可。说明是
+        说明是 `the temp file <T> was removed after it was opened (it has no other name); nothing was renamed` 时不同（R17-2，链接数为 0）：T 在这次打开之后被另一个服务进程删掉了，没有别的名字：重跑并以新结果为准
+        （重新运行 `publish-maintenance`，按这一次的结果处理）。说明是
         `invalid path: the report path <P> is a symbolic link; replace or remove it by hand` 时（R15-4：P 在暂存之后才变成符号链接），
         按回滚第 3 步 `failed` 里 P 是符号链接的一条处理；是 `the access ACL of <P> changed while it was read; nothing was renamed`
         时（Linux，R15-3），等没有人在改 P 的 ACL 或权限时重跑即可
@@ -277,11 +277,13 @@ WHERE target_kind = 'article' AND target_id = ?;
         `publish` exit 1，`store_local=Failed { error_kind: "invalid_path" }`，记录转为 `failed`；消息在这条记录的 `last_error` 和
         `publish_failed` 事件里：`invalid path: the report path <P> is a symbolic link; replace or remove it by hand`。链接的目标不变。
         路径上**目录**里的链接照旧跟随（I2/J2），这里只管最后一级。处理（写者都已停下；DR-R16-1）：
-        1. **先**查这个路径上的其他记录，不分分类、日期与状态，在动这个链接、做任何 `--force` 之前：
+        1. **先**查这个路径上的其他记录，不分分类、日期与状态，在动这个链接、做任何 `--force` 之前。PostgreSQL 上，在同一个会话里
+           **先**执行 `SET standard_conforming_strings = on;`（9.1 起的默认），让 `<P>` 里的反斜杠按字面比较（DR-R17-3、DR-R18-3）；
+           psql 一次调用里的多个 `-c` 依次执行、在同一个会话里，例如 `psql "<URL>" -X -At -c "SET standard_conforming_strings = on;"
+           -c "<下面的查询>"`：
            `SELECT id, category_key, report_date, state, local_stored_at, local_pending_rename FROM publish_records WHERE local_path =
            '<P>' AND id <> <ID> AND local_stored_at IS NOT NULL ORDER BY id;`
-           `<P>` 是消息里的路径，拼写与 `local_path` 相同（其中的 `'` 写成 `''`），`<ID>` 是被拒的这条记录。PostgreSQL 上先执行
-           `SET standard_conforming_strings = on;`（9.1 起的默认），让 `<P>` 里的反斜杠按字面比较（DR-R17-3）。与发布时的路径占用检查一样按
+           `<P>` 是消息里的路径，拼写与 `local_path` 相同（其中的 `'` 写成 `''`），`<ID>` 是被拒的这条记录。与发布时的路径占用检查一样按
            `local_path = …` 的拼写比较：经别的拼写、别的链接到达同一文件的记录查不出来。
            - 查得到任何一行：**停下**——链接留着，不要 `--force`，交给人。这是路径碰撞（另一条记录，可能是另一个分类、另一天的，登记
              的就是这个 P：删掉或换掉链接，它的报告就从登记的路径上消失了，而它没有标记可供恢复），或是一条已提交、还没就位的记录
@@ -298,7 +300,8 @@ WHERE target_kind = 'article' AND target_id = ?;
         之后的日报；之后按 active 键核实，才恢复这个分类的普通发布
 
    `--absent` 的记录报告日期是**今天**，或是**昨天**而文章已接近选稿窗口下沿时，先查这个分类、这一天还有没有已发布、已确认
-   找到或仍未决的记录（DR-R9-6；在 PostgreSQL 上，这一节的查询之前先执行 `SET standard_conforming_strings = on;`，DR-R17-3）：
+   找到或仍未决的记录（DR-R9-6；在 PostgreSQL 上，这一节的每条查询之前，在同一个会话里先执行 `SET standard_conforming_strings =
+   on;`，DR-R17-3、DR-R18-3）：
    ```sql
    SELECT id, state, idempotency_key FROM publish_records
    WHERE category_key = '<K>' AND report_date = '<D>'
@@ -464,7 +467,8 @@ WHERE target_kind = 'article' AND target_id = ?;
         2. 确认重建的报告就是这条记录的快照（`rebuild-report` 按记录的快照渲染，文章相同），写进 handoff；
         3. 在升级后的库上手工清掉这一条的标记，**必须恰好影响 1 行**：
            `UPDATE publish_records SET local_pending_rename = NULL WHERE id = <ID> AND local_pending_rename = '<temp_path>';`
-           （`temp_path` 取自最近一次保存的 maintenance 输出里这条记录的 `temp_path`（`summary.pending_renames_left[]`）；
+           （PostgreSQL 上在同一个会话里先执行 `SET standard_conforming_strings = on;`，DR-R18-3；
+           `temp_path` 取自最近一次保存的 maintenance 输出里这条记录的 `temp_path`（`summary.pending_renames_left[]`）；
            SQLite 在同一个 `sqlite3` 会话里接着
            `SELECT changes();` 应为 `1`，PostgreSQL 的 psql 应打印 `UPDATE 1`）。0 行说明 id 或 `temp_path` 不对，或标记已经变了：不要
            换别的值重试，重新运行 `publish-maintenance` 看当前状态；
@@ -519,8 +523,10 @@ WHERE target_kind = 'article' AND target_id = ?;
           改名，P 和它的目标不变，标记保留，T 是 0600。先看清这个链接（`ls -ldn -- "<P>"`）和它的目标，**有意识地**手工替换或删除
           它——删除链接不动它的目标；不要改它的目标——把决定和理由写进 handoff，再运行 `publish-maintenance`：P 上没有链接之后，改名
           把这条记录的报告放到 P。这只管最后一级；路径上目录里的链接改指过时，按上面 R11-1 的一条停下；
-        - 临时文件本身不对（Linux，R14-1、R15）。这几种都是：什么都没改名，P 不变，标记保留，**T 保持原样**——它的权限没有确认，可能是之前
-          某次尝试留下的最终权限与 ACL，别的 uid 可能读得到：
+        - 临时文件本身不对（Linux，R14-1、R15）。这几种都是：什么都没改名，P 不变，标记保留。收紧之前就停下的几种（T 不是普通文件、
+          链接数不是 1、读或打开 T、读 T 的属主、加锁失败），**T 保持原样**——它的权限没有确认，可能是之前某次尝试留下的最终权限与
+          ACL，别的 uid 可能读得到；收紧本身失败（`cannot make the temp file <T> private …`）时 T 的权限同样没有确认，而且可能已被改了
+          一部分（见下面"不要手工 `mv`"一段，DR-R18-3）：
           - `not completed: local IO failure: the temp file <T> is <种类>, not a regular file; nothing was renamed`，`<种类>` 是 `a symbolic link`、`a directory`、`a FIFO`、`a socket`、`a device` 或 `a special file`：程序不会把
             临时文件写成这样，有别的东西换掉了它。**停下**：在同一服务里用 `docker compose -f docker-compose.scheduler.yml run --rm
             --no-deps --entrypoint /bin/ls rss-ai-news-scheduler -ldn -- "<T>"` 查看它是什么、是链接时指向哪里（`-d` 只列 T 这一项
@@ -531,8 +537,9 @@ WHERE target_kind = 'article' AND target_id = ?;
             `ls -ldn -- "<T>"` 记下它（第二列是链接数）；不要删除 T 或它的别的名字，不要改它们的权限，**不要**手工清标记，不要重建。
             按下面的**停下清单**记下（同上，清单里"消息里的目录"取 T 所在的目录，即 P 的目录），等人决定；
           - `not completed: local IO failure: the temp file <T> was removed after it was opened (it has no other name); nothing was renamed`（R17-2；链接数为 0，R17 之前这种情况也报 `has 0 links, not 1`）：没有别的名字可找
-            ——这个进程打开 T 之后，另一个服务进程把 T 删掉了（例如同一路径更新的提交丢弃旧临时文件）。标记保留；不用停下：重新运行
-            `publish-maintenance`，它这次按"临时文件已不在"处理，按它新的结果办；
+            ——这个进程打开 T 之后，另一个服务进程把 T 删掉了（例如同一路径更新的提交丢弃旧临时文件）。标记保留；不用停下：重跑并以新
+            结果为准——重新运行 `publish-maintenance`，按这一次的结果处理（通常是"临时文件已不在"那一支；同一路径更新的提交也可能已经
+            清掉了这个标记，DR-R18-3）；
           - `cannot read the temp file <T>: …`（`lstat`）、`cannot open the temp file <T>: …`、`cannot read the owner of the temp file
             <T>: …`（`fstat`）、`cannot make the temp file <T> private (mode 600): <错误>; its permissions are not confirmed and nothing
             was renamed`：按括号里的操作系统错误排除原因（例如 T 的属主不是 scheduler 时 `Operation not permitted`），再运行
@@ -582,7 +589,7 @@ WHERE target_kind = 'article' AND target_id = ?;
         目录链接时列它的目标，是悬空链接时报错；不加时 `ls -la` 只列链接本身，悬空链接也照样 exit 0（DR-R14-1）。解析不出的目录记下
         `ls` 的报错；
       - P 所在目录下的其他记录：按 `local_path` 的前缀找，`<D>` 是 P 去掉文件名的部分，拼写与 `local_path` 一致（例如
-        `output/AI/2026`），两方言通用：
+        `output/AI/2026`），两方言通用（PostgreSQL 上在同一个会话里先执行 `SET standard_conforming_strings = on;`，DR-R18-3）：
         `SELECT id, category_key, report_date, state, local_path, local_pending_rename FROM publish_records WHERE id <> <ID> AND
         substr(local_path, 1, length('<D>/')) = '<D>/' ORDER BY id;`
         `<D>` 放在单引号里，它自己的每个 `'` 都要写成两个 `''`（DR-R14-1）：目录 `output/L'équipe/2026` 写成
