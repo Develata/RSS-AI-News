@@ -266,8 +266,9 @@ WHERE target_kind = 'article' AND target_id = ?;
         按回滚第 3 步的同一做法停下检查（DR-R11-3）。`publish_local_rename_pending` 的说明是 `now resolves to the directory …`（路径上
         的链接在提交之后改指过），或 `the directory <暂存> … was staged in cannot be resolved` 时，不要改指链接、不要重建、不要手工清
         标记：按回滚第 3 步的停下清单记下来，等人决定（DR-R13-1）。说明是 `the temp file <T> is <种类>, not a regular file; …` 时
-        （Linux，R14-1：临时文件被换成了链接、FIFO 等），或 `the temp file <T> has <n> links, not 1 …` 时（Linux，R15-1：临时文件
-        还有别的名字），同样停下，不要动 T、它的别的名字和它指向的文件，做法见回滚第 3 步 `failed` 里临时文件的一条。说明是
+        （Linux，R14-1：临时文件被换成了链接、FIFO 等），或 `the temp file <T> has <n> links, not 1 …` 且 `<n>` 大于 1 时（Linux，
+        R15-1：临时文件还有别的名字），同样停下，不要动 T、它的别的名字和它指向的文件，做法见回滚第 3 步 `failed` 里临时文件的一条；
+        链接数是 0 时不同（R17-2）：T 在这次打开之后被另一个服务进程删掉了，没有别的名字，重新运行 `publish-maintenance` 即可。说明是
         `invalid path: the report path <P> is a symbolic link; replace or remove it by hand` 时（R15-4：P 在暂存之后才变成符号链接），
         按回滚第 3 步 `failed` 里 P 是符号链接的一条处理；是 `the access ACL of <P> changed while it was read; nothing was renamed`
         时（Linux，R15-3），等没有人在改 P 的 ACL 或权限时重跑即可
@@ -278,7 +279,8 @@ WHERE target_kind = 'article' AND target_id = ?;
         1. **先**查这个路径上的其他记录，不分分类、日期与状态，在动这个链接、做任何 `--force` 之前：
            `SELECT id, category_key, report_date, state, local_stored_at, local_pending_rename FROM publish_records WHERE local_path =
            '<P>' AND id <> <ID> AND local_stored_at IS NOT NULL ORDER BY id;`
-           `<P>` 是消息里的路径，拼写与 `local_path` 相同（其中的 `'` 写成 `''`），`<ID>` 是被拒的这条记录。与发布时的路径占用检查一样按
+           `<P>` 是消息里的路径，拼写与 `local_path` 相同（其中的 `'` 写成 `''`），`<ID>` 是被拒的这条记录。PostgreSQL 上先执行
+           `SET standard_conforming_strings = on;`（9.1 起的默认），让 `<P>` 里的反斜杠按字面比较（DR-R17-3）。与发布时的路径占用检查一样按
            `local_path = …` 的拼写比较：经别的拼写、别的链接到达同一文件的记录查不出来。
            - 查得到任何一行：**停下**——链接留着，不要 `--force`，交给人。这是路径碰撞（另一条记录，可能是另一个分类、另一天的，登记
              的就是这个 P：删掉或换掉链接，它的报告就从登记的路径上消失了，而它没有标记可供恢复），或是一条已提交、还没就位的记录
@@ -295,7 +297,7 @@ WHERE target_kind = 'article' AND target_id = ?;
         之后的日报；之后按 active 键核实，才恢复这个分类的普通发布
 
    `--absent` 的记录报告日期是**今天**，或是**昨天**而文章已接近选稿窗口下沿时，先查这个分类、这一天还有没有已发布、已确认
-   找到或仍未决的记录（DR-R9-6）：
+   找到或仍未决的记录（DR-R9-6；在 PostgreSQL 上，这一节的查询之前先执行 `SET standard_conforming_strings = on;`，DR-R17-3）：
    ```sql
    SELECT id, state, idempotency_key FROM publish_records
    WHERE category_key = '<K>' AND report_date = '<D>'
@@ -508,7 +510,8 @@ WHERE target_kind = 'article' AND target_id = ?;
           **不要**手工清标记，也不要走 G2 人工出口（DR-R13-2）；
         - P 的访问 ACL 在读取期间变了（Linux，R15-3）：`not completed: local IO failure: the access ACL of <P> changed while it was
           read; nothing was renamed`。ACL 读了两次，两次不同：有人正在改 P 的 ACL 或权限。ADR 0012 支持的模型（Develata L2、M1）里，
-          发布进行时只有服务账号的进程写输出树，人工改动只在写者都停下时做，也没有管理员与发布并发地改 P 的 ACL 或权限。什么都没改名，P 不变，标记保留，T 是 0600。确认没有人（管理员、别的工具）还在改 P 之后，再运行
+          发布进行时只有服务账号的进程写输出树；人工改动只在写者都停下时做，而且只做运行手册让做的那些（Develata P2）；也没有管理员与
+          发布并发地改 P 的 ACL 或权限。什么都没改名，P 不变，标记保留，T 是 0600。确认没有人（管理员、别的工具）还在改 P 之后，再运行
           `publish-maintenance`；
         - P 是符号链接（R15-4，Develata L1）：`not completed: invalid path: the report path <P> is a symbolic link; replace or remove it
           by hand`。P 在这条记录暂存之后才变成了链接；发布从不替换最后一级的链接（替换会让链接目标所在目录的访问限制失效）。什么都没
@@ -576,14 +579,15 @@ WHERE target_kind = 'article' AND target_id = ?;
       收紧为 0600，之后才看 P、探测默认创建权限、设最终权限，最后改名：
       - 收紧之前就停下：T 保持它之前的权限（可能是之前某次尝试留下的最终权限与 ACL，权限没有确认）。包括 R11-1 的目录拒绝（报告路径
         通向另一个目录、目录解析不出——这时还没有打开 T），T 不是普通文件、链接数不是 1，读 T（`lstat`）、打开 T、`fstat` 失败，加锁
-        失败，以及收紧本身失败；
+        失败；
+      - 收紧本身（第一次 `fchmod(0600)`）失败：T 的权限没有确认——例如 ext4 可能已经改了权限位，在 ACL 上才失败（DR-R17-3）；
       - 收紧做完、最终权限还没设：T 是 0600。包括 P 是符号链接、ACL 读取期间变了、J1 拒绝、读 ACL 或 P 的属主、权限失败、默认权限
         探测失败、移除继承来的 ACL 失败。手工改名得到的报告别的 uid 读不了，原来的权限也丢了（DR-R10-1）；
       - 最终 chmod 失败（`cannot set the mode <八进制> on the temp file <T>: …`）：T 的权限没有确认；
       - 复制 ACL（`fsetxattr`）失败：T 已尽力再收紧，消息说成没成（`the temp file was made private again (mode 600)`，或
         `… could not be made private again (<错误>): its permissions are not confirmed`）；
       - 最终权限已装上、改名失败：T 带着最终权限——替换 P 时是 P 的（权限位与 ACL，DR-R13-2），新报告时是默认创建权限，以及从目录
-        默认 ACL 继承来的具名项；
+        默认 ACL 继承来的具名项（复用之前某次留下的 T 时，还有它原有的具名项）；
       - 已改名、目录 fsync 失败：T 的名字已经不在，P 已就位。
 
       从备份恢复、复制或迁移过输出目录之后（例如上面把输出目录从 NFS 迁到本地文件系统），重新运行 `publish-maintenance` 之前，先核对
