@@ -222,10 +222,12 @@ not a regular file; nothing was renamed`；然后先 `fchmod(0600)`；P 有 ACL 
 `fremovexattr` 再 `fchmod`；`ENOTSUP` 时只 `fchmod`。T 在各步之后的样子按最后完成的一步（ADR 0012 §3 R16 的表：收紧之后、最终权限
 之前的拒绝为 0600，最终 chmod 失败时权限未确认，`fsetxattr` 失败后再次收紧，最终权限装上之后改名失败则带最终权限）；收紧之前的
 拒绝或失败 T 保持原样。其它 Unix 仍按路径 chmod。
-**R16**（第 11 轮，M1–M4）：Linux 上 T 以 `O_RDWR`（不截断、不追加、不创建）打开，NFS 上的排他 `flock` 才可行；只在 `EACCES`
-（属主不能写的旧 T）时改以 `O_RDONLY` 打开，加锁之前从不修改 T 的权限。输出树必须位于 `flock` 对所有发布进程都有效的文件系统：本地
-文件系统、带服务端锁的 NFS，或所有写入者都在同一主机时的 `local_lock=flock`；锁不起作用（`ENOLCK`、`EOPNOTSUPP`）的挂载不受支持，
-发布停在 `cannot lock the temp file <T>: …; nothing was renamed`、保留标记。
+**R16 / R17**（第 11、12 轮）：R16 曾以 `O_RDWR` 打开 T（为了 NFS 上的排他锁），R17 按 P1 撤回：Linux 上 T 以 `O_RDONLY`
+（`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`）打开，没有回退，加锁之前从不修改 T 的权限。**输出树必须在本地文件系统上**（P1，取代
+M3）：所有 NFS 配置（包括 `local_lock=flock|all`）与其它网络或 FUSE 文件系统都不受支持；NFS 上加锁得 `EBADF`，发布停在
+`cannot lock the temp file <T>: Bad file descriptor (os error 9); nothing was renamed`、保留标记，这是有意的失败关闭（`ENOLCK`、
+`EOPNOTSUPP` 同样）。链接数为 0（R17-2）报 `the temp file <T> was removed after it was opened (it has no other name); nothing was
+renamed`。
 **R15**（第 10 轮，L1 / L2；ADR 0012 §3，含"支持的威胁模型"）：发布在所有平台上拒绝替换 P 处的末级符号链接——暂存时（不提交，
 记录以 `invalid_path` 失败）与提交时（P 之后才变成链接，保留标记）都是 `the report path <P> is a symbolic link; replace or remove it
 by hand`，上面"链接 P 不移除继承的 ACL"一项不再适用；Linux 上 T 的描述符在 `fstat` 之后要求 `st_nlink == 1`（否则 `the temp file <T>
