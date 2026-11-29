@@ -677,13 +677,13 @@ fn named(message: String, error: &std::io::Error) -> PublishError {
 /// at P at all (R15-5: a failure later leaves T private):
 /// 1. T must be a regular file: checked by `lstat` before it is opened (a
 ///    device found there is not opened; one swapped in between the `lstat`
-///    and the open still is), then opened with `O_RDWR | O_NOFOLLOW |
-///    O_NONBLOCK` (and `O_CLOEXEC`, std's default; R16-1: on `EACCES` only,
-///    `O_RDONLY` instead) and checked again on the descriptor (`fstat`);
-///    anything else is refused, naming T.
+///    and the open still is), then opened with `O_RDONLY | O_NOFOLLOW |
+///    O_NONBLOCK` (and `O_CLOEXEC`, std's default; R17-1) and checked again
+///    on the descriptor (`fstat`); anything else is refused, naming T.
 /// 2. R15-1: its inode must have one link (`st_nlink == 1`): a T that is
 ///    also another name of a report Q is refused before any permission
-///    write, so a refusal never changes Q.
+///    write, so a refusal never changes Q; 0 links (R17-2) is T removed
+///    after it was opened.
 /// 3. R15-2: `flock(LOCK_EX)`, waiting for another commit of the same T,
 ///    then T's path must still name this inode (`lstat` against `fstat`:
 ///    device and inode). If T is gone or names another inode, the other
@@ -715,24 +715,18 @@ fn prepare_temp_blocking(temp: &Path) -> Result<Option<PreparedTemp>, PublishErr
             ));
         }
     }
-    let open = |write: bool| {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(write)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(temp)
-    };
-    // R16-1 (round 11 N1, M3): read-write, because on NFS an exclusive
-    // flock needs a descriptor open for writing (flock(2)); never
-    // truncated, appended to or created, and nothing is written through it.
-    // A temp file its owner may not write (an old one left with P's mode
-    // after a failed rename) gives `EACCES`, and only then is it opened
-    // read-only: its permissions are not changed before the lock.
-    let opened = match open(true) {
-        Err(error) if error.raw_os_error() == Some(libc::EACCES) => open(false),
-        opened => opened,
-    };
-    let file = match opened {
+    // R17-1 (P1, round 12 X1-X3; R16-1 reverted): read-only, as at 8666289.
+    // A read-only open does not copy T up on OverlayFS (a write open would,
+    // splitting a hard link before the `nlink` check below), and an
+    // immutable or fs-verity T can still be opened (a write open gets
+    // `EPERM`). On NFS the exclusive flock below then fails with `EBADF`
+    // (flock(2) wants a descriptor open for writing there): NFS is
+    // unsupported, and that is its fail-closed outcome.
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(temp)
+    {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
@@ -745,6 +739,8 @@ fn prepare_temp_blocking(temp: &Path) -> Result<Option<PreparedTemp>, PublishErr
             ));
         }
     };
+    #[cfg(test)]
+    hooks::run("after_open", temp);
     let own = file.metadata().map_err(|error| {
         named(
             format!(
@@ -757,13 +753,25 @@ fn prepare_temp_blocking(temp: &Path) -> Result<Option<PreparedTemp>, PublishErr
     if !own.is_file() {
         return Err(not_regular(file_kind(&own.file_type())));
     }
-    if own.nlink() != 1 {
-        return Err(PublishError::LocalIoError(Error::other(format!(
-            "the temp file {} has {} links, not 1 (another name of the same file exists); \
-             nothing was renamed",
-            temp.display(),
-            own.nlink()
-        ))));
+    // R17-2: 0 links is T removed after it was opened (by another service
+    // process, a superseding commit's discard say); more than 1 is another
+    // name of the same file. Either way nothing is changed.
+    match own.nlink() {
+        1 => {}
+        0 => {
+            return Err(PublishError::LocalIoError(Error::other(format!(
+                "the temp file {} was removed after it was opened (it has no other name); \
+                 nothing was renamed",
+                temp.display()
+            ))));
+        }
+        links => {
+            return Err(PublishError::LocalIoError(Error::other(format!(
+                "the temp file {} has {links} links, not 1 (another name of the same file \
+                 exists); nothing was renamed",
+                temp.display()
+            ))));
+        }
     }
     #[cfg(test)]
     hooks::run("before_lock", temp);
@@ -2109,19 +2117,20 @@ mod tests {
             flags & libc::O_ACCMODE
         }
 
-        /// R16-1 (round 11 N1, M3): the temp file is opened for reading and
-        /// writing (never truncated, appended to or created), so that its
-        /// exclusive `flock` works on NFS too, where flock(2) requires a
-        /// descriptor open for writing.
+        /// R17-1 (P1, round 12 X1-X3): the temp file is opened read-only, as
+        /// at 8666289: a write open would copy T up on OverlayFS (splitting a
+        /// hard link before the `nlink` check) and fails with `EPERM` on an
+        /// immutable or fs-verity T. (On NFS the exclusive `flock` then fails
+        /// with `EBADF`: unsupported, fail closed.)
         #[tokio::test]
-        async fn a_temp_is_opened_for_reading_and_writing() {
+        async fn a_temp_is_opened_read_only() {
             let dir = tempfile::tempdir().unwrap();
             let temp = write_temp(dir.path(), b"new").await.unwrap();
             assert_eq!(mode_of(&temp), 0o600);
 
             let prepared = prepare_temp_blocking(&temp).unwrap().unwrap();
 
-            assert_eq!(access_mode(&prepared.file), libc::O_RDWR);
+            assert_eq!(access_mode(&prepared.file), libc::O_RDONLY);
             assert_eq!(
                 std::fs::read_to_string(&temp).unwrap(),
                 "new",
@@ -2129,12 +2138,13 @@ mod tests {
             );
         }
 
-        /// R16-1 (M3): a temp file its owner may not write (an old one left
-        /// with P's `0444` after a failed rename) is opened read-only instead
-        /// (`EACCES` only) and still commits. Needs a uid that is not root:
-        /// root never gets `EACCES` (skipped, with a message).
+        /// R16 / R17-1 (guard): a temp file its owner may not write (an old
+        /// one left with P's `0444` after a failed rename) commits on a local
+        /// file system, and is tightened to 0600 only after the lock. Needs a
+        /// uid that is not root, for whom write access to a 0444 file is
+        /// really denied (root: skipped, with a message).
         #[tokio::test]
-        async fn a_read_only_temp_is_opened_read_only_and_still_commits() {
+        async fn a_temp_its_owner_cannot_write_still_commits() {
             // SAFETY: geteuid has no preconditions.
             if unsafe { libc::geteuid() } == 0 {
                 eprintln!("skipped: root never gets EACCES");
@@ -2164,8 +2174,49 @@ mod tests {
             let other = write_temp(dir.path(), b"other").await.unwrap();
             std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o444)).unwrap();
             let prepared = prepare_temp_blocking(&other).unwrap().unwrap();
-            assert_eq!(access_mode(&prepared.file), libc::O_RDONLY, "the fallback");
+            assert_eq!(access_mode(&prepared.file), libc::O_RDONLY);
             assert_eq!(mode_of(&other), 0o600, "tightened after the lock");
+        }
+
+        /// R17-2 (round 12): T removed after it was opened (here between the
+        /// open and its `fstat`, as another service process's discard would)
+        /// has 0 links: refused, and the message says so instead of pointing
+        /// at another name that does not exist. Nothing is renamed; P is as
+        /// it was.
+        #[tokio::test]
+        async fn a_temp_removed_after_its_open_is_refused_as_removed() {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("ai")).unwrap();
+            let dest = dir.path().join("ai/report.md");
+            std::fs::write(&dest, "old").unwrap();
+            let target = LocalFsTarget::new(dir.path().to_path_buf());
+            let staged = target
+                .stage_local(&report_at("ai/report.md", "new"))
+                .await
+                .unwrap()
+                .unwrap();
+            let gone = Path::new(&staged.temp_path).to_path_buf();
+            let removed = gone.clone();
+            hooks::set("after_open", &gone, move || {
+                std::fs::remove_file(&removed).unwrap();
+            });
+
+            let refused = target
+                .commit_staged_local(&staged.temp_path, &staged.local_path)
+                .await
+                .unwrap_err()
+                .to_string();
+
+            assert!(
+                refused.contains(&format!(
+                    "the temp file {} was removed after it was opened (it has no other name); \
+                     nothing was renamed",
+                    gone.display()
+                )),
+                "{refused}"
+            );
+            assert!(!refused.contains("another name"), "{refused}");
+            assert_eq!(std::fs::read_to_string(&dest).unwrap(), "old");
         }
 
         /// Starts a commit of `staged` on its own task.
