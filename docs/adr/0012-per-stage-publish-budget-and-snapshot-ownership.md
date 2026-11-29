@@ -23,7 +23,10 @@
   读两次、不一致即拒绝；`st_nlink != 1` 的临时文件在任何权限写入之前拒绝；同一临时文件的提交以 `flock` 串行，取得锁后复核路径
   仍指向该 inode；(4) umask 列为残留）、L2（第 11 轮为收尾审查，ADR 写明支持的威胁模型，见 §3"支持的威胁模型"）；2026-11-28 R16：
   M1（L2 第一条的含义：发布期间只有服务帐号的进程写输出树，其并发在模型之内，运维只在停掉写入者之后做手工修改）、M2（R16 只修 NFS
-  上的锁并加强锁的测试，其余列为残留）、M3（支持带服务端锁的 NFS；`flock` 不起作用的挂载不受支持）、M4（第 12 轮为收尾审查））
+  上的锁并加强锁的测试，其余列为残留）、M3（支持带服务端锁的 NFS；`flock` 不起作用的挂载不受支持）、M4（第 12 轮为收尾审查）；
+  2026-11-29 R17：P1（输出树必须在本地文件系统上，**取代 M3**：撤回 R16-1 的读写打开，NFS 与其它网络或 FUSE 文件系统一律不受支持，
+  NFS 上以 `EBADF` 失败关闭）、P2（第 12 轮 X4 列为残留；M1 的手工修改限于 runbook 指示的那些，运维造成的其它 T 状态在模型之外）、
+  P3（R17 一并修第 12 轮的非阻断发现，step-3 的遗留 `.exit` 与并发编号列为残留））
 - 来源：RSS-AI-News 审计报告 2026-11-21（main `f420d95`），§2 P1 第 5、6、7 项与 §2 表格"多报告重试会重复建 commit"；
   Codex 盲审与对抗核查均判 BLOCKER / SHOULD_FIX，复核后机制全部成立
 
@@ -536,19 +539,46 @@ R16（第 11 轮，M1–M4；M2：代码只有 R16-1、R16-2，其余列为残�
 
 测试（Linux 容器）：`a_temp_is_opened_for_reading_and_writing`（0600 的 T，描述符 `fcntl(F_GETFL) & O_ACCMODE == O_RDWR`，在
 8666289 失败）、`a_read_only_temp_is_opened_read_only_and_still_commits`（`0444` 的 T，以非 root 的 uid 10001 运行：经回退照常提交，
-描述符为 `O_RDONLY`，锁之后收紧为 0600；root 不会得 `EACCES`，跳过并说明）。
+描述符为 `O_RDONLY`，锁之后收紧为 0600；root 不会得 `EACCES`，跳过并说明）。（R17-1 撤回读写打开：前者换成断言 `O_RDONLY` 的
+`a_temp_is_opened_read_only`，后者改名为守卫 `a_temp_its_owner_cannot_write_still_commits`，见下。）
 
-临时文件 T 的状态按最后完成的一步（Linux；取代上文 R14-1、R15-5 中"收紧之后的任何失败 T 都是 0600"的说法）：
+临时文件 T 的状态按最后完成的一步（Linux；取代上文 R14-1、R15-5 中"收紧之后的任何失败 T 都是 0600"的说法；R17 修订）：
 
 | 最后完成的一步 | T 的样子 |
 |---|---|
+| 收紧（第一次 `fchmod(0600)`）本身失败（`cannot make the temp file <T> private (mode 600): …`） | 权限未确认（ext4 可能已更新了模式、再在 ACL 上失败），不能当作"原样" |
 | 已收紧，最终权限尚未设置（此后的拒绝：P 是链接、J1、ACL 读取期间变化，以及读取 P 失败、默认权限探测失败） | 0600 |
 | 最终的 chmod 失败（`cannot set the mode …`） | 权限未确认 |
 | `fsetxattr` 失败 | 已再次收紧，消息写明是否做到（`made private again` / `could not be made private again`） |
-| 最终权限已装上，改名失败 | 带最终权限：P 的（权限位与 ACL），或默认创建权限连同继承的具名项 |
+| 最终权限已装上，改名失败 | 带最终权限：P 的（权限位与 ACL），或（新报告）默认创建权限连同 T 已有的具名项——继承的，或重用的 T 在上一次尝试中已带上的 |
 | 已改名，目录 fsync 失败 | T 的名字已不在，P 已就位 |
 
-收紧之前的拒绝或失败（R11-1 的目录不一致、T 不是普通文件、链接数不是 1、打开、`fstat`、加锁、收紧本身失败）T 保持原样。
+收紧之前的拒绝或失败（R11-1 的目录不一致、T 不是普通文件、链接数不是 1、打开、`fstat`、加锁）T 保持原样。
+R17（第 12 轮，P1–P3；P1 取代 M3）：
+- R17-1（P1）：撤回 R16-1。T 回到以 `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` 打开（同 8666289，第 11、12 轮都审过），没有
+  读写打开、没有回退；锁、各项检查与顺序不变。原因是第 12 轮的 X1–X7（实施者 B 的实验 E1–E4，`<scratchpad>/r16/round12/`）：
+  - X1：OverlayFS `index=off` 时，写方式打开会把下层与 Q 硬链接的 T 复制上来，在 `nlink` 检查之前拆开链接，Q 的字节被提交（读代码与
+    内核文档得出，未实测）。
+  - X2：不可变且与 Q 硬链接的 T，写方式打开得 `EPERM`，53a0132 的运维文字要求清除不可变位，会连 Q 一起改。E4(b)：8666289 以
+    `has 2 links` 拒绝，R16 报 `cannot open … Operation not permitted`。
+  - X3：fs-verity 的 T 写方式打开得 `EPERM`、没有回退，标记永久保留（8666289 照常提交；读 `fs/verity/open.c` 推断，E4(c) 因虚拟机
+    内核没有 `CONFIG_FS_VERITY` 未能测）。
+  - X4：从备份恢复、字节与名字不符的 T 被改名为 P、清掉标记——内容只在 T 不在时核对。E3：8666289 与 R16 在本地 ext4 上结果相同，
+    PRE_EXISTING；R16 的 NFS `chmod u+w` 路径把它带到了 NFS。按 P2 列为残留。
+  - X5：NFSv4 上读 `system.posix_acl_access` 得 `EOPNOTSUPP`、按"不支持"只复制权限位；E1：替换之后属组成员能读 P，具名读者反而不能。
+  - X6：两个 NFS 客户端，后到者锁后的 `statx(T)` 来自自己的缓存，在前者改名之后仍匹配，于是对已是 P 的 inode `fchmod(0600)`，P 最终
+    为 `0600`（E2，两个独立客户端，2 次中 2 次）。
+  - X7：同一主机上对同一导出的两个 `nosharecache` 挂载，一处的 `flock` 不排斥另一处，两者都提交（E2，同主机两挂载，2 次中 2 次）。
+
+  X1–X3 随只读打开消失（只读打开不复制上来，也不得 `EPERM`）；X5–X7 都在 NFS 上，按 P1 在模型之外；N1 的行为——NFS 上
+  `cannot lock the temp file <T>: Bad file descriptor (os error 9); nothing was renamed`，标记保留、什么都没改名——成为写明的失败关闭。
+- R17-2（P3）：链接数为 0 的消息改为 `the temp file <T> was removed after it was opened (it has no other name); nothing was renamed`
+  （此前误称存在另一个名字）；大于 1 时不变；行为不变（仍是错误、标记保留，下一次 maintenance 按临时文件已不在处理）。
+
+测试（Linux 容器）：`a_temp_is_opened_read_only`（描述符 `O_RDONLY`，在 b6b554b 失败）、
+`a_temp_removed_after_its_open_is_refused_as_removed`（经 `cfg(test)` 的 `after_open` 暂停点在打开与 `fstat` 之间删除 T，得新消息；
+在 b6b554b 加上同一暂停点后失败）、守卫 `a_temp_its_owner_cannot_write_still_commits`（`0444` 的 T 在本地文件系统上照常提交，以
+uid 10001 运行）；R16-2 的锁探测保留。
 J2（2026-11-27，仅文档；回滚 runbook 由实现者 B 维护）：撤回 I2 对目录情形的扩大，G2 的手工出口收回到 `report_missing`。R11-1 的
 "now resolves to the directory …"与"the directory <暂存目录> the report of <P> was staged in cannot be resolved"在回滚第 3 步都是
 停止：不改指链接、不重建、不清标记，回滚等人工处理。"the directory <P 所在目录> of the report path <P> cannot be resolved"按消息里的
@@ -611,24 +641,27 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
 需运维处理（恢复凭据 / 分支，或按 §Consequences 的人工核对步骤）。比对之前的永久错误不在此列：目标漂移（`remote_target_mismatch`）
 与永久的渲染错误仍直接 `failed`（C 非空时为 failed-unknown：永久渲染错误的行由 settle 查找、运维判定，目标漂移的行属于上文
 "settle 够不到的行"）。
-#### 支持的威胁模型（L2，2026-11-27；M1、M3，2026-11-28）
+#### 支持的威胁模型（L2，2026-11-27；M1，2026-11-28；P1、P2，2026-11-29）
 
 本地报告写入（发布的本地存储、maintenance 的改名、`rebuild-report --output`）按下面的模型保证；需要模型之外条件的发现记为残留
-（OUT_OF_MODEL），不算 BLOCKER（第 11 轮只有 R15 引入、第 12 轮只有 R16 引入且在模型之内的 BLOCKER 才阻断）：
+（OUT_OF_MODEL），不算 BLOCKER（第 11 轮只有 R15 引入、第 12 轮只有 R16 引入、第 13 轮只有 R17 引入且在模型之内的 BLOCKER 才
+阻断）：
 - **发布进行期间，只有服务帐号的进程写输出树**（M1）。该帐号运行 scheduler、maintenance、publish、publish-all、run 与
-  rebuild-report；它的多个进程可以同时运行，这种并发在模型之内。运维只在停掉所有写入者之后做手工修改（删除或替换链接、chmod、
-  对临时文件的任何操作），runbook 已如此要求。需要另一个写入者与发布同时动作的发现都在模型之外，即使那个写入者是善意的（例如有人
+  rebuild-report；它的多个进程可以同时运行，这种并发在模型之内。运维只在停掉所有写入者之后做手工修改，**且只做 runbook 指示的
+  修改**（P2；例如删除或替换链接、chmod）。运维造成的其它临时文件状态都在模型之外，例如 T 的硬链接、`chattr +i`、fs-verity、
+  字节与名字不符的恢复、在 T 上的 bind mount。需要另一个写入者与发布同时动作的发现都在模型之外，即使那个写入者是善意的（例如有人
   在检查与改名之间在 P 处建了链接）。
 - 没有管理员在发布进行的同时修改 P 的 ACL 或权限位（R15-3 只能发现两次 ACL 读取之间的变化）。
 - 进程的 umask 保留属主的读、写位。
-- **输出树所在的文件系统上，`flock` 对所有向它发布的进程都有效**（M3）：本地文件系统；带服务端锁的 NFS；`local_lock=flock` 只在
-  所有写入者都在同一台主机上时可用。锁不起作用的挂载（`flock` 报 `ENOLCK`、`EOPNOTSUPP`）不受支持：发布以 `cannot lock the temp file
-  <T>: …; nothing was renamed` 停下，标记保留。
+- **输出树位于本地文件系统上**（P1，取代 M3）。所有 NFS 配置都不受支持——包括锁看起来有效的 `local_lock=flock|all`——其它网络或
+  FUSE 文件系统也不受支持。在带服务端锁的 NFS（NFSv4，以及 `local_lock=none` 的 NFSv2/v3）上，以只读描述符取 `flock(LOCK_EX)`
+  得 `EBADF`，发布停在 `cannot lock the temp file <T>: Bad file descriptor (os error 9); nothing was renamed`：标记保留、什么都没
+  改名，这是有意的失败关闭；`flock` 报 `ENOLCK`、`EOPNOTSUPP` 的挂载同样停下。
 
 在此之内，同一临时文件的并发提交由 `flock` 串行——**只在 Linux 上**（其它 Unix 与 Windows 不取锁），且只约束同样取锁的本服务
 进程；途中目录被换成越界链接等检查—使用竞态按 plan/04 §4.1 的"已接受风险"处理。
 
-**残留（2026-11-25，R9 之后仍未处理；2026-11-26 R10、R11、R12 与 2026-11-27 R13、R14、R15 与 2026-11-28 R16 增补，每条待 Develata 的 D3 签认；D3：本版本引入的问题与承诺修复而未修复的问题
+**残留（2026-11-25，R9 之后仍未处理；2026-11-26 R10、R11、R12 与 2026-11-27 R13、R14、R15、2026-11-28 R16 与 2026-11-29 R17 增补，每条待 Develata 的 D3 签认；D3：本版本引入的问题与承诺修复而未修复的问题
 之外，v0.10.4 既有的问题一并列于此）**：
 - **"P 不存在"与改名之间的窗口**（R16，OUT_OF_MODEL（M1），b94d676 起即如此，待 Develata 的 D3 签认）：判断 P 不存在之后、改名之前
   在 P 处建的链接会被改名替换。
@@ -641,11 +674,15 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
 - **同一 P 的两次首次创建、umask 不同**（R16，PRE_EXISTING，待 Develata 的 D3 签认）：后一次可能装上更宽的权限。
 - **权限位没有属主读位的旧 T**（R16，PRE_EXISTING，待 Develata 的 D3 签认）：改名失败后 T 带着 P 的最终权限；若其中没有属主读位，
   下一次提交打开 T 在收紧之前就得 `EACCES`。
-- **NFS 上只读的旧 T 无法加锁**（R16 / M3，待 Develata 的 D3 签认）：属主没有写权限的 T 以 `O_RDONLY` 打开，NFS 上 `flock` 得
-  `EBADF`（`cannot lock …`），标记保留；运维路径：停掉写入者后核对 T（普通文件、一个链接、属主是服务 uid），`chmod u+w` 再重跑
-  maintenance（runbook 由实现者 B 维护）。
-- **`flock` 不起作用的挂载不受支持**（R16 / M3，待 Develata 的 D3 签认）：`ENOLCK`、`EOPNOTSUPP` 时发布停在 `cannot lock …`、
-  标记保留；需要把输出移到受支持的文件系统上（见上文"支持的威胁模型"）。
+- **NFS 与其它网络文件系统不受支持**（R17 / P1，取代 M3 的两条 NFS 残留，待 Develata 的 D3 签认）：输出树必须在本地文件系统上；
+  NFS 上发布以 `cannot lock the temp file <T>: Bad file descriptor (os error 9); nothing was renamed` 失败关闭、标记保留
+  （`ENOLCK`、`EOPNOTSUPP` 的挂载同样停下）；运维路径是停掉写入者、把整个输出树（含隐藏的 `.rss-ai-news.*.tmp`）移到同一配置路径的
+  本地文件系统上再重跑 maintenance（runbook 由实现者 B 维护）。
+- **字节与名字不符的 T 被改名提交**（R17 / P2，第 12 轮 X4，PRE_EXISTING，待 Develata 的 D3 签认）：内容只在 T 已不在时按名字里的
+  blob id 核对；T 仍在时（例如从备份恢复了字节不同的 T）直接改名为 P、清标记。P2：恢复备份之后、重跑 maintenance 之前，runbook
+  要求逐个核对有标记的 T 的内容与名字里的 40 位十六进制 blob id，不符即停下交接。
+- **step 3 的遗留 `.exit` 与并发编号**（R17 / P3，PRE_EXISTING，低，待 Develata 的 D3 签认）：step-3 的编号只看 `.json`，遗留的
+  `.exit` 会被覆盖；两个同时运行的 shell 可能取到同一编号。
 - **去掉属主读位的 umask**（R15 / L1 第 10 轮 (4)，L2 支持模型之外，待 Develata 的 D3 签认）：umask 去掉属主的读位（例如 `0477`）时，
   T 以 `0200` 创建；写入用创建时的描述符完成，但 Linux 上提交以 `O_RDONLY` 重新打开 T，非 root 进程得 `EACCES`，提交（与之后每次
   maintenance）一直失败，标记保留。
