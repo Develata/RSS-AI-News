@@ -168,8 +168,8 @@ shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的
 `sqlite3 -readonly data/rss-ai-news.db`（库的位置按 `[database].sqlite_path`；只有 G2 的 UPDATE 不加 `-readonly`）；PostgreSQL
 运行 `psql '<URL>' -X`，会话里**先**执行 `SET standard_conforming_strings = on;`，再执行查询。SQL 里的值写在单引号里，其中每个
 `'` 写成 `''`。shell 命令里填的值（`<P>`、`<T>`、`<目录>`）也写在单引号里（命令里印成 `'<P>'` 的，替换引号里面的部分），其中
-每个 `'` 写成 `'\''`。`<URL>` 是连接 URI，其中的 `%`、`$`、`` ` ``、`\`、`"`、`'` 都写成百分号编码（`%25`、`%24`、`%60`、`%5C`、
-`%22`、`%27`），这样它在单引号、双引号里都原样传给 `psql`、`pg_restore`。
+每个 `'` 写成 `'\''`。`<URL>` 是连接 URI，其中的 `%`、空格、`$`、`` ` ``、`\`、`"`、`'` 都写成百分号编码（`%25`、`%20`、`%24`、
+`%60`、`%5C`、`%22`、`%27`；psql 不接受 URI 里的空格），这样它在单引号、双引号里都原样传给 `psql`、`pg_restore`。
 1. 核对镜像：`docker compose -f docker-compose.scheduler.yml config --images` 显示 compose **实际生效**的镜像，应只输出目标
    `<version>-scheduler`。插值时宿主 shell 里 `export` 过的 `RSS_AI_NEWS_VERSION` 优先于 `.env`，compose 把 `image:` 写死时只改
    `.env` 也无效，这两种情况这里都会暴露；一次性 migrate 经同一服务解析镜像，所以放在 migrate 之前
@@ -660,8 +660,8 @@ shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的
       DR-R18-2）。运行之前，先只读确认服务配置的就是升级后的那个库、它就在（DR-R19-3）：maintenance 按正常写入路径打开库，
       SQLite 的库文件不在时它新建一个空库，exit 0、清单为空，什么都没核对。SQLite：同一服务里 `docker compose -f
       docker-compose.scheduler.yml run --rm --no-deps --entrypoint /bin/ls rss-ai-news-scheduler -ln -- /app/data/rss-ai-news.db`
-      （`[database].sqlite_path` 相对工作目录 `/app`，示例配置即这个路径）要列出一个非空的普通文件；PostgreSQL：在交互式会话里
-      `SELECT version, success FROM _sqlx_migrations ORDER BY version;` 要是 1–11、全为 `t`。不是这样就停下。
+      （`[database].sqlite_path` 相对工作目录 `/app`，示例配置即这个路径）要列出一个非空的普通文件；PostgreSQL：在交互式会话里（`<URL>` 取服务
+      自己的 `DATABASE_URL`）`SELECT version, success FROM _sqlx_migrations ORDER BY version;` 要是 1–11、全为 `t`。不是这样就停下。
       这一次 maintenance 实际要改名的每个临时文件 T，改名之前先核对内容（lease 内的、超过每次 500 条的、已被同一路径更新的提交
       取代的记录照原有规则处理：`within_lease`、`not_taken`，取代时丢弃旧 T、清掉它的标记，DR-R19-3）。T 的名字
       `.rss-ai-news.<40 位十六进制>.<…>.tmp` 里的 40 位十六进制是这份报告内容的 git blob id；从 T 读出的字节算出的 blob id 必须与它
