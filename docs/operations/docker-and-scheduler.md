@@ -193,7 +193,9 @@ docker run --rm --env-file .env \
    `publish_local_rename_pending` 说 `now resolves to the directory …`（路径上的链接在提交之后改指过），或暂存目录 `cannot be
    resolved` 时，停下：不要改指链接（链接常被同一分类同一年的多份日报共用，改回去会遮住只在当前目标里的报告），不要重建，不要手工
    清标记；按清单回滚第 3 步的停下清单记下，等人决定（DR-R13-1）；说明是临时文件 `is <种类>, not a regular file`，或 `has <n>
-   links, not 1` 且 `<n>` 大于 1 时（Linux，R14-1、R15-1）同样停下，不要动临时文件、它的别的名字和它指向的文件；说明是
+   links, not 1` 且 `<n>` 大于 1 时（Linux，R14-1、R15-1），或 `does not hold the report its name records` / `has no blob id in
+   its name` 时（R18-1：内容与名字不符，或名字里没有 blob id），同样停下，不要动临时文件、它的别的名字和它指向的文件，不清标记；
+   说明是 `cannot read the temp file <T> to check what it holds` 时排除原因后重跑；说明是
    `the temp file <T> was removed after it was opened (it has no other name); nothing was renamed` 时（R17-2，链接数为 0）临时文件是在打开之后被另一个服务进程删掉的，没有别的名字：重跑并以新结果为准；说明是 `the report path <P> is a
    symbolic link; replace or remove it by hand` 时（R15-4），有意识地手工替换或删除这个链接、写进 handoff 再重跑；发布时报告路径
    的最后一级就是符号链接，记录以 `invalid_path` 失败、什么都不提交：动这个链接之前，先按 troubleshooting 本地报告一节对这个 P 跑

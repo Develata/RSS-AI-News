@@ -267,7 +267,10 @@ WHERE target_kind = 'article' AND target_id = ?;
         的链接在提交之后改指过），或 `the directory <暂存> … was staged in cannot be resolved` 时，不要改指链接、不要重建、不要手工清
         标记：按回滚第 3 步的停下清单记下来，等人决定（DR-R13-1）。说明是 `the temp file <T> is <种类>, not a regular file; …` 时
         （Linux，R14-1：临时文件被换成了链接、FIFO 等），或 `the temp file <T> has <n> links, not 1 …` 且 `<n>` 大于 1 时（Linux，
-        R15-1：临时文件还有别的名字），同样停下，不要动 T、它的别的名字和它指向的文件，做法见回滚第 3 步 `failed` 里临时文件的一条；
+        R15-1：临时文件还有别的名字），或 `the temp file <T> does not hold the report its name records …` / `… has no blob id in
+        its name …` 时（R18-1：临时文件的内容与名字不符，或名字里没有 blob id），同样停下，不要动 T、它的别的名字和它指向的文件，
+        不清标记，做法见回滚第 3 步 `failed` 里临时文件的一条（`cannot read the temp file <T> to check what it holds: …` 时排除原因
+        后重跑）；
         说明是 `the temp file <T> was removed after it was opened (it has no other name); nothing was renamed` 时不同（R17-2，链接数为 0）：T 在这次打开之后被另一个服务进程删掉了，没有别的名字：重跑并以新结果为准
         （重新运行 `publish-maintenance`，按这一次的结果处理）。说明是
         `invalid path: the report path <P> is a symbolic link; replace or remove it by hand` 时（R15-4：P 在暂存之后才变成符号链接），
@@ -411,8 +414,8 @@ WHERE target_kind = 'article' AND target_id = ?;
 3. **恢复之前**，先让本地报告全部就位，再导出（DR-R10-1）。恢复出的 v0.10.4 库没有 `local_pending_rename` 列：本地已经提交、
    报告却还在临时文件里（没有改名到 `local_path`）的记录，回滚之后再没有任何东西会把它改名到位。
    1. 第 1 步已停掉所有 writer；从最后一个 writer 停下起，至少再等一个发布 lease（`[lease].publish_duration_seconds`，默认
-      600 秒）。然后在 compose 目录（`docker-compose.scheduler.yml` 所在的目录）里，用**升级后**的镜像运行，并保存**这一次**的输出
-      与退出码。`n` 是第几次运行：第一行取下一个还没用过的序号，所以每次运行（包括之后的重跑）都原样执行这一整段，已保存的输出不会
+      600 秒）。在这之前恢复、复制或迁移过输出目录的，先看下面"从备份恢复、复制或迁移过输出目录之后"一段（DR-R18-2）。然后在
+      compose 目录（`docker-compose.scheduler.yml` 所在的目录）里，用**升级后**的镜像运行，并保存**这一次**的输出与退出码。`n` 是第几次运行：第一行取下一个还没用过的序号，所以每次运行（包括之后的重跑）都原样执行这一整段，已保存的输出不会
       被覆盖：
       ```sh
       n=1; while [ -e "maintenance-$n.json" ]; do n=$((n + 1)); done
@@ -524,7 +527,7 @@ WHERE target_kind = 'article' AND target_id = ?;
           它——删除链接不动它的目标；不要改它的目标——把决定和理由写进 handoff，再运行 `publish-maintenance`：P 上没有链接之后，改名
           把这条记录的报告放到 P。这只管最后一级；路径上目录里的链接改指过时，按上面 R11-1 的一条停下；
         - 临时文件本身不对（Linux，R14-1、R15）。这几种都是：什么都没改名，P 不变，标记保留。收紧之前就停下的几种（T 不是普通文件、
-          链接数不是 1、读或打开 T、读 T 的属主、加锁失败），**T 保持原样**——它的权限没有确认，可能是之前某次尝试留下的最终权限与
+          链接数不是 1、读或打开 T、读 T 的属主、加锁失败、内容核对不过或读不出，R18-1），**T 保持原样**——它的权限没有确认，可能是之前某次尝试留下的最终权限与
           ACL，别的 uid 可能读得到；收紧本身失败（`cannot make the temp file <T> private …`）时 T 的权限同样没有确认，而且可能已被改了
           一部分（见下面"不要手工 `mv`"一段，DR-R18-3）：
           - `not completed: local IO failure: the temp file <T> is <种类>, not a regular file; nothing was renamed`，`<种类>` 是 `a symbolic link`、`a directory`、`a FIFO`、`a socket`、`a device` 或 `a special file`：程序不会把
@@ -540,6 +543,13 @@ WHERE target_kind = 'article' AND target_id = ?;
             ——这个进程打开 T 之后，另一个服务进程把 T 删掉了（例如同一路径更新的提交丢弃旧临时文件）。标记保留；不用停下：重跑并以新
             结果为准——重新运行 `publish-maintenance`，按这一次的结果处理（通常是"临时文件已不在"那一支；同一路径更新的提交也可能已经
             清掉了这个标记，DR-R18-3）；
+          - `not completed: local IO failure: the temp file <T> does not hold the report its name records (blob <want>, found <got>); nothing was renamed`（R18-1）：从 T 读出的字节算出的 git blob id（`found`）不是它名字记下的那个
+            （`want`），例如从备份恢复、复制时放进了别的字节；maintenance 若照常改名，会把别的报告放到 P、清掉标记。**停下**，交接：不要
+            删除 T，不要清标记，不要重建；按下面的**停下清单**记下（清单里"消息里的目录"取 T 所在的目录，即 P 的目录），等人决定；
+          - `not completed: local IO failure: the temp file <T> has no blob id in its name, so what it holds cannot be checked; nothing was renamed`（R18-1）：这个版本写出的临时文件名字里都有 blob id，这样的 T 不是它写的。同样
+            **停下**交接，不删 T、不清标记；
+          - `not completed: local IO failure: cannot read the temp file <T> to check what it holds: <错误>; nothing was renamed`（R18-1）：按 `<错误>` 排除原因（例如 T 的权限让服务的 uid 读不了），再运行
+            `publish-maintenance`；仍然报这一条就停下交接；
           - `cannot read the temp file <T>: …`（`lstat`）、`cannot open the temp file <T>: …`、`cannot read the owner of the temp file
             <T>: …`（`fstat`）、`cannot make the temp file <T> private (mode 600): <错误>; its permissions are not confirmed and nothing
             was renamed`：按括号里的操作系统错误排除原因（例如 T 的属主不是 scheduler 时 `Operation not permitted`），再运行
@@ -601,10 +611,10 @@ WHERE target_kind = 'article' AND target_id = ?;
       排除不了的 `report_missing` 或 `failed`：停下，不要继续回滚，不要绕过导出的拒绝。
 
       不要手工 `mv` 临时文件。留下的临时文件 T 的权限看**最后做完的一步**（Linux，R14-1、R15-5、R16；DR-R16-3）。T 先被核对、加锁、
-      收紧为 0600，之后才看 P、探测默认创建权限、设最终权限，最后改名：
+      核对内容（R18-1），再收紧为 0600，之后才看 P、探测默认创建权限、设最终权限，最后改名：
       - 收紧之前就停下：T 保持它之前的权限（可能是之前某次尝试留下的最终权限与 ACL，权限没有确认）。包括 R11-1 的目录拒绝（报告路径
         通向另一个目录、目录解析不出——这时还没有打开 T），T 不是普通文件、链接数不是 1，读 T（`lstat`）、打开 T、`fstat` 失败，加锁
-        失败；
+        失败，以及内容核对（加锁之后、收紧之前，R18-1）不过或读不出；
       - 收紧本身（第一次 `fchmod(0600)`）失败：T 的权限没有确认——例如 ext4 可能已经改了权限位，在 ACL 上才失败（DR-R17-3）；
       - 收紧做完、最终权限还没设：T 是 0600。包括 P 是符号链接、ACL 读取期间变了、J1 拒绝、读 ACL 或 P 的属主、权限失败、默认权限
         探测失败、移除继承来的 ACL 失败。手工改名得到的报告别的 uid 读不了，原来的权限也丢了（DR-R10-1）；
@@ -615,24 +625,14 @@ WHERE target_kind = 'article' AND target_id = ?;
         默认 ACL 继承来的具名项（复用之前某次留下的 T 时，还有它原有的具名项）；
       - 已改名、目录 fsync 失败：T 的名字已经不在，P 已就位。
 
-      从备份恢复、复制或迁移过输出目录之后（例如上面把输出目录从 NFS 迁到本地文件系统），重新运行 `publish-maintenance` 之前，先核对
-      每个带标记的临时文件 T 的内容（Develata P2，DR-R17-2）：T 的名字 `.rss-ai-news.<40 位十六进制>.<…>.tmp` 里的 40 位十六进制是这份
-      报告内容的 git blob id，而 maintenance 只在 T 已不在时才核对内容，T 在时直接改名（ADR 0012 残留）。在宿主上（不需要 git；
-      标准 compose 的 `./output` 就是容器里的 `/app/output`）：
-      ```sh
-      sqlite3 -readonly data/rss-ai-news.db \
-        "SELECT local_pending_rename FROM publish_records WHERE local_pending_rename IS NOT NULL ORDER BY id" |
-        while IFS= read -r t; do
-          T="./output/${t#/app/output/}"
-          [ -e "$T" ] || { echo "absent $T"; continue; }
-          want=$(basename "$T" | sed -n 's/^\.rss-ai-news\.\([0-9a-f]\{40\}\)\..*$/\1/p')
-          got=$({ printf 'blob %s\0' "$(wc -c <"$T" | tr -d ' ')"; cat -- "$T"; } | sha1sum | cut -d' ' -f1)
-          if [ -n "$want" ] && [ "$want" = "$got" ]; then echo "ok $T"; else echo "MISMATCH $T"; fi
-        done
-      ```
-      PostgreSQL 把第一条命令换成 `psql "<升级后的库 URL>" -X -At -c "<同一条 SELECT>"`。有 git 时，`git hash-object -- "$T"` 给出的就是
-      同一个值。`absent` 的那几条，maintenance 自己会核对 P 上的内容。有任何一行 `MISMATCH`：**停下**，交接，不要运行
-      maintenance——它会把内容不对的 T 改名成 P、清掉标记。
+      从备份恢复、复制或迁移过输出目录之后（例如按上面的迁移要求从 NFS 迁过来），照常运行 `publish-maintenance`（Develata S2，
+      DR-R18-2）：改名之前，它对每个带标记的临时文件 T 核对内容。T 的名字 `.rss-ai-news.<40 位十六进制>.<…>.tmp` 里的 40 位十六进制
+      是这份报告内容的 git blob id；从 T 读出的字节算出的 blob id 必须与它相同（R18-1），不同就拒绝：什么都不改、不改名，标记保留。
+      三种拒绝都在上面 `failed` 里临时文件的一条：
+      - `the temp file <T> does not hold the report its name records (blob <want>, found <got>); nothing was renamed`：T 的字节不是名字记下的那份报告（例如恢复、复制时放进了别的字节）。**停下**，交接；不要删除 T，不要清标记；
+      - `the temp file <T> has no blob id in its name, so what it holds cannot be checked; nothing was renamed`：同样**停下**交接（这个版本写出的临时文件名字里都有 blob id），不删 T、不清标记；
+      - `cannot read the temp file <T> to check what it holds: <错误>; nothing was renamed`：按操作系统错误排除原因，再运行 `publish-maintenance`；仍然报这一条就停下交接。
+
    2. 再从升级后的库导出升级以来发布过的记录，以及仍结果未知的记录：记录 id、分类、日期、远端回执
       （`remote_target` / `commit_sha` / `remote_published_at`）、本地回执（`local_path` / `local_stored_at`）、未决写入的证据
       （`unverified_write_path` / `unverified_write_blob_shas` / `unverified_write_authorized_at`）和快照文章 id。在 compose
