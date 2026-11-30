@@ -141,12 +141,16 @@ migration 0011 从 v0.10.4 遗留数据隔离的记录（"legacy"，没有记录
     file>, not a regular file; nothing was renamed`，或它还有别的名字（R15-1）→ `… the temp file <T> has <n> links, not 1 (another
     name of the same file exists); nothing was renamed`（两者都保留临时文件与标记，它指向或共用的文件都不动），或打开之后被另一个
     服务进程删除（链接数 0，R17-2，例如更新提交的丢弃）→ `… the temp file <T> was removed after it was opened (it has no other
-    name); nothing was renamed`（没有别的名字可找；重跑 maintenance，它按临时文件已不在处理）。R15-5：Linux 上这些
-    拒绝之前 T 已收紧为 0600（T 本身不是只有一个名字的普通文件时除外；其它失败后 T 的样子按最后完成的一步，见 ADR 0012 §3 R16 的
+    name); nothing was renamed`（没有别的名字可找；重跑 maintenance，并以新结果为准：多半按临时文件已不在处理，同一路径的更新提交
+    也可能已把标记清掉）；临时文件的内容不是它名字记录的报告（R18-1，例如从备份恢复了别的字节）→ `not completed: local IO
+    failure: the temp file <T> does not hold the report its name records (blob <名字里的 id>, found <内容的 id>); nothing was renamed`（什么都没改名，标记保留，T 与 P 都不变：停下交接，不删 T、不清标记），名字里没有
+    blob id → `… the temp file <T> has no blob id in its name, so what it holds cannot be checked; nothing was renamed`，读 T 失败 → `… cannot read the temp file <T> to check what it holds: <errno>; nothing was renamed`。R15-5：Linux 上这些
+    拒绝之前 T 已收紧为 0600（T 本身不是只有一个名字的普通文件时，以及 R18-1 的三种内容拒绝时除外——它们在收紧之前，T 保持原样；其它失败后 T 的样子按最后完成的一步，见 ADR 0012 §3 R16 的
     表）。同一临时文件同时被两次 maintenance 处理时（R15-2），后者等前者的锁，之后看到它已改名，按 `AlreadyInPlace` 收尾；Linux 上
     加锁失败（R17，P1）→ `not completed: local IO failure: cannot lock the temp file <T>: <errno>; nothing was renamed`：
-    `Bad file descriptor (os error 9)`（NFS：T 以只读打开，排他锁要写描述符）与 `ENOLCK` / `EOPNOTSUPP` 都表示输出树不在受支持的
-    本地文件系统上（ADR 0012 §3"支持的威胁模型"）；标记保留，什么都没改名
+    `Bad file descriptor (os error 9)` 是带服务端锁的 NFS（默认）上的结果（T 以只读打开，排他锁要写描述符；`local_lock=flock|all`
+    上锁可能成功，同样不受支持）；`ENOLCK` / `EOPNOTSUPP` 先核对挂载类型，不是受支持的本地文件系统时才属于这一类（ADR 0012 §3
+    "支持的威胁模型"）；标记保留，什么都没改名
 - pretty 输出：`Publish maintenance done: no pending local renames left.`，或 `Publish maintenance done: <n> pending local rename(s)
   left:` 之后每条一行 `  record <id> <P> (<reason>): <说明>`，`report_missing` 另有一行 `    hint: rss-ai-news rebuild-report
   --publish-id <id> --output <P>`；没有 `local_path` 的记录 `<P>` 显示为 `(no local_path)`。JSON：`summary.pending_renames_left[]`
@@ -195,8 +199,8 @@ migration 0011 从 v0.10.4 遗留数据隔离的记录（"legacy"，没有记录
 - `--output <PATH>`：写入文件；省略时 pretty 模式 stdout 只输出 Markdown 正文，JSON 模式放入 `summary.markdown`
   - 原子、持久地写入（R11-5，与发布写本地报告同一套步骤）：在同一目录建新的临时文件（`create_new`，Unix 上 0600）、写入并 fsync，
     再设最终权限（被替换文件的权限，否则该目录默认的创建权限）。Linux 上这一步经临时文件的一个描述符、按固定顺序完成（R13-1 /
-    R14-1 / R15 / R17）：临时文件必须是只有一个名字的普通文件，以只读方式打开（R17-1 撤回了 R16 的读写打开），取它的 `flock`
-    并持有到改名之后，先把它设为 0600（`cannot make the temp
+    R14-1 / R15 / R17 / R18）：临时文件必须是只有一个名字的普通文件，以只读方式打开（R17-1 撤回了 R16 的读写打开），取它的 `flock`
+    并持有到改名之后，它的内容必须是名字里 blob id 所记的报告（R18-1；否则 `the temp file <T> does not hold the report its name records (blob <名字里的 id>, found <内容的 id>); nothing was renamed`，什么都不改），然后先把它设为 0600（`cannot make the temp
     file <T> private (mode 600): <errno>; its permissions are not confirmed and nothing was renamed`），之后才看 `<PATH>`；`<PATH>` 在
     此期间变成符号链接时拒绝（`invalid path: the report path <PATH> is a symbolic link; replace or remove it by hand`）；替换时再处理
     被替换文件的 POSIX 访问 ACL（`system.posix_acl_access`，读两次，不一致即拒绝：`the access ACL of <PATH> changed while it was

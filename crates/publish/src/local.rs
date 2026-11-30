@@ -288,6 +288,50 @@ fn content_sha_of(name: &str) -> Option<&str> {
     .then_some(sha)
 }
 
+/// R18-1 (S2, round 12 X4): the temp file `temp` must hold the report its
+/// name records — the git blob id `write_temp` put there — before anything
+/// about it changes, so that a T restored from a backup with other bytes is
+/// never renamed over P with its mark cleared. `read` gives T's content (on
+/// Linux through T's locked descriptor). A name without a blob id is refused
+/// (fail closed: every temp file this version stages, publishes or rebuilds
+/// through is named by `next_content_temp_name`); a read error is its own
+/// error. Nothing is changed and nothing renamed in any of these cases.
+fn check_temp_blob(
+    temp: &Path,
+    read: impl FnOnce() -> std::io::Result<Vec<u8>>,
+) -> Result<(), PublishError> {
+    let Some(want) = temp
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(content_sha_of)
+    else {
+        return Err(PublishError::LocalIoError(std::io::Error::other(format!(
+            "the temp file {} has no blob id in its name, so what it holds cannot be checked; \
+             nothing was renamed",
+            temp.display()
+        ))));
+    };
+    let content = read().map_err(|error| {
+        PublishError::LocalIoError(std::io::Error::new(
+            error.kind(),
+            format!(
+                "cannot read the temp file {} to check what it holds: {error}; nothing was \
+                 renamed",
+                temp.display()
+            ),
+        ))
+    })?;
+    let found = git_blob_sha(&content);
+    if found != want {
+        return Err(PublishError::LocalIoError(std::io::Error::other(format!(
+            "the temp file {} does not hold the report its name records (blob {want}, found \
+             {found}); nothing was renamed",
+            temp.display()
+        ))));
+    }
+    Ok(())
+}
+
 /// A short hidden temp name, independent of the report's own name (a name
 /// near the volume's 255-byte limit plus a suffix would not fit, R1-P-S8):
 /// pid, clock and a process-wide counter, all hex.
@@ -621,6 +665,10 @@ async fn commit_temp(temp: &Path, dest: &Path, dir: &Path) -> Result<Committed, 
     }
     #[cfg(not(target_os = "linux"))]
     {
+        // R18-1: by path here (no descriptor steps off Linux), before any
+        // permission change.
+        let read = fs::read(temp).await;
+        check_temp_blob(temp, move || read)?;
         let final_permissions = match dest_kind(dest).await? {
             DestKind::Report => Some(fs::metadata(dest).await?.permissions()),
             DestKind::New => default_create_permissions(dir).await?,
@@ -689,7 +737,10 @@ fn named(message: String, error: &std::io::Error) -> PublishError {
 ///    device and inode). If T is gone or names another inode, the other
 ///    commit renamed it: nothing is changed, `None` (the caller looks at
 ///    what P holds).
-/// 4. `fchmod(0600)` (K-c): from here on T is private whatever follows.
+/// 4. R18-1 (S2): T must hold the report its name records (its git blob id,
+///    read through this descriptor; `check_temp_blob`); otherwise refused,
+///    with nothing changed.
+/// 5. `fchmod(0600)` (K-c): from here on T is private whatever follows.
 ///
 /// T gone before it could be opened is `None` too. Every failure is an
 /// error naming T: nothing was renamed (the caller says what becomes of T).
@@ -719,9 +770,12 @@ fn prepare_temp_blocking(temp: &Path) -> Result<Option<PreparedTemp>, PublishErr
     // A read-only open does not copy T up on OverlayFS (a write open would,
     // splitting a hard link before the `nlink` check below), and an
     // immutable or fs-verity T can still be opened (a write open gets
-    // `EPERM`). On NFS the exclusive flock below then fails with `EBADF`
-    // (flock(2) wants a descriptor open for writing there): NFS is
-    // unsupported, and that is its fail-closed outcome.
+    // `EPERM`). On NFS with server-side locks (the default; tested on
+    // NFSv4.2 with `local_lock=none`) the exclusive flock below then fails
+    // with `EBADF`, as flock(2) wants a descriptor open for writing there:
+    // the fail-closed outcome. With `local_lock=flock|all` the lock is
+    // client-local and may succeed; such a mount is unsupported all the same
+    // (P1: local file systems only).
     let file = match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -802,6 +856,12 @@ fn prepare_temp_blocking(temp: &Path) -> Result<Option<PreparedTemp>, PublishErr
             ));
         }
     }
+    // R18-1 (S2): what T holds, through the locked descriptor, before the
+    // first permission change.
+    check_temp_blob(temp, || {
+        let mut content = Vec::new();
+        std::io::Read::read_to_end(&mut &file, &mut content).map(|_| content)
+    })?;
     file.set_permissions(std::fs::Permissions::from_mode(0o600))
         .map_err(|error| {
             named(
@@ -1425,6 +1485,87 @@ mod tests {
             let mode = std::fs::metadata(temp).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "made private before P was looked at");
         }
+    }
+
+    /// R18-1 (S2, round 12 X4 / E3): the staged temp file T no longer holds
+    /// the report its name records (bytes restored from a backup, say). The
+    /// commit is refused before anything about T or P changes: nothing is
+    /// renamed, P keeps its bytes, T its bytes. With the right bytes back the
+    /// same T commits (the guard).
+    #[tokio::test]
+    async fn a_temp_that_does_not_hold_its_report_is_not_renamed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("ai")).unwrap();
+        let dest = dir.path().join("ai/report.md");
+        std::fs::write(&dest, "old").unwrap();
+        let target = LocalFsTarget::new(dir.path().to_path_buf());
+        let staged = target
+            .stage_local(&report_at("ai/report.md", "new"))
+            .await
+            .unwrap()
+            .unwrap();
+        let temp = Path::new(&staged.temp_path);
+        std::fs::write(temp, "restored from a backup").unwrap();
+
+        let refused = target
+            .commit_staged_local(&staged.temp_path, &staged.local_path)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            refused.contains(&format!(
+                "the temp file {} does not hold the report its name records (blob {}, found {}); \
+                 nothing was renamed",
+                temp.display(),
+                git_blob_sha(b"new"),
+                git_blob_sha(b"restored from a backup")
+            )),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "old");
+        assert_eq!(
+            std::fs::read_to_string(temp).unwrap(),
+            "restored from a backup"
+        );
+
+        std::fs::write(temp, "new").unwrap();
+        let renamed = target
+            .commit_staged_local(&staged.temp_path, &staged.local_path)
+            .await;
+        assert!(matches!(renamed, Ok(StagedRename::Renamed)), "{renamed:?}");
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
+    }
+
+    /// R18-1: a temp file whose name records no blob id (this version only
+    /// stages content-named ones) cannot be checked, so it is refused (fail
+    /// closed): nothing is renamed.
+    #[tokio::test]
+    async fn a_temp_whose_name_records_no_blob_is_not_renamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(dir.path()).unwrap();
+        let dest = dir.join("report.md");
+        std::fs::write(&dest, "old").unwrap();
+        let temp = dir.join(".rss-ai-news.next.0.0.0.tmp");
+        std::fs::write(&temp, "next").unwrap();
+        let target = LocalFsTarget::new(dir.clone());
+
+        let refused = target
+            .commit_staged_local(&temp.to_string_lossy(), &dest.to_string_lossy())
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            refused.contains(&format!(
+                "the temp file {} has no blob id in its name, so what it holds cannot be checked; \
+                 nothing was renamed",
+                temp.display()
+            )),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "old");
+        assert!(temp.exists());
     }
 
     /// R12-1 (I1): the replaced report's POSIX access ACL, on Linux.
@@ -2215,7 +2356,11 @@ mod tests {
                 )),
                 "{refused}"
             );
-            assert!(!refused.contains("another name"), "{refused}");
+            let after_temp = refused
+                .split_once(&gone.display().to_string())
+                .map(|(_, rest)| rest)
+                .unwrap();
+            assert!(!after_temp.contains("another name"), "{refused}");
             assert_eq!(std::fs::read_to_string(&dest).unwrap(), "old");
         }
 
@@ -2245,9 +2390,34 @@ mod tests {
             let (release, released) = std::sync::mpsc::channel::<()>();
             hooks::set(point, path, move || {
                 reached.send(()).unwrap();
-                released.recv().unwrap();
+                // Bounded: a test that fails before releasing the hook ends
+                // it here instead of leaving a blocked thread.
+                released
+                    .recv_timeout(BARRIER_TIMEOUT)
+                    .expect("the test released the hook");
             });
             (reached_rx, release)
+        }
+
+        /// How long a barrier test waits for a commit to reach its pause
+        /// point (or to be released from it) before failing.
+        const BARRIER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+        /// Waits until commit `commit` reaches its pause point. A commit that
+        /// finishes first (it failed or returned before the point) fails the
+        /// test with its result instead of leaving the test waiting for ever;
+        /// so does a commit that reaches neither within `BARRIER_TIMEOUT`.
+        async fn reached_pause(
+            reached: tokio::sync::oneshot::Receiver<()>,
+            commit: &mut tokio::task::JoinHandle<Result<StagedRename, PublishError>>,
+        ) {
+            tokio::select! {
+                at = reached => at.expect("the hook ran"),
+                done = commit => panic!("the commit finished before its pause point: {done:?}"),
+                () = tokio::time::sleep(BARRIER_TIMEOUT) => {
+                    panic!("the commit reached neither its pause point nor its end")
+                }
+            }
         }
 
         /// R15-2 (round 10 dry run BLOCKER 3): two commits of the same staged
@@ -2269,8 +2439,8 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let (reached, release) = pause_at("before_lock", Path::new(&staged.temp_path));
-            let a = spawn_commit(&target, &staged);
-            reached.await.unwrap();
+            let mut a = spawn_commit(&target, &staged);
+            reached_pause(reached, &mut a).await;
 
             let b = target
                 .commit_staged_local(&staged.temp_path, &staged.local_path)
@@ -2302,8 +2472,8 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let (reached, release) = pause_at("before_rename", Path::new(&staged.temp_path));
-            let a = spawn_commit(&target, &staged);
-            reached.await.unwrap();
+            let mut a = spawn_commit(&target, &staged);
+            reached_pause(reached, &mut a).await;
             // R16-2: A holds T's lock, so another descriptor cannot take it.
             let probe = std::fs::File::open(&staged.temp_path).unwrap();
             assert_eq!(

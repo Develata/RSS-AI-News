@@ -790,7 +790,10 @@ async fn failing_pending_renames_do_not_starve_the_others() {
         .unwrap();
     }
     let good = seed_rendered_publish_record(&pool, None, rendered_at).await;
-    let temp = dir.join(".rss-ai-news.good.0.0.0.tmp");
+    let temp = dir.join(format!(
+        ".rss-ai-news.{}.0.0.0.tmp",
+        rss_ai_news_publish::git_blob_sha(b"good report")
+    ));
     std::fs::write(&temp, "good report").unwrap();
     let dest = dir.join("good.md");
     sqlx::query(
@@ -945,7 +948,10 @@ async fn special_files_at_the_report_path_do_not_hang_the_maintenance() {
         let age = 3600 - i64::try_from(n).unwrap() * 60;
         special.push(old_pending_rename(&pool, path, &gone(&n.to_string()), age).await);
     }
-    let temp = dir.join(".rss-ai-news.next.0.0.0.tmp");
+    let temp = dir.join(format!(
+        ".rss-ai-news.{}.0.0.0.tmp",
+        rss_ai_news_publish::git_blob_sha(b"next report")
+    ));
     std::fs::write(&temp, "next report").unwrap();
     let dest = dir.join("next.md");
     let next = old_pending_rename(&pool, &dest, &temp, 1800).await;
@@ -1239,4 +1245,52 @@ async fn a_report_path_that_is_a_link_is_refused_before_the_commit() {
         "another report"
     );
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no temp file");
+}
+
+/// R18-1 (S2, round 12 X4 / E3), through the maintenance: the kept temp file
+/// of a committed store holds other bytes than its name records (restored
+/// from a backup). The rename is refused: P keeps its bytes, the mark is
+/// kept with one `publish_local_rename_pending` naming both blob ids.
+#[tokio::test]
+async fn a_temp_that_does_not_hold_its_report_keeps_its_mark() {
+    let (_dir, pool) = make_test_pool().await;
+    let output_dir = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(output_dir.path()).unwrap();
+    let dest = dir.join("report.md");
+    std::fs::write(&dest, "old report").unwrap();
+    let want = rss_ai_news_publish::git_blob_sha(b"committed");
+    let temp = dir.join(format!(".rss-ai-news.{want}.0.0.0.tmp"));
+    std::fs::write(&temp, "restored from a backup").unwrap();
+    let id = old_pending_rename(&pool, &dest, &temp, 3600).await;
+    let flow = short_lease_flow(
+        pool.clone(),
+        Arc::new(LocalFsTarget::new(output_dir.path().to_path_buf())),
+    );
+
+    flow.store_local(store_opts(fixed_time())).await;
+
+    assert!(pending_rename(&pool, id).await.is_some(), "mark kept");
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "old report");
+    assert_eq!(
+        std::fs::read_to_string(&temp).unwrap(),
+        "restored from a backup"
+    );
+    let messages: Vec<String> = sqlx::query_scalar(
+        "SELECT message FROM run_events WHERE event_kind = 'publish_local_rename_pending' \
+         AND target_id = ?",
+    )
+    .bind(id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    let found = rss_ai_news_publish::git_blob_sha(b"restored from a backup");
+    assert!(
+        messages[0].contains(&format!(
+            "does not hold the report its name records (blob {want}, found {found}); nothing \
+             was renamed"
+        )),
+        "{}",
+        messages[0]
+    );
 }

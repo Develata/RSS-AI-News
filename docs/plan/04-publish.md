@@ -224,10 +224,14 @@ not a regular file; nothing was renamed`；然后先 `fchmod(0600)`；P 有 ACL 
 拒绝或失败 T 保持原样。其它 Unix 仍按路径 chmod。
 **R16 / R17**（第 11、12 轮）：R16 曾以 `O_RDWR` 打开 T（为了 NFS 上的排他锁），R17 按 P1 撤回：Linux 上 T 以 `O_RDONLY`
 （`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`）打开，没有回退，加锁之前从不修改 T 的权限。**输出树必须在本地文件系统上**（P1，取代
-M3）：所有 NFS 配置（包括 `local_lock=flock|all`）与其它网络或 FUSE 文件系统都不受支持；NFS 上加锁得 `EBADF`，发布停在
-`cannot lock the temp file <T>: Bad file descriptor (os error 9); nothing was renamed`、保留标记，这是有意的失败关闭（`ENOLCK`、
-`EOPNOTSUPP` 同样）。链接数为 0（R17-2）报 `the temp file <T> was removed after it was opened (it has no other name); nothing was
-renamed`。
+M3）：所有 NFS 配置与其它网络或 FUSE 文件系统都不受支持。带服务端锁的 NFS（默认；在 NFSv4.2 `local_lock=none` 上测过）上加锁得
+`EBADF`，发布停在 `cannot lock the temp file <T>: Bad file descriptor (os error 9); nothing was renamed`、保留标记，这是有意的失败
+关闭；`local_lock=flock|all` 上锁只在客户端本地、可能成功，同样不受支持（`ENOLCK`、`EOPNOTSUPP` 也停下）。链接数为 0（R17-2）报
+`the temp file <T> was removed after it was opened (it has no other name); nothing was renamed`。
+**R18**（第 13 轮，S2）：加锁与 (dev, ino) 复核之后、第一次改权限之前，T 的内容（经同一个描述符读出；Linux 以外按路径）必须是名字
+里 blob id 所记的报告，否则 `the temp file <T> does not hold the report its name records (blob <名字里的 id>, found <内容的 id>); nothing was renamed`，什么都不改；名字里没有 blob id 时同样拒绝（`the temp file <T> has no blob id in its name, so what it holds cannot be checked; nothing was renamed`，失败关闭：这一版只写
+带 blob id 的临时文件名），读 T 失败为 `cannot read the temp file <T> to check what it holds: <errno>; nothing was renamed`。三处调用（分步提交、不分步发布、`rebuild-report --output`）都经
+`commit_temp`。
 **R15**（第 10 轮，L1 / L2；ADR 0012 §3，含"支持的威胁模型"）：发布在所有平台上拒绝替换 P 处的末级符号链接——暂存时（不提交，
 记录以 `invalid_path` 失败）与提交时（P 之后才变成链接，保留标记）都是 `the report path <P> is a symbolic link; replace or remove it
 by hand`，上面"链接 P 不移除继承的 ACL"一项不再适用；Linux 上 T 的描述符在 `fstat` 之后要求 `st_nlink == 1`（否则 `the temp file <T>
