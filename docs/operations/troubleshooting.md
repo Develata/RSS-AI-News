@@ -162,6 +162,12 @@ WHERE target_kind = 'article' AND target_id = ?;
 
 升级（详见 [./docker-and-scheduler.md](./docker-and-scheduler.md) §升级顺序）。**逐条执行，任何一步失败就停下**：不要把
 整段命令一次粘贴进终端（前一条失败后后面照样会跑），写成脚本时以 `set -e` 开头。
+
+本清单里要填值（`<P>`、`<D>`、`<temp_path>` 等）的 SQL 都在数据库的交互式会话里输入，不要写进 shell 命令行（DR-R19-1）：
+双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的就成了另一个路径。会话：SQLite 在 compose 目录里以 root 运行 `sqlite3 -readonly data/rss-ai-news.db`（库的位置按
+`[database].sqlite_path`；只有 G2 的 UPDATE 不加 `-readonly`）；PostgreSQL 运行 `psql '<URL>' -X`（`<URL>` 整个写在单引号里，
+其中每个 `'` 写成 `'\''`），会话里**先**执行 `SET standard_conforming_strings = on;`，再执行查询。SQL 里的值（`<P>`、`<D>`、
+`<temp_path>` 等）写在单引号里，其中每个 `'` 写成 `''`。
 1. 核对镜像：`docker compose -f docker-compose.scheduler.yml config --images` 显示 compose **实际生效**的镜像，应只输出目标
    `<version>-scheduler`。插值时宿主 shell 里 `export` 过的 `RSS_AI_NEWS_VERSION` 优先于 `.env`，compose 把 `image:` 写死时只改
    `.env` 也无效，这两种情况这里都会暴露；一次性 migrate 经同一服务解析镜像，所以放在 migrate 之前
@@ -280,13 +286,12 @@ WHERE target_kind = 'article' AND target_id = ?;
         `publish` exit 1，`store_local=Failed { error_kind: "invalid_path" }`，记录转为 `failed`；消息在这条记录的 `last_error` 和
         `publish_failed` 事件里：`invalid path: the report path <P> is a symbolic link; replace or remove it by hand`。链接的目标不变。
         路径上**目录**里的链接照旧跟随（I2/J2），这里只管最后一级。处理（写者都已停下；DR-R16-1）：
-        1. **先**查这个路径上的其他记录，不分分类、日期与状态，在动这个链接、做任何 `--force` 之前。PostgreSQL 上，在同一个会话里
-           **先**执行 `SET standard_conforming_strings = on;`（9.1 起的默认），让 `<P>` 里的反斜杠按字面比较（DR-R17-3、DR-R18-3）；
-           psql 一次调用里的多个 `-c` 依次执行、在同一个会话里，例如 `psql "<URL>" -X -At -c "SET standard_conforming_strings = on;"
-           -c "<下面的查询>"`：
+        1. **先**查这个路径上的其他记录，不分分类、日期与状态，在动这个链接、做任何 `--force` 之前。在数据库的交互式会话里查
+           （见本清单开头，不要写进 shell 命令行）；PostgreSQL 的会话里**先**执行 `SET standard_conforming_strings = on;`（9.1 起的
+           默认），让 `<P>` 里的反斜杠按字面比较（DR-R17-3、DR-R18-3、DR-R19-1），再执行：
            `SELECT id, category_key, report_date, state, local_stored_at, local_pending_rename FROM publish_records WHERE local_path =
            '<P>' AND id <> <ID> AND local_stored_at IS NOT NULL ORDER BY id;`
-           `<P>` 是消息里的路径，拼写与 `local_path` 相同（其中的 `'` 写成 `''`），`<ID>` 是被拒的这条记录。与发布时的路径占用检查一样按
+           `<P>` 是消息里的路径，拼写与 `local_path` 相同（其中每个 `'` 写成 `''`），`<ID>` 是被拒的这条记录。与发布时的路径占用检查一样按
            `local_path = …` 的拼写比较：经别的拼写、别的链接到达同一文件的记录查不出来。
            - 查得到任何一行：**停下**——链接留着，不要 `--force`，交给人。这是路径碰撞（另一条记录，可能是另一个分类、另一天的，登记
              的就是这个 P：删掉或换掉链接，它的报告就从登记的路径上消失了，而它没有标记可供恢复），或是一条已提交、还没就位的记录
@@ -303,8 +308,8 @@ WHERE target_kind = 'article' AND target_id = ?;
         之后的日报；之后按 active 键核实，才恢复这个分类的普通发布
 
    `--absent` 的记录报告日期是**今天**，或是**昨天**而文章已接近选稿窗口下沿时，先查这个分类、这一天还有没有已发布、已确认
-   找到或仍未决的记录（DR-R9-6；在 PostgreSQL 上，这一节的每条查询之前，在同一个会话里先执行 `SET standard_conforming_strings =
-   on;`，DR-R17-3、DR-R18-3）：
+   找到或仍未决的记录（DR-R9-6；这一节的查询都在数据库的交互式会话里输入，见本清单开头；PostgreSQL 的会话里先执行
+   `SET standard_conforming_strings = on;`，再执行查询，DR-R17-3、DR-R18-3、DR-R19-1）：
    ```sql
    SELECT id, state, idempotency_key FROM publish_records
    WHERE category_key = '<K>' AND report_date = '<D>'
@@ -468,12 +473,12 @@ WHERE target_kind = 'article' AND target_id = ?;
         1. 用上面的 `rebuild-report --publish-id <ID> --output <P>` 重建 P，不要用别的方式写 P。它原子写入，文件数据已 fsync；目录的 fsync 只在 Unix（包括容器内）上做——原生 Windows
            上持久性只覆盖文件的数据，不覆盖改名后的目录项（DR-R12-3）；
         2. 确认重建的报告就是这条记录的快照（`rebuild-report` 按记录的快照渲染，文章相同），写进 handoff；
-        3. 在升级后的库上手工清掉这一条的标记，**必须恰好影响 1 行**：
+        3. 在升级后的库上手工清掉这一条的标记，**必须恰好影响 1 行**。在数据库的交互式会话里输入（见本清单开头；SQLite 这里
+           不加 `-readonly`）；PostgreSQL 的会话里先执行 `SET standard_conforming_strings = on;`（DR-R18-3、DR-R19-1），再执行：
            `UPDATE publish_records SET local_pending_rename = NULL WHERE id = <ID> AND local_pending_rename = '<temp_path>';`
-           （PostgreSQL 上在同一个会话里先执行 `SET standard_conforming_strings = on;`，DR-R18-3；
-           `temp_path` 取自最近一次保存的 maintenance 输出里这条记录的 `temp_path`（`summary.pending_renames_left[]`）；
-           SQLite 在同一个 `sqlite3` 会话里接着
-           `SELECT changes();` 应为 `1`，PostgreSQL 的 psql 应打印 `UPDATE 1`）。0 行说明 id 或 `temp_path` 不对，或标记已经变了：不要
+           `<temp_path>` 取自最近一次保存的 maintenance 输出里这条记录的 `temp_path`（`summary.pending_renames_left[]`），先按 JSON
+           的规则还原转义（例如 `\\` 是一个 `\`，`\"` 是 `"`，`\n` 是换行），再把其中每个 `'` 写成 `''`。SQLite 在同一个 `sqlite3` 会话里接着
+           `SELECT changes();`，应为 `1`；PostgreSQL 的 psql 应打印 `UPDATE 1`。0 行说明 id 或 `temp_path` 不对，或标记已经变了：不要
            换别的值重试，重新运行 `publish-maintenance` 看当前状态；
         4. 然后再运行 `publish-maintenance`；
       - `failed`：附错误（权限、磁盘等），排除之后再运行。其中几种要特别注意（DR-R11-3、DR-R13-1）：
@@ -599,7 +604,8 @@ WHERE target_kind = 'article' AND target_id = ?;
         目录链接时列它的目标，是悬空链接时报错；不加时 `ls -la` 只列链接本身，悬空链接也照样 exit 0（DR-R14-1）。解析不出的目录记下
         `ls` 的报错；
       - P 所在目录下的其他记录：按 `local_path` 的前缀找，`<D>` 是 P 去掉文件名的部分，拼写与 `local_path` 一致（例如
-        `output/AI/2026`），两方言通用（PostgreSQL 上在同一个会话里先执行 `SET standard_conforming_strings = on;`，DR-R18-3）：
+        `output/AI/2026`），两方言通用，在数据库的交互式会话里输入（见本清单开头；PostgreSQL 的会话里先执行
+        `SET standard_conforming_strings = on;`，再执行，DR-R18-3、DR-R19-1）：
         `SELECT id, category_key, report_date, state, local_path, local_pending_rename FROM publish_records WHERE id <> <ID> AND
         substr(local_path, 1, length('<D>/')) = '<D>/' ORDER BY id;`
         `<D>` 放在单引号里，它自己的每个 `'` 都要写成两个 `''`（DR-R14-1）：目录 `output/L'équipe/2026` 写成

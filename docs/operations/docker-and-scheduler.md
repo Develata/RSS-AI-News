@@ -199,7 +199,8 @@ docker run --rm --env-file .env \
    `the temp file <T> was removed after it was opened (it has no other name); nothing was renamed` 时（R17-2，链接数为 0）临时文件是在打开之后被另一个服务进程删掉的，没有别的名字：重跑并以新结果为准；说明是 `the report path <P> is a
    symbolic link; replace or remove it by hand` 时（R15-4），有意识地手工替换或删除这个链接、写进 handoff 再重跑；发布时报告路径
    的最后一级就是符号链接，记录以 `invalid_path` 失败、什么都不提交：动这个链接之前，先按 troubleshooting 本地报告一节对这个 P 跑
-   一次占用查询（`local_path` 相同、`local_stored_at` 不为空的其他记录，不分分类、日期与状态），查得到就停下交接，不动链接、不
+   一次占用查询（`local_path` 相同、`local_stored_at` 不为空的其他记录，不分分类、日期与状态；在数据库的交互式会话里输入，不写进
+   shell 命令行，PostgreSQL 先执行 `SET standard_conforming_strings = on;`，DR-R19-1），查得到就停下交接，不动链接、不
    `--force`（DR-R16-1）；查不到再处理链接，按第 8 步的同日守卫补发；说明是 `the access ACL
    of <P> changed while it was read` 时，等没人在改 P 时重跑；模板渲染出空段、`.`、`..` 的路径发送时报 `invalid_path`，记录转为 `failed`，
    改正模板后按第 8 步的同日守卫补发（细节见第 8 步）。
