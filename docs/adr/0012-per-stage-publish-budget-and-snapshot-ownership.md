@@ -26,7 +26,9 @@
   上的锁并加强锁的测试，其余列为残留）、M3（支持带服务端锁的 NFS；`flock` 不起作用的挂载不受支持）、M4（第 12 轮为收尾审查）；
   2026-11-29 R17：P1（输出树必须在本地文件系统上，**取代 M3**：撤回 R16-1 的读写打开，NFS 与其它网络或 FUSE 文件系统一律不受支持，
   NFS 上以 `EBADF` 失败关闭）、P2（第 12 轮 X4 列为残留；M1 的手工修改限于 runbook 指示的那些，运维造成的其它 T 状态在模型之外）、
-  P3（R17 一并修第 12 轮的非阻断发现，step-3 的遗留 `.exit` 与并发编号列为残留））
+  P3（R17 一并修第 12 轮的非阻断发现，step-3 的遗留 `.exit` 与并发编号列为残留）；2026-11-30 R18：S1（从 NFS 移到本地是要求加交接，
+  不给命令）、S2（二进制在改名之前核对 T 的 blob id，**只对 X4 撤回 P2**）、S3（第 14 轮的条件文字加一句：留下不受支持状态的
+  runbook 步骤，按它对受支持的本地树做了什么来审；它对不受支持的源的影响仍在模型之外））
 - 来源：RSS-AI-News 审计报告 2026-11-21（main `f420d95`），§2 P1 第 5、6、7 项与 §2 表格"多报告重试会重复建 commit"；
   Codex 盲审与对抗核查均判 BLOCKER / SHOULD_FIX，复核后机制全部成立
 
@@ -553,7 +555,8 @@ R16（第 11 轮，M1–M4；M2：代码只有 R16-1、R16-2，其余列为残�
 | 最终权限已装上，改名失败 | 带最终权限：P 的（权限位与 ACL），或（新报告）默认创建权限连同 T 已有的具名项——继承的，或重用的 T 在上一次尝试中已带上的 |
 | 已改名，目录 fsync 失败 | T 的名字已不在，P 已就位 |
 
-收紧之前的拒绝或失败（R11-1 的目录不一致、T 不是普通文件、链接数不是 1、打开、`fstat`、加锁）T 保持原样。
+收紧之前的拒绝或失败（R11-1 的目录不一致、T 不是普通文件、链接数不是 1、打开、`fstat`、加锁，以及 R18-1 的内容核对：T 不是名字
+记录的报告、名字里没有 blob id、读 T 失败）T 保持原样。
 R17（第 12 轮，P1–P3；P1 取代 M3）：
 - R17-1（P1）：撤回 R16-1。T 回到以 `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` 打开（同 8666289，第 11、12 轮都审过），没有
   读写打开、没有回退；锁、各项检查与顺序不变。原因是第 12 轮的 X1–X7（实施者 B 的实验 E1–E4，`<scratchpad>/r16/round12/`）：
@@ -582,6 +585,23 @@ uid 10001 运行）；R16-2 的锁探测保留。
 DR-R17-4（实施者 B，R17 镜像）：NFSv4.2（`local_lock=none`）上单进程与两进程都以 `O_RDONLY` 打开、`flock` 得 `EBADF`，标记保留、
 P 未建、没有 `fchmod`，E1 的 ACL 原样保留；E4 (a) `cannot make the temp file … private`（`EPERM`）、(b) `has 2 links`，与 8666289
 一致；X4 照旧存在（残留）。fs-verity（X3）、多主机、`local_lock=flock|all` 未测。
+R18（第 13 轮，S1–S3；代码审查 PASS，dry run 的 BLOCKER 只在 runbook 文字上）：
+- R18-1（S2，关闭第 12 轮 X4）：`prepare_temp_blocking` 在加锁与 (dev, ino) 复核之后、第一次改权限之前，经同一个描述符读出 T，
+  以 `git_blob_sha` 算它的 blob id，与名字里的 id（`content_sha_of`）比较（`check_temp_blob`）。不一致即拒绝：`the temp file <T> does not hold the report its name records (blob <名字里的 id>, found <内容的 id>); nothing was renamed`。
+  什么都没改名、标记保留，T 与 P 都不变（T 仍是原来的权限）。名字里没有 blob id 时失败关闭：`the temp file <T> has no blob id in its name, so what it holds cannot be checked; nothing was renamed`——这一版暂存、
+  不分步发布与 `rebuild-report --output` 的临时文件都由 `write_temp` 以 `next_content_temp_name` 命名，总带 blob id；没有 id 的名字
+  只来自未发布构建的数据库（F1，不受支持）或人为制造。读 T 失败是单独的错误：`cannot read the temp file <T> to check what it holds: <errno>; nothing was renamed`。三处调用都经
+  `commit_temp`：分步提交（`commit_staged_local`）、不分步的发布（`LocalFsTarget::publish` → `commit_own_temp`）与
+  `rebuild-report --output`（`replace_file_atomically` → `commit_own_temp`）；Linux 以外没有描述符步骤，同一核对在 `commit_temp`
+  的路径分支里、任何权限修改之前按路径读 T。runbook 里的 sh 内容核对随之删除（实现者 B 的 DR-R18-2）。
+- R18-2：`O_RDONLY` 打开处的注释写明 `EBADF` 是带服务端锁（默认；在 NFSv4.2 `local_lock=none` 上测过）时的结果，
+  `local_lock=flock|all` 可能加锁成功，同样不受支持；R17-2 测试里"没有 another name"的断言只看 T 路径之后的部分（第 13 轮 C6）。
+
+测试：`a_temp_that_does_not_hold_its_report_is_not_renamed`（E3 的形状：暂存后把 T 的字节换成"从备份恢复"的内容 → 拒绝，P 与 T
+的字节不变；换回正确字节后同一 T 照常提交，即守卫）、`a_temp_whose_name_records_no_blob_is_not_renamed`、runtime
+`a_temp_that_does_not_hold_its_report_keeps_its_mark`（经 maintenance，标记保留，一条 `publish_local_rename_pending` 写明两个
+blob id）；三者在 f821e64 都失败（被改名、标记清掉）。名字没有 blob id 的两个旧 runtime 用例改用真实的 blob 名字。实施者 B 的
+证明（DR-R18-4）：〔协调者合并时补〕。
 J2（2026-11-27，仅文档；回滚 runbook 由实现者 B 维护）：撤回 I2 对目录情形的扩大，G2 的手工出口收回到 `report_missing`。R11-1 的
 "now resolves to the directory …"与"the directory <暂存目录> the report of <P> was staged in cannot be resolved"在回滚第 3 步都是
 停止：不改指链接、不重建、不清标记，回滚等人工处理。"the directory <P 所在目录> of the report path <P> cannot be resolved"按消息里的
@@ -652,19 +672,19 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
 - **发布进行期间，只有服务帐号的进程写输出树**（M1）。该帐号运行 scheduler、maintenance、publish、publish-all、run 与
   rebuild-report；它的多个进程可以同时运行，这种并发在模型之内。运维只在停掉所有写入者之后做手工修改，**且只做 runbook 指示的
   修改**（P2；例如删除或替换链接、chmod）。运维造成的其它临时文件状态都在模型之外，例如 T 的硬链接、`chattr +i`、fs-verity、
-  字节与名字不符的恢复、在 T 上的 bind mount。需要另一个写入者与发布同时动作的发现都在模型之外，即使那个写入者是善意的（例如有人
-  在检查与改名之间在 P 处建了链接）。
+  在 T 上的 bind mount（字节与名字不符的恢复例外：R18-1 起由二进制拒绝，S2）。需要服务账号之外的写入者与发布同时动作的发现都在
+  模型之外，即使那个写入者是善意的（例如有人在检查与改名之间在 P 处建了链接）。
 - 没有管理员在发布进行的同时修改 P 的 ACL 或权限位（R15-3 只能发现两次 ACL 读取之间的变化）。
 - 进程的 umask 保留属主的读、写位。
-- **输出树位于本地文件系统上**（P1，取代 M3）。所有 NFS 配置都不受支持——包括锁看起来有效的 `local_lock=flock|all`——其它网络或
-  FUSE 文件系统也不受支持。在带服务端锁的 NFS（NFSv4，以及 `local_lock=none` 的 NFSv2/v3）上，以只读描述符取 `flock(LOCK_EX)`
-  得 `EBADF`，发布停在 `cannot lock the temp file <T>: Bad file descriptor (os error 9); nothing was renamed`：标记保留、什么都没
+- **输出树位于本地文件系统上**（P1，取代 M3）。所有 NFS 配置都不受支持——包括锁可能真的生效的 `local_lock=flock|all`（锁只在
+  客户端本地）——其它网络或 FUSE 文件系统也不受支持。在带服务端锁的 NFS（默认：NFSv4，以及 `local_lock=none` 的 NFSv2/v3；在
+  NFSv4.2 `local_lock=none` 上测过）上，以只读描述符取 `flock(LOCK_EX)` 得 `EBADF`，发布停在 `cannot lock the temp file <T>: Bad file descriptor (os error 9); nothing was renamed`：标记保留、什么都没
   改名，这是有意的失败关闭；`flock` 报 `ENOLCK`、`EOPNOTSUPP` 的挂载同样停下。
 
 在此之内，同一临时文件的并发提交由 `flock` 串行——**只在 Linux 上**（其它 Unix 与 Windows 不取锁），且只约束同样取锁的本服务
 进程；途中目录被换成越界链接等检查—使用竞态按 plan/04 §4.1 的"已接受风险"处理。
 
-**残留（2026-11-25，R9 之后仍未处理；2026-11-26 R10、R11、R12 与 2026-11-27 R13、R14、R15、2026-11-28 R16 与 2026-11-29 R17 增补，每条待 Develata 的 D3 签认；D3：本版本引入的问题与承诺修复而未修复的问题
+**残留（2026-11-25，R9 之后仍未处理；2026-11-26 R10、R11、R12 与 2026-11-27 R13、R14、R15、2026-11-28 R16、2026-11-29 R17 与 2026-11-30 R18 增补，每条待 Develata 的 D3 签认；D3：本版本引入的问题与承诺修复而未修复的问题
 之外，v0.10.4 既有的问题一并列于此）**：
 - **"P 不存在"与改名之间的窗口**（R16，OUT_OF_MODEL（M1），b94d676 起即如此，待 Develata 的 D3 签认）：判断 P 不存在之后、改名之前
   在 P 处建的链接会被改名替换。
@@ -677,13 +697,12 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
 - **同一 P 的两次首次创建、umask 不同**（R16，PRE_EXISTING，待 Develata 的 D3 签认）：后一次可能装上更宽的权限。
 - **权限位没有属主读位的旧 T**（R16，PRE_EXISTING，待 Develata 的 D3 签认）：改名失败后 T 带着 P 的最终权限；若其中没有属主读位，
   下一次提交打开 T 在收紧之前就得 `EACCES`。
-- **NFS 与其它网络文件系统不受支持**（R17 / P1，取代 M3 的两条 NFS 残留，待 Develata 的 D3 签认）：输出树必须在本地文件系统上；
-  NFS 上发布以 `cannot lock the temp file <T>: Bad file descriptor (os error 9); nothing was renamed` 失败关闭、标记保留
-  （`ENOLCK`、`EOPNOTSUPP` 的挂载同样停下）；运维路径是停掉写入者、把整个输出树（含隐藏的 `.rss-ai-news.*.tmp`）移到同一配置路径的
-  本地文件系统上再重跑 maintenance（runbook 由实现者 B 维护）。
-- **字节与名字不符的 T 被改名提交**（R17 / P2，第 12 轮 X4，PRE_EXISTING，待 Develata 的 D3 签认）：内容只在 T 已不在时按名字里的
-  blob id 核对；T 仍在时（例如从备份恢复了字节不同的 T）直接改名为 P、清标记。P2：恢复备份之后、重跑 maintenance 之前，runbook
-  要求逐个核对有标记的 T 的内容与名字里的 40 位十六进制 blob id，不符即停下交接。
+- **NFS 与其它网络文件系统不受支持**（R17 / P1，取代 M3 的两条 NFS 残留；R18 / S1 更新，待 Develata 的 D3 签认）：输出树必须在本地
+  文件系统上，所有 NFS 配置都不受支持。带服务端锁的 NFS（默认）上测得的结果是发布以 `cannot lock the temp file <T>: Bad file
+  descriptor (os error 9); nothing was renamed` 失败关闭、标记保留；`local_lock=flock|all` 上锁可能成功，同样不受支持（`ENOLCK`、
+  `EOPNOTSUPP` 的挂载停下，但这两个 errno 本地文件系统上也可能出现，先核对挂载类型）。从 NFS 移到本地是要求加交接、不给命令（S1：
+  写入者全部停下、从 NFS 服务器的底层文件系统复制、接收端以 root 运行、目标是新的空目录、切换前逐个文件比较路径、字节、数字属主
+  属组、权限与访问 / 默认 ACL；runbook 由实现者 B 维护）。
 - **step 3 的遗留 `.exit` 与并发编号**（R17 / P3，PRE_EXISTING，低，待 Develata 的 D3 签认）：step-3 的编号只看 `.json`，遗留的
   `.exit` 会被覆盖；两个同时运行的 shell 可能取到同一编号。
 - **去掉属主读位的 umask**（R15 / L1 第 10 轮 (4)，L2 支持模型之外，待 Develata 的 D3 签认）：umask 去掉属主的读位（例如 `0477`）时，
