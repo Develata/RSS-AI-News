@@ -9,7 +9,7 @@ use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::error::PublishError;
-use crate::github::git_blob_sha;
+use crate::github::{GitBlobHasher, git_blob_sha};
 use crate::target::{PublishTarget, PublishedArtifact, StagedLocalWrite, StagedRename};
 
 #[derive(Debug, Clone)]
@@ -291,14 +291,18 @@ fn content_sha_of(name: &str) -> Option<&str> {
 /// R18-1 (S2, round 12 X4): the temp file `temp` must hold the report its
 /// name records — the git blob id `write_temp` put there — before anything
 /// about it changes, so that a T restored from a backup with other bytes is
-/// never renamed over P with its mark cleared. `read` gives T's content (on
-/// Linux through T's locked descriptor). A name without a blob id is refused
-/// (fail closed: every temp file this version stages, publishes or rebuilds
-/// through is named by `next_content_temp_name`); a read error is its own
-/// error. Nothing is changed and nothing renamed in any of these cases.
+/// never renamed over P with its mark cleared. R19-1 (round 14 B3): T is
+/// hashed as a stream (`stream_blob_sha`), never held in memory whole: `len`
+/// is T's size from its metadata (on Linux the locked descriptor's `fstat`)
+/// and `reader` its content (that descriptor). A name without a blob id is
+/// refused (fail closed: every temp file this version stages, publishes or
+/// rebuilds through is named by `next_content_temp_name`); a read error and
+/// a content of another length than `len` are their own errors. Nothing is
+/// changed and nothing renamed in any of these cases.
 fn check_temp_blob(
     temp: &Path,
-    read: impl FnOnce() -> std::io::Result<Vec<u8>>,
+    len: std::io::Result<u64>,
+    reader: &mut impl std::io::Read,
 ) -> Result<(), PublishError> {
     let Some(want) = temp
         .file_name()
@@ -311,7 +315,7 @@ fn check_temp_blob(
             temp.display()
         ))));
     };
-    let content = read().map_err(|error| {
+    let unreadable = |error: std::io::Error| {
         PublishError::LocalIoError(std::io::Error::new(
             error.kind(),
             format!(
@@ -320,8 +324,16 @@ fn check_temp_blob(
                 temp.display()
             ),
         ))
-    })?;
-    let found = git_blob_sha(&content);
+    };
+    let len = len.map_err(unreadable)?;
+    let (found, read) = stream_blob_sha(len, reader).map_err(unreadable)?;
+    if read != len {
+        return Err(PublishError::LocalIoError(std::io::Error::other(format!(
+            "the temp file {} changed size while it was checked ({len} bytes by its metadata, \
+             {read} read); nothing was renamed",
+            temp.display()
+        ))));
+    }
     if found != want {
         return Err(PublishError::LocalIoError(std::io::Error::other(format!(
             "the temp file {} does not hold the report its name records (blob {want}, found \
@@ -330,6 +342,33 @@ fn check_temp_blob(
         ))));
     }
     Ok(())
+}
+
+/// The chunk size of `stream_blob_sha`.
+const BLOB_CHUNK: usize = 64 * 1024;
+
+/// R19-1: the git blob id of content claimed to be `len` bytes, read from
+/// `reader` in `BLOB_CHUNK`-byte chunks (the header says `len`), and how many
+/// bytes there really were. At most `len + 1` bytes are read, so a longer
+/// content is seen as such without reading it all; the id is only meaningful
+/// when the count equals `len`.
+fn stream_blob_sha(len: u64, reader: &mut impl std::io::Read) -> std::io::Result<(String, u64)> {
+    use std::io::Read;
+    let mut hasher = GitBlobHasher::new(len);
+    let mut limited = reader.take(len.saturating_add(1));
+    let mut chunk = vec![0u8; BLOB_CHUNK];
+    let mut read = 0u64;
+    loop {
+        let got = match limited.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(got) => got,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        hasher.update(&chunk[..got]);
+        read += got as u64;
+    }
+    Ok((hasher.finish(), read))
 }
 
 /// A short hidden temp name, independent of the report's own name (a name
@@ -665,10 +704,19 @@ async fn commit_temp(temp: &Path, dest: &Path, dir: &Path) -> Result<Committed, 
     }
     #[cfg(not(target_os = "linux"))]
     {
-        // R18-1: by path here (no descriptor steps off Linux), before any
-        // permission change.
-        let read = fs::read(temp).await;
-        check_temp_blob(temp, move || read)?;
+        // R18-1 / R19-1: off Linux there are no descriptor steps: T is opened
+        // once here, its size taken from that handle, and its content
+        // streamed through the check, before any permission change.
+        let path = temp.to_path_buf();
+        tokio::task::spawn_blocking(move || match std::fs::File::open(&path) {
+            Ok(mut file) => {
+                let len = file.metadata().map(|metadata| metadata.len());
+                check_temp_blob(&path, len, &mut file)
+            }
+            Err(error) => check_temp_blob(&path, Err(error), &mut std::io::empty()),
+        })
+        .await
+        .map_err(|error| PublishError::LocalIoError(std::io::Error::other(error)))??;
         let final_permissions = match dest_kind(dest).await? {
             DestKind::Report => Some(fs::metadata(dest).await?.permissions()),
             DestKind::New => default_create_permissions(dir).await?,
@@ -738,8 +786,8 @@ fn named(message: String, error: &std::io::Error) -> PublishError {
 ///    commit renamed it: nothing is changed, `None` (the caller looks at
 ///    what P holds).
 /// 4. R18-1 (S2): T must hold the report its name records (its git blob id,
-///    read through this descriptor; `check_temp_blob`); otherwise refused,
-///    with nothing changed.
+///    streamed through this descriptor, R19-1; `check_temp_blob`);
+///    otherwise refused, with nothing changed.
 /// 5. `fchmod(0600)` (K-c): from here on T is private whatever follows.
 ///
 /// T gone before it could be opened is `None` too. Every failure is an
@@ -856,12 +904,14 @@ fn prepare_temp_blocking(temp: &Path) -> Result<Option<PreparedTemp>, PublishErr
             ));
         }
     }
-    // R18-1 (S2): what T holds, through the locked descriptor, before the
-    // first permission change.
-    check_temp_blob(temp, || {
-        let mut content = Vec::new();
-        std::io::Read::read_to_end(&mut &file, &mut content).map(|_| content)
-    })?;
+    // R18-1 (S2) / R19-1: what T holds, streamed through the locked
+    // descriptor (its size from that descriptor's `fstat`), before the first
+    // permission change.
+    check_temp_blob(
+        temp,
+        file.metadata().map(|metadata| metadata.len()),
+        &mut &file,
+    )?;
     file.set_permissions(std::fs::Permissions::from_mode(0o600))
         .map_err(|error| {
             named(
@@ -1568,6 +1618,103 @@ mod tests {
         assert!(temp.exists());
     }
 
+    /// R19-1: the streamed blob id equals `git_blob_sha` (and `git
+    /// hash-object`, for the ids written out) on empty, small, CRLF,
+    /// NUL-containing and multi-chunk contents, also when the reader returns
+    /// a few bytes at a time; the count is the content's length.
+    #[test]
+    fn the_streamed_blob_id_is_git_blob_sha() {
+        /// Returns at most 7 bytes per read.
+        struct Trickle<'a>(&'a [u8]);
+        impl std::io::Read for Trickle<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.len().min(buf.len()).min(7);
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let multi: Vec<u8> = (0..(3 * BLOB_CHUNK + 17))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let cases: [(&[u8], Option<&str>); 5] = [
+            (b"", Some("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")),
+            (b"hello\n", Some("ce013625030ba8dba906f756967f9e9ca394464a")),
+            (
+                b"a\r\nb\r\n",
+                Some("c30dea8a3641ea99b125d04d599d843712292759"),
+            ),
+            (b"a\0b", Some("20b5be91886d0b6f26dc98a225c0dac05fe2c86e")),
+            (&multi, None),
+        ];
+        for (content, git) in cases {
+            let len = content.len() as u64;
+            let whole = git_blob_sha(content);
+            if let Some(git) = git {
+                assert_eq!(whole, git, "{content:?}");
+            }
+            assert_eq!(
+                stream_blob_sha(len, &mut &content[..]).unwrap(),
+                (whole.clone(), len)
+            );
+            assert_eq!(
+                stream_blob_sha(len, &mut Trickle(content)).unwrap(),
+                (whole, len)
+            );
+        }
+    }
+
+    /// R19-2 (round 14 N3): a read error while T is checked is its own error
+    /// (message 3), here `EIO` from the reader; a content of another size than
+    /// the metadata says is refused too. Nothing is renamed.
+    #[cfg(unix)]
+    #[test]
+    fn a_temp_that_cannot_be_read_or_changes_size_is_refused() {
+        struct Failing;
+        impl std::io::Read for Failing {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from_raw_os_error(libc::EIO))
+            }
+        }
+        let temp = Path::new("/out").join(format!(
+            ".rss-ai-news.{}.0.0.0.tmp",
+            git_blob_sha(b"report")
+        ));
+
+        let unreadable = check_temp_blob(&temp, Ok(6), &mut Failing)
+            .unwrap_err()
+            .to_string();
+        let shorter = check_temp_blob(&temp, Ok(7), &mut &b"report"[..])
+            .unwrap_err()
+            .to_string();
+        let longer = check_temp_blob(&temp, Ok(5), &mut &b"report"[..])
+            .unwrap_err()
+            .to_string();
+
+        assert_eq!(
+            unreadable,
+            format!(
+                "local IO failure: cannot read the temp file {} to check what it holds: {}; \
+                 nothing was renamed",
+                temp.display(),
+                std::io::Error::from_raw_os_error(libc::EIO)
+            )
+        );
+        assert_eq!(
+            shorter,
+            format!(
+                "local IO failure: the temp file {} changed size while it was checked (7 bytes \
+                 by its metadata, 6 read); nothing was renamed",
+                temp.display()
+            )
+        );
+        assert!(
+            longer.contains("(5 bytes by its metadata, 6 read); nothing was renamed"),
+            "{longer}"
+        );
+        assert!(check_temp_blob(&temp, Ok(6), &mut &b"report"[..]).is_ok());
+    }
+
     /// R12-1 (I1): the replaced report's POSIX access ACL, on Linux.
     #[cfg(target_os = "linux")]
     mod access_acl {
@@ -2261,8 +2408,10 @@ mod tests {
         /// R17-1 (P1, round 12 X1-X3): the temp file is opened read-only, as
         /// at 8666289: a write open would copy T up on OverlayFS (splitting a
         /// hard link before the `nlink` check) and fails with `EPERM` on an
-        /// immutable or fs-verity T. (On NFS the exclusive `flock` then fails
-        /// with `EBADF`: unsupported, fail closed.)
+        /// immutable or fs-verity T. (On NFS with server-side locks, the
+        /// default, the exclusive `flock` then fails with `EBADF`: fail
+        /// closed. With `local_lock=flock|all` it may succeed; NFS is
+        /// unsupported either way.)
         #[tokio::test]
         async fn a_temp_is_opened_read_only() {
             let dir = tempfile::tempdir().unwrap();
@@ -2552,6 +2701,40 @@ mod tests {
             assert!(copy.contains("cannot copy the access ACL of"), "{copy}");
             assert!(copy.contains("made private again"), "{copy}");
             assert_eq!(mode_of(&temp), 0o600);
+        }
+
+        /// R19-2 (round 14 N3): the content check runs before the first
+        /// permission change. A kept T at 0640 (owner-readable, as an earlier
+        /// attempt may leave it) with bytes its name does not record is
+        /// refused, and is still 0640 afterwards: no `fchmod(0600)` ran.
+        #[tokio::test]
+        async fn a_temp_refused_for_its_content_keeps_its_mode() {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("ai")).unwrap();
+            let dest = dir.path().join("ai/report.md");
+            std::fs::write(&dest, "old").unwrap();
+            let target = LocalFsTarget::new(dir.path().to_path_buf());
+            let staged = target
+                .stage_local(&report_at("ai/report.md", "new"))
+                .await
+                .unwrap()
+                .unwrap();
+            let temp = Path::new(&staged.temp_path);
+            std::fs::write(temp, "restored from a backup").unwrap();
+            std::fs::set_permissions(temp, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+            let refused = target
+                .commit_staged_local(&staged.temp_path, &staged.local_path)
+                .await
+                .unwrap_err()
+                .to_string();
+
+            assert!(
+                refused.contains("does not hold the report its name records"),
+                "{refused}"
+            );
+            assert_eq!(mode_of(temp), 0o640, "refused before the first fchmod");
+            assert_eq!(std::fs::read_to_string(&dest).unwrap(), "old");
         }
 
         /// A report without an access ACL gets none.
