@@ -276,7 +276,8 @@ shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的
         标记：按回滚第 3 步的停下清单记下来，等人决定（DR-R13-1）。说明是 `the temp file <T> is <种类>, not a regular file; …` 时
         （Linux，R14-1：临时文件被换成了链接、FIFO 等），或 `the temp file <T> has <n> links, not 1 …` 且 `<n>` 大于 1 时（Linux，
         R15-1：临时文件还有别的名字），或 `the temp file <T> does not hold the report its name records …` / `… has no blob id in
-        its name …` 时（R18-1：临时文件的内容与名字不符，或名字里没有 blob id），同样停下，不要动 T、它的别的名字和它指向的文件，
+        its name …` / `… changed size while it was checked …` 时（R18-1、R19-1：临时文件的内容与名字不符、名字里没有 blob id，
+        或核对期间长度变了），同样停下，不要动 T、它的别的名字和它指向的文件，
         不清标记，做法见回滚第 3 步 `failed` 里临时文件的一条（`cannot read the temp file <T> to check what it holds: …` 时排除原因
         后重跑）；
         说明是 `the temp file <T> was removed after it was opened (it has no other name); nothing was renamed` 时不同（R17-2，链接数为 0）：T 在这次打开之后被另一个服务进程删掉了，没有别的名字：重跑并以新结果为准
@@ -534,7 +535,7 @@ shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的
           它——删除链接不动它的目标；不要改它的目标——把决定和理由写进 handoff，再运行 `publish-maintenance`：P 上没有链接之后，改名
           把这条记录的报告放到 P。这只管最后一级；路径上目录里的链接改指过时，按上面 R11-1 的一条停下；
         - 临时文件本身不对（Linux，R14-1、R15）。这几种都是：什么都没改名，P 不变，标记保留。收紧之前就停下的几种（T 不是普通文件、
-          链接数不是 1、读或打开 T、读 T 的属主、加锁失败、内容核对不过或读不出，R18-1），**T 保持原样**——它的权限没有确认，可能是之前某次尝试留下的最终权限与
+          链接数不是 1、读或打开 T、读 T 的属主、加锁失败、内容核对不过、读不出或核对期间长度变了，R18-1、R19-1），**T 保持原样**——它的权限没有确认，可能是之前某次尝试留下的最终权限与
           ACL，别的 uid 可能读得到；收紧本身失败（`cannot make the temp file <T> private …`）时 T 的权限同样没有确认，而且可能已被改了
           一部分（见下面"不要手工 `mv`"一段，DR-R18-3）：
           - `not completed: local IO failure: the temp file <T> is <种类>, not a regular file; nothing was renamed`，`<种类>` 是 `a symbolic link`、`a directory`、`a FIFO`、`a socket`、`a device` 或 `a special file`：程序不会把
@@ -555,6 +556,10 @@ shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的
             删除 T，不要清标记，不要重建；按下面的**停下清单**记下（清单里"消息里的目录"取 T 所在的目录，即 P 的目录），等人决定；
           - `not completed: local IO failure: the temp file <T> has no blob id in its name, so what it holds cannot be checked; nothing was renamed`（R18-1）：这个版本写出的、登记报告内容的临时文件名字里都有 blob id，这样的 T 不是它写的。同样
             **停下**交接，不删 T、不清标记；
+          - `not completed: local IO failure: the temp file <T> changed size while it was checked (<len> bytes by its metadata, <read> read); nothing was renamed`（R19-1）：从 T 读出的字节数（`<read>`）与核对开始时它的元数据记下的长度
+            （`<len>`）不同：核对期间有人在改 T。T 已加锁，服务账号里的写者不会这样做（条件 1），只能是服务账号之外的写者。**停下**
+            交接：不要删除 T，不要清标记，不要重建；按下面的**停下清单**记下（清单里"消息里的目录"取 T 所在的目录，即 P 的目录），
+            等人决定；
           - `not completed: local IO failure: cannot read the temp file <T> to check what it holds: <错误>; nothing was renamed`（R18-1）：T 已经打开、读的时候出错（例如 `Input/output error (os error 5)`；
             读权限不足在打开时就报，是下一条的 `cannot open the temp file <T>: …`，DR-R19-3）。按 `<错误>` 排除原因，再运行
             `publish-maintenance`；仍然报这一条就停下交接；
@@ -645,7 +650,7 @@ shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的
       核对内容（R18-1），再收紧为 0600，之后才看 P、探测默认创建权限、设最终权限，最后改名：
       - 收紧之前就停下：T 保持它之前的权限（可能是之前某次尝试留下的最终权限与 ACL，权限没有确认）。包括 R11-1 的目录拒绝（报告路径
         通向另一个目录、目录解析不出——这时还没有打开 T），T 不是普通文件、链接数不是 1，读 T（`lstat`）、打开 T、`fstat` 失败，加锁
-        失败，以及内容核对（加锁之后、收紧之前，R18-1）不过或读不出；
+        失败，以及内容核对（加锁之后、收紧之前，R18-1、R19-1）不过、读不出或核对期间长度变了；
       - 收紧本身（第一次 `fchmod(0600)`）失败：T 的权限没有确认——例如 ext4 可能已经改了权限位，在 ACL 上才失败（DR-R17-3）；
       - 收紧做完、最终权限还没设：T 是 0600。包括 P 是符号链接、ACL 读取期间变了、J1 拒绝、读 ACL 或 P 的属主、权限失败、默认权限
         探测失败、移除继承来的 ACL 失败。手工改名得到的报告别的 uid 读不了，原来的权限也丢了（DR-R10-1）；
@@ -665,10 +670,11 @@ shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的
       这一次 maintenance 实际要改名的每个临时文件 T，改名之前先核对内容（lease 内的、超过每次 500 条的、已被同一路径更新的提交
       取代的记录照原有规则处理：`within_lease`、`not_taken`，取代时丢弃旧 T、清掉它的标记，DR-R19-3）。T 的名字
       `.rss-ai-news.<40 位十六进制>.<…>.tmp` 里的 40 位十六进制是这份报告内容的 git blob id；从 T 读出的字节算出的 blob id 必须与它
-      相同（R18-1），不同就拒绝这一条：它的 T 与 P 都不变（字节、权限、名字），不改名，它的标记保留。三种拒绝都在上面 `failed`
+      相同（R18-1），不同就拒绝这一条：它的 T 与 P 都不变（字节、权限、名字），不改名，它的标记保留。四种拒绝都在上面 `failed`
       里临时文件的一条：
       - `the temp file <T> does not hold the report its name records (blob <want>, found <got>); nothing was renamed`：T 的字节不是名字记下的那份报告（例如恢复、复制时放进了别的字节）。**停下**，交接；不要删除 T，不要清标记；
       - `the temp file <T> has no blob id in its name, so what it holds cannot be checked; nothing was renamed`：同样**停下**交接（这个版本写出的、登记报告内容的临时文件名字里都有 blob id），不删 T、不清标记；
+      - `the temp file <T> changed size while it was checked (<len> bytes by its metadata, <read> read); nothing was renamed`：核对期间 T 的长度变了，有服务账号之外的写者在改它（R19-1）。**停下**，交接；不要删除 T，不要清标记；
       - `cannot read the temp file <T> to check what it holds: <错误>; nothing was renamed`：T 已经打开、读的时候出错（例如 `Input/output error (os error 5)`）。按操作系统错误排除原因，再运行 `publish-maintenance`；仍然报这一条就停下交接。
 
    2. 再从升级后的库导出升级以来发布过的记录，以及仍结果未知的记录：记录 id、分类、日期、远端回执
