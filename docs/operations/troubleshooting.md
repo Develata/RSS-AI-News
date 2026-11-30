@@ -479,8 +479,9 @@ shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的
         3. 在升级后的库上手工清掉这一条的标记，**必须恰好影响 1 行**。在数据库的交互式会话里输入（见本清单开头；SQLite 这里
            不加 `-readonly`）；PostgreSQL 的会话里先执行 `SET standard_conforming_strings = on;`（DR-R18-3、DR-R19-1），再执行：
            `UPDATE publish_records SET local_pending_rename = NULL WHERE id = <ID> AND local_pending_rename = '<temp_path>';`
-           `<temp_path>` 取自最近一次保存的 maintenance 输出里这条记录的 `temp_path`（`summary.pending_renames_left[]`），先按 JSON
-           的规则还原转义（例如 `\\` 是一个 `\`，`\"` 是 `"`，`\n` 是换行），再把其中每个 `'` 写成 `''`。SQLite 在同一个 `sqlite3` 会话里接着
+           `<temp_path>` 取自最近一次保存的 maintenance 输出里这条记录的 `temp_path`（`summary.pending_renames_left[]`）。从左往右读
+           这个 JSON 字符串：`\\` 是一个 `\`，`\"` 是一个 `"`；还有别的以 `\` 开头的转义（`\n`、`\t`、`\u0009` 等：路径里有控制字符）
+           就**停下**交接，不清标记（DR-R19-1）。还原之后再把其中每个 `'` 写成 `''`。SQLite 在同一个 `sqlite3` 会话里接着
            `SELECT changes();`，应为 `1`；PostgreSQL 的 psql 应打印 `UPDATE 1`。0 行说明 id 或 `temp_path` 不对，或标记已经变了：不要
            换别的值重试，重新运行 `publish-maintenance` 看当前状态；
         4. 然后再运行 `publish-maintenance`；
