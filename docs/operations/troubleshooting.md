@@ -551,9 +551,10 @@ WHERE target_kind = 'article' AND target_id = ?;
           - `not completed: local IO failure: the temp file <T> does not hold the report its name records (blob <want>, found <got>); nothing was renamed`（R18-1）：从 T 读出的字节算出的 git blob id（`found`）不是它名字记下的那个
             （`want`），例如从备份恢复、复制时放进了别的字节；maintenance 若照常改名，会把别的报告放到 P、清掉标记。**停下**，交接：不要
             删除 T，不要清标记，不要重建；按下面的**停下清单**记下（清单里"消息里的目录"取 T 所在的目录，即 P 的目录），等人决定；
-          - `not completed: local IO failure: the temp file <T> has no blob id in its name, so what it holds cannot be checked; nothing was renamed`（R18-1）：这个版本写出的临时文件名字里都有 blob id，这样的 T 不是它写的。同样
+          - `not completed: local IO failure: the temp file <T> has no blob id in its name, so what it holds cannot be checked; nothing was renamed`（R18-1）：这个版本写出的、登记报告内容的临时文件名字里都有 blob id，这样的 T 不是它写的。同样
             **停下**交接，不删 T、不清标记；
-          - `not completed: local IO failure: cannot read the temp file <T> to check what it holds: <错误>; nothing was renamed`（R18-1）：按 `<错误>` 排除原因（例如 T 的权限让服务的 uid 读不了），再运行
+          - `not completed: local IO failure: cannot read the temp file <T> to check what it holds: <错误>; nothing was renamed`（R18-1）：T 已经打开、读的时候出错（例如 `Input/output error (os error 5)`；
+            读权限不足在打开时就报，是下一条的 `cannot open the temp file <T>: …`，DR-R19-3）。按 `<错误>` 排除原因，再运行
             `publish-maintenance`；仍然报这一条就停下交接；
           - `cannot read the temp file <T>: …`（`lstat`）、`cannot open the temp file <T>: …`、`cannot read the owner of the temp file
             <T>: …`（`fstat`）、`cannot make the temp file <T> private (mode 600): <错误>; its permissions are not confirmed and nothing
@@ -654,12 +655,19 @@ WHERE target_kind = 'article' AND target_id = ?;
       - 已改名、目录 fsync 失败：T 的名字已经不在，P 已就位。
 
       从备份恢复、复制或迁移过输出目录之后（例如按上面的迁移要求从 NFS 迁过来），照常运行 `publish-maintenance`（Develata S2，
-      DR-R18-2）：改名之前，它对每个带标记的临时文件 T 核对内容。T 的名字 `.rss-ai-news.<40 位十六进制>.<…>.tmp` 里的 40 位十六进制
-      是这份报告内容的 git blob id；从 T 读出的字节算出的 blob id 必须与它相同（R18-1），不同就拒绝：什么都不改、不改名，标记保留。
-      三种拒绝都在上面 `failed` 里临时文件的一条：
+      DR-R18-2）。运行之前，先只读确认服务配置的就是升级后的那个库、它就在（DR-R19-3）：maintenance 按正常写入路径打开库，
+      SQLite 的库文件不在时它新建一个空库，exit 0、清单为空，什么都没核对。SQLite：同一服务里 `docker compose -f
+      docker-compose.scheduler.yml run --rm --no-deps --entrypoint /bin/ls rss-ai-news-scheduler -ln -- /app/data/rss-ai-news.db`
+      （`[database].sqlite_path` 相对工作目录 `/app`，示例配置即这个路径）要列出一个非空的普通文件；PostgreSQL：在交互式会话里
+      `SELECT version, success FROM _sqlx_migrations ORDER BY version;` 要是 1–11、全为 `t`。不是这样就停下。
+      这一次 maintenance 实际要改名的每个临时文件 T，改名之前先核对内容（lease 内的、超过每次 500 条的、已被同一路径更新的提交
+      取代的记录照原有规则处理：`within_lease`、`not_taken`，取代时丢弃旧 T、清掉它的标记，DR-R19-3）。T 的名字
+      `.rss-ai-news.<40 位十六进制>.<…>.tmp` 里的 40 位十六进制是这份报告内容的 git blob id；从 T 读出的字节算出的 blob id 必须与它
+      相同（R18-1），不同就拒绝这一条：它的 T 与 P 都不变（字节、权限、名字），不改名，它的标记保留。三种拒绝都在上面 `failed`
+      里临时文件的一条：
       - `the temp file <T> does not hold the report its name records (blob <want>, found <got>); nothing was renamed`：T 的字节不是名字记下的那份报告（例如恢复、复制时放进了别的字节）。**停下**，交接；不要删除 T，不要清标记；
-      - `the temp file <T> has no blob id in its name, so what it holds cannot be checked; nothing was renamed`：同样**停下**交接（这个版本写出的临时文件名字里都有 blob id），不删 T、不清标记；
-      - `cannot read the temp file <T> to check what it holds: <错误>; nothing was renamed`：按操作系统错误排除原因，再运行 `publish-maintenance`；仍然报这一条就停下交接。
+      - `the temp file <T> has no blob id in its name, so what it holds cannot be checked; nothing was renamed`：同样**停下**交接（这个版本写出的、登记报告内容的临时文件名字里都有 blob id），不删 T、不清标记；
+      - `cannot read the temp file <T> to check what it holds: <错误>; nothing was renamed`：T 已经打开、读的时候出错（例如 `Input/output error (os error 5)`）。按操作系统错误排除原因，再运行 `publish-maintenance`；仍然报这一条就停下交接。
 
    2. 再从升级后的库导出升级以来发布过的记录，以及仍结果未知的记录：记录 id、分类、日期、远端回执
       （`remote_target` / `commit_sha` / `remote_published_at`）、本地回执（`local_path` / `local_stored_at`）、未决写入的证据
