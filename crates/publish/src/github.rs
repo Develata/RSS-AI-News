@@ -985,15 +985,39 @@ fn required_str(
 /// Git's blob object id: SHA-1 over `"blob {len}\0"` followed by the bytes
 /// (what `git hash-object` prints and what GitHub reports as a file's `sha`).
 pub fn git_blob_sha(content: &[u8]) -> String {
-    use sha1::{Digest, Sha1};
-    let mut hasher = Sha1::new();
-    hasher.update(format!("blob {}\0", content.len()).as_bytes());
+    let mut hasher = GitBlobHasher::new(content.len() as u64);
     hasher.update(content);
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hasher.finish()
+}
+
+/// R19-1: git's blob object id, streamed. `new(len)` hashes the
+/// `"blob {len}\0"` header for content of `len` bytes, `update` the bytes in
+/// any chunks, `finish` gives the id; `git_blob_sha` is this over one slice,
+/// so the two cannot diverge. The caller makes sure exactly `len` bytes were
+/// given.
+pub(crate) struct GitBlobHasher(sha1::Sha1);
+
+impl GitBlobHasher {
+    pub(crate) fn new(len: u64) -> Self {
+        use sha1::Digest;
+        let mut hasher = sha1::Sha1::new();
+        hasher.update(format!("blob {len}\0").as_bytes());
+        Self(hasher)
+    }
+
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        use sha1::Digest;
+        self.0.update(bytes);
+    }
+
+    pub(crate) fn finish(self) -> String {
+        use sha1::Digest;
+        self.0
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
 }
 
 /// RFC 3986 `unreserved` bytes stay literal; every other byte of the UTF-8
