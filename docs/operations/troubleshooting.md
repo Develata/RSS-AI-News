@@ -585,11 +585,33 @@ WHERE target_kind = 'article' AND target_id = ?;
             - 在接收的一侧以 root 运行，数字属主与属组原样保留；
             - 目标是一个新的、空的本地目录；
             - 迁移核对完成之前，源目录不做任何改动；
-            - 切换之前，树里的每个普通文件——已提交的报告与隐藏的 `.rss-ai-news.*.tmp` 都算——逐一比对：相对路径、字节（比较内容本身，
-              不是大小加修改时间）、数字 uid 与 gid、权限位、访问 ACL 与默认 ACL；服务的 uid 10001 必须能写每一个目录；
-            - 确认不了 ACL 等同，就在切换之前停下；
-            - 都确认之后，把目标挂到同一个配置路径（容器里仍是 `/app/output`），再按下面"从备份恢复或迁移过输出目录之后"一段运行
-              `publish-maintenance`；
+            - 切换之前，树里的**每一项**逐一比对（DR-R19-2）：输出根本身、每个目录、每个符号链接、每个普通文件（已提交的报告与隐藏的
+              `.rss-ai-news.*.tmp` 都算）。两边的项按相对路径一一对上，多一项、少一项都算不一致；每一项比：类型；符号链接的目标
+              （`readlink` 的原样字符串）；普通文件的字节（比较内容本身，不是大小加修改时间）；数字 uid 与 gid；完整的权限位（含
+              setgid、sticky）；访问 ACL，目录再比默认 ACL。树里有别的类型（FIFO、socket、设备）就停下。服务的 uid 10001 必须能写每一个
+              目录；
+            - 确认不了任何一项等同（例如没有能在两侧读出 ACL 的工具），就在切换之前停下；
+            - 再从服务的挂载视图核对已提交报告的登记路径（DR-R19-2）：`local_stored_at` 不为空、没有标记的每条记录，它的 `local_path`
+              换到新树之后要打得开、字节与换之前相同。先在数据库的交互式会话里把这些路径以十六进制（路径里的任何字符都不经过 shell）
+              写进 compose 目录里的 `paths.hex`（用临时容器运行 psql 时照上面的例子挂上 compose 目录）。SQLite：`.output paths.hex`、
+              `SELECT hex(local_path) FROM publish_records WHERE local_stored_at IS NOT NULL AND local_pending_rename IS NULL AND
+              local_path IS NOT NULL ORDER BY id;`、`.output stdout`；PostgreSQL：`\pset tuples_only on`、`\pset format unaligned`、
+              `\o paths.hex`、`SELECT encode(convert_to(local_path, 'UTF8'), 'hex') FROM publish_records WHERE local_stored_at IS NOT NULL
+              AND local_pending_rename IS NULL AND local_path IS NOT NULL ORDER BY id;`、`\o`。没有这样的记录（`paths.hex` 为空）时跳过
+              这一项。然后在 compose 目录里运行下面这段两次：第一次在挂载换过去之前（`v=before`）；第二次在把目标挂到同一个配置路径
+              （容器里仍是 `/app/output`）之后、运行任何别的东西之前（`v=after`）：
+              ```sh
+              v=before   # 第二次写 v=after
+              rc=0
+              COMPOSE_STATUS_STDOUT=0 docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T \
+                -v "$PWD/paths.hex:/tmp/paths.hex:ro" --entrypoint /usr/bin/perl rss-ai-news-scheduler \
+                -ne 'chomp; push @p, pack("H*", $_); END { @p or exit 3; exec "sha256sum", "--", @p; exit 4 }' /tmp/paths.hex \
+                </dev/null >"sums-$v.txt" || rc=$?
+              printf '%s\n' "$rc" >"sums-$v.exit"
+              ```
+              它以服务的身份打开每个登记路径、算 SHA-256。两个 `.exit` 都必须是 `0`，`cmp sums-before.txt sums-after.txt` 必须 exit 0；
+              任何一条不满足，把挂载改回原来的，停下；
+            - 都确认之后，按下面"从备份恢复、复制或迁移过输出目录之后"一段运行 `publish-maintenance`；
         - 没有 `local_path`（`local_path` 为 `null`，`detail` 为 `not completed: no local_path is recorded: where its report goes is
           unknown`），或 `local_stored_at` 为空、读不出（`… local_stored_at is missing or unreadable: when it committed is unknown`）
           的行（R11-4）：程序不会这样写，停下排查。后一种行 maintenance 不会去改名，只在最后的清单里列出（R12-2）。
