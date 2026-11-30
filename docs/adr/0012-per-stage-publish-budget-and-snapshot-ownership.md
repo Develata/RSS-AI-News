@@ -25,7 +25,7 @@
   M1（L2 第一条的含义：发布期间只有服务帐号的进程写输出树，其并发在模型之内，运维只在停掉写入者之后做手工修改）、M2（R16 只修 NFS
   上的锁并加强锁的测试，其余列为残留）、M3（支持带服务端锁的 NFS；`flock` 不起作用的挂载不受支持）、M4（第 12 轮为收尾审查）；
   2026-11-29 R17：P1（输出树必须在本地文件系统上，**取代 M3**：撤回 R16-1 的读写打开，NFS 与其它网络或 FUSE 文件系统一律不受支持，
-  NFS 上以 `EBADF` 失败关闭）、P2（第 12 轮 X4 列为残留；M1 的手工修改限于 runbook 指示的那些，运维造成的其它 T 状态在模型之外）、
+  带服务端锁（默认）的 NFS 上以 `EBADF` 失败关闭，`local_lock=flock|all` 上锁可能成功、同样不受支持）、P2（第 12 轮 X4 列为残留；M1 的手工修改限于 runbook 指示的那些，运维造成的其它 T 状态在模型之外）、
   P3（R17 一并修第 12 轮的非阻断发现，step-3 的遗留 `.exit` 与并发编号列为残留）；2026-11-30 R18：S1（从 NFS 移到本地是要求加交接，
   不给命令）、S2（二进制在改名之前核对 T 的 blob id，**只对 X4 撤回 P2**）、S3（第 14 轮的条件文字加一句：留下不受支持状态的
   runbook 步骤，按它对受支持的本地树做了什么来审；它对不受支持的源的影响仍在模型之外））
@@ -576,7 +576,8 @@ R17（第 12 轮，P1–P3；P1 取代 M3）：
   X1–X3 随只读打开消失（只读打开不复制上来，也不得 `EPERM`）；X5–X7 都在 NFS 上，按 P1 在模型之外；N1 的行为——NFS 上
   `cannot lock the temp file <T>: Bad file descriptor (os error 9); nothing was renamed`，标记保留、什么都没改名——成为写明的失败关闭。
 - R17-2（P3）：链接数为 0 的消息改为 `the temp file <T> was removed after it was opened (it has no other name); nothing was renamed`
-  （此前误称存在另一个名字）；大于 1 时不变；行为不变（仍是错误、标记保留，下一次 maintenance 按临时文件已不在处理）。
+  （此前误称存在另一个名字）；大于 1 时不变；行为不变（仍是错误、标记保留；重跑 maintenance 并以新结果为准：多半按临时文件已不在
+  处理，同一路径的更新提交也可能已把标记清掉）。
 
 测试（Linux 容器）：`a_temp_is_opened_read_only`（描述符 `O_RDONLY`，在 b6b554b 失败）、
 `a_temp_removed_after_its_open_is_refused_as_removed`（经 `cfg(test)` 的 `after_open` 暂停点在打开与 `fstat` 之间删除 T，得新消息；
@@ -588,7 +589,8 @@ P 未建、没有 `fchmod`，E1 的 ACL 原样保留；E4 (a) `cannot make the t
 R18（第 13 轮，S1–S3；代码审查 PASS，dry run 的 BLOCKER 只在 runbook 文字上）：
 - R18-1（S2，关闭第 12 轮 X4）：`prepare_temp_blocking` 在加锁与 (dev, ino) 复核之后、第一次改权限之前，经同一个描述符读出 T，
   以 `git_blob_sha` 算它的 blob id，与名字里的 id（`content_sha_of`）比较（`check_temp_blob`）。不一致即拒绝：`the temp file <T> does not hold the report its name records (blob <名字里的 id>, found <内容的 id>); nothing was renamed`。
-  什么都没改名、标记保留，T 与 P 都不变（T 仍是原来的权限）。名字里没有 blob id 时失败关闭：`the temp file <T> has no blob id in its name, so what it holds cannot be checked; nothing was renamed`——这一版暂存、
+  什么都没改名；结果按调用方：分步提交（`commit_staged_local`）标记保留，T 与 P 都不变（字节、权限位、ACL 与名字；读取可能改了
+  atime）；不分步的发布与 `rebuild-report --output` P 不变，它们自己的 T 被（尽力）删除，没有标记。名字里没有 blob id 时失败关闭：`the temp file <T> has no blob id in its name, so what it holds cannot be checked; nothing was renamed`——这一版暂存、
   不分步发布与 `rebuild-report --output` 的临时文件都由 `write_temp` 以 `next_content_temp_name` 命名，总带 blob id；没有 id 的名字
   只来自未发布构建的数据库（F1，不受支持）或人为制造。读 T 失败是单独的错误：`cannot read the temp file <T> to check what it holds: <errno>; nothing was renamed`。三处调用都经
   `commit_temp`：分步提交（`commit_staged_local`）、不分步的发布（`LocalFsTarget::publish` → `commit_own_temp`）与
@@ -606,6 +608,20 @@ blob id）；三者在 f821e64 都失败（被改名、标记清掉）。名字�
 不变；字节正确的 T 照常提交。本地 ext4 上 E3 的 T 只有 `openat(O_RDONLY…)` 与 `flock`，没有 `fchmod`。NFS 失败关闭与 X1（以
 `has 2 links` 拒绝）在 R18 镜像上重跑通过。消息 2（名字没有 blob id）只由单元测试覆盖（runbook 指示的恢复保留名字）；消息 3（读取
 失败）没有测试。
+R19（第 14 轮；B1、B2 在 runbook，由实现者 B 处理）：
+- R19-1（B3）：R18 的核对把整个 T 读进内存（Linux 上 `read_to_end`，其它平台 `fs::read`），内存上限小于 T 时，字节正确的大 T 永远
+  提交不了。现在以流的方式核对：长度取自 T 的元数据（Linux 上是加锁的那个描述符的 `fstat`；其它平台打开一次，取那个句柄的元数据），
+  先对 `blob <长度>\0` 求散列，再按 64 KiB 的块读入（`stream_blob_sha`），最多读长度 + 1 个字节；读到的字节数与长度不符时单独拒绝：
+  `the temp file <T> changed size while it was checked (<len> bytes by its metadata, <read> read); nothing was renamed`。位置与锁的范围不变（(dev, ino) 复核之后、第一次 `fchmod` 之前）。`git_blob_sha` 与流式核对共用同一个
+  `GitBlobHasher`，两者不会分叉；没有新的大小上限。
+- R19-2（N3）：消息 3 有了测试（读取返回 `EIO` 的 reader，不加生产代码里的钩子）；权限不足在打开时就失败（`cannot open the temp
+  file …`），消息 3 的例子是打开之后的读取 I/O 错误。顺序测试：一个 0640（属主可读）、字节与名字不符的保留 T 被拒绝之后仍是 0640，
+  钉住"在第一次 `fchmod` 之前"。
+
+测试：`the_streamed_blob_id_is_git_blob_sha`（空、短、CRLF、含 NUL 与跨多个块的内容，整读与每次只给几个字节的 reader，结果都等于
+`git_blob_sha`，四个短内容另与 `git hash-object` 的结果对照）、`a_temp_that_cannot_be_read_or_changes_size_is_refused`（`EIO` →
+消息 3；比元数据短或长 → 大小变化的拒绝）、`a_temp_refused_for_its_content_keeps_its_mode`（Linux）。实施者 B 的证明
+（DR-R19-4）：〔协调者合并时补〕。
 J2（2026-11-27，仅文档；回滚 runbook 由实现者 B 维护）：撤回 I2 对目录情形的扩大，G2 的手工出口收回到 `report_missing`。R11-1 的
 "now resolves to the directory …"与"the directory <暂存目录> the report of <P> was staged in cannot be resolved"在回滚第 3 步都是
 停止：不改指链接、不重建、不清标记，回滚等人工处理。"the directory <P 所在目录> of the report path <P> cannot be resolved"按消息里的

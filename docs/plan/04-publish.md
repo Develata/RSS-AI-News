@@ -230,7 +230,9 @@ M3）：所有 NFS 配置与其它网络或 FUSE 文件系统都不受支持。�
 `the temp file <T> was removed after it was opened (it has no other name); nothing was renamed`。
 **R18**（第 13 轮，S2）：加锁与 (dev, ino) 复核之后、第一次改权限之前，T 的内容（经同一个描述符读出；Linux 以外按路径）必须是名字
 里 blob id 所记的报告，否则 `the temp file <T> does not hold the report its name records (blob <名字里的 id>, found <内容的 id>); nothing was renamed`，什么都不改；名字里没有 blob id 时同样拒绝（`the temp file <T> has no blob id in its name, so what it holds cannot be checked; nothing was renamed`，失败关闭：这一版只写
-带 blob id 的临时文件名），读 T 失败为 `cannot read the temp file <T> to check what it holds: <errno>; nothing was renamed`。三处调用（分步提交、不分步发布、`rebuild-report --output`）都经
+带 blob id 的临时文件名），读 T 失败为 `cannot read the temp file <T> to check what it holds: <errno>; nothing was renamed`（打开之后的读取错误，例如 `EIO`）。
+R19-1：T 以流的方式核对（长度取自加锁描述符的 `fstat`，其它平台取打开的那个句柄的元数据；先散列 `blob <长度>\0`，再按 64 KiB 的块），
+不把整个 T 读进内存，没有大小上限；读到的字节数与长度不符时拒绝：`the temp file <T> changed size while it was checked (<len> bytes by its metadata, <read> read); nothing was renamed`。三处调用（分步提交、不分步发布、`rebuild-report --output`）都经
 `commit_temp`。
 **R15**（第 10 轮，L1 / L2；ADR 0012 §3，含"支持的威胁模型"）：发布在所有平台上拒绝替换 P 处的末级符号链接——暂存时（不提交，
 记录以 `invalid_path` 失败）与提交时（P 之后才变成链接，保留标记）都是 `the report path <P> is a symbolic link; replace or remove it
