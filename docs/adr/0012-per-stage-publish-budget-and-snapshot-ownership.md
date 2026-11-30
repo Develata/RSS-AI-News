@@ -601,7 +601,11 @@ R18（第 13 轮，S1–S3；代码审查 PASS，dry run 的 BLOCKER 只在 runb
 的字节不变；换回正确字节后同一 T 照常提交，即守卫）、`a_temp_whose_name_records_no_blob_is_not_renamed`、runtime
 `a_temp_that_does_not_hold_its_report_keeps_its_mark`（经 maintenance，标记保留，一条 `publish_local_rename_pending` 写明两个
 blob id）；三者在 f821e64 都失败（被改名、标记清掉）。名字没有 blob id 的两个旧 runtime 用例改用真实的 blob 名字。实施者 B 的
-证明（DR-R18-4）：〔协调者合并时补〕。
+证明（DR-R18-4，R18 镜像，df2fbd8）：E3 在 SQLite 与 PostgreSQL 上端到端——f821e64 把装着另一份报告字节的 T 改名为 P、清掉
+标记；R18 以 `does not hold the report its name records (blob <want>, found <got>)` 拒绝，标记保留，P 的字节、inode、权限位与 ACL
+不变；字节正确的 T 照常提交。本地 ext4 上 E3 的 T 只有 `openat(O_RDONLY…)` 与 `flock`，没有 `fchmod`。NFS 失败关闭与 X1（以
+`has 2 links` 拒绝）在 R18 镜像上重跑通过。消息 2（名字没有 blob id）只由单元测试覆盖（runbook 指示的恢复保留名字）；消息 3（读取
+失败）没有测试。
 J2（2026-11-27，仅文档；回滚 runbook 由实现者 B 维护）：撤回 I2 对目录情形的扩大，G2 的手工出口收回到 `report_missing`。R11-1 的
 "now resolves to the directory …"与"the directory <暂存目录> the report of <P> was staged in cannot be resolved"在回滚第 3 步都是
 停止：不改指链接、不重建、不清标记，回滚等人工处理。"the directory <P 所在目录> of the report path <P> cannot be resolved"按消息里的
