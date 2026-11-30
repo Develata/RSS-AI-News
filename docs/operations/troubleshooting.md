@@ -163,11 +163,13 @@ WHERE target_kind = 'article' AND target_id = ?;
 升级（详见 [./docker-and-scheduler.md](./docker-and-scheduler.md) §升级顺序）。**逐条执行，任何一步失败就停下**：不要把
 整段命令一次粘贴进终端（前一条失败后后面照样会跑），写成脚本时以 `set -e` 开头。
 
-本清单里要填值（`<P>`、`<D>`、`<temp_path>` 等）的 SQL 都在数据库的交互式会话里输入，不要写进 shell 命令行（DR-R19-1）：
-双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的就成了另一个路径。会话：SQLite 在 compose 目录里以 root 运行 `sqlite3 -readonly data/rss-ai-news.db`（库的位置按
-`[database].sqlite_path`；只有 G2 的 UPDATE 不加 `-readonly`）；PostgreSQL 运行 `psql '<URL>' -X`（`<URL>` 整个写在单引号里，
-其中每个 `'` 写成 `'\''`），会话里**先**执行 `SET standard_conforming_strings = on;`，再执行查询。SQL 里的值（`<P>`、`<D>`、
-`<temp_path>` 等）写在单引号里，其中每个 `'` 写成 `''`。
+填值的约定（DR-R19-1）。本清单里要填值（`<P>`、`<D>`、`<temp_path>` 等）的 SQL 都在数据库的交互式会话里输入，不要写进
+shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的就成了另一个路径。会话：SQLite 在 compose 目录里以 root 运行
+`sqlite3 -readonly data/rss-ai-news.db`（库的位置按 `[database].sqlite_path`；只有 G2 的 UPDATE 不加 `-readonly`）；PostgreSQL
+运行 `psql '<URL>' -X`，会话里**先**执行 `SET standard_conforming_strings = on;`，再执行查询。SQL 里的值写在单引号里，其中每个
+`'` 写成 `''`。shell 命令里填的值（`<P>`、`<T>`、`<目录>`）也写在单引号里（命令里印成 `'<P>'` 的，替换引号里面的部分），其中
+每个 `'` 写成 `'\''`。`<URL>` 是连接 URI，其中的 `%`、`$`、`` ` ``、`\`、`"`、`'` 都写成百分号编码（`%25`、`%24`、`%60`、`%5C`、
+`%22`、`%27`），这样它在单引号、双引号里都原样传给 `psql`、`pg_restore`。
 1. 核对镜像：`docker compose -f docker-compose.scheduler.yml config --images` 显示 compose **实际生效**的镜像，应只输出目标
    `<version>-scheduler`。插值时宿主 shell 里 `export` 过的 `RSS_AI_NEWS_VERSION` 优先于 `.env`，compose 把 `image:` 写死时只改
    `.env` 也无效，这两种情况这里都会暴露；一次性 migrate 经同一服务解析镜像，所以放在 migrate 之前
@@ -297,7 +299,7 @@ WHERE target_kind = 'article' AND target_id = ?;
              的就是这个 P：删掉或换掉链接，它的报告就从登记的路径上消失了，而它没有标记可供恢复），或是一条已提交、还没就位的记录
              （`stored_local`、带 `local_pending_rename`：`--force` 的新记录会取代它，它的临时文件被丢弃、标记被清掉，这份报告就丢了）。
              把查询结果、链接和它的目标写进 handoff；
-           - 查不到：先看清这个链接（`ls -ldn -- "<P>"`）和它的目标，**有意识地**手工替换或删除它——删除链接不动它的目标；不要改它的
+           - 查不到：先看清这个链接（`ls -ldn -- '<P>'`）和它的目标，**有意识地**手工替换或删除它——删除链接不动它的目标；不要改它的
              目标——把决定和理由写进 handoff。
         2. 然后补发这一天：只有被拒的记录持有这个分类这一天的 active 键（普通发布的记录）时，同一天的普通重跑才命中它，报
            `publish record is in conflicting state: failed`；它本身是 `--force` 记录时不会命中。要补发，按下面的同日守卫（先跑同日查询，
@@ -506,7 +508,7 @@ WHERE target_kind = 'article' AND target_id = ?;
           <T 的 gid>` 之一，或两者以 `, ` 连接（R15-4 之后 P 是链接时不到这一步，见下面 P 是符号链接的一条）。ACL 只在 P 的属主与属组
           都和临时文件 T 的相同时才会被复制，否则换上新文件可能让别人读到原来读不到的报告。比较的是 T 的数字 uid 与 gid——拒绝消息里 `≠` 右边的值——**不是**固定的 10001:10001：在设了 setgid 的目录里，
           T 的 gid 是目录的 gid（DR-R14-2）。消息只列出不同的那一项。T 的两项从哪里取（DR-R15-1）：maintenance 的拒绝，T 是保存的
-          JSON 里这条的 `temp_path`，用 `ls -ldn -- "<T>"` 看；`rebuild-report` 的拒绝（上面 `report_missing` 一条）涉及的是重建自己
+          JSON 里这条的 `temp_path`，用 `ls -ldn -- '<T>'` 看；`rebuild-report` 的拒绝（上面 `report_missing` 一条）涉及的是重建自己
           新建的 T——它已被尽力删除，也**不是** JSON 里的 `temp_path`（`report_missing` 时那个 T 已经不在）：只从拒绝消息取，列出的那
           一项取 `≠` 右边，没列出的那一项与 P 的相同。其它失败：`cannot read the access ACL of <P>: …`（ACL 的大小一直在变时以 `(os error 34)` 结尾）、
           `cannot copy the access ACL of <P>: <错误>; the temp file was made private again (mode 600)`、`cannot read the owner of <P>:
@@ -514,12 +516,12 @@ WHERE target_kind = 'article' AND target_id = ?;
           <八进制> on the temp file <T>: …`。这几种都是：什么都没改名，P 和它的 ACL 不变，标记保留。T 的权限看最后做完的一步（见下面
           "不要手工 `mv`"一段，DR-R16-3）：`cannot set the mode …` 是最终 chmod 失败，T 的权限没有确认；复制失败的消息说 T 有没有
           再次收紧（`the temp file could not be made private again (<错误>): its permissions are not confirmed` 时没有）；其余几种都在
-          设最终权限之前，T 是 0600。权限没有确认时，先查看 T 的权限与 ACL（`ls -ldn -- "<T>"`、`getfacl`），必要时写进 handoff。先查看 P：`ls -ldn -- "<P>"`（数字 uid、gid）和
-          `getfacl <P>`。scheduler 镜像里没有 `getfacl` /
+          设最终权限之前，T 是 0600。权限没有确认时，先查看 T 的权限与 ACL（`ls -ldn -- '<T>'`、`getfacl`），必要时写进 handoff。先查看 P：`ls -ldn -- '<P>'`（数字 uid、gid）和
+          `getfacl '<P>'`。scheduler 镜像里没有 `getfacl` /
           `setfacl`：在宿主上对同一个挂载运行（标准 compose 的 `./output` 就是宿主目录；消息里容器内的 `/app/output/…` 在宿主上是
           `./output/…`），具名卷则用一个装了 `acl` 包的辅助容器挂同一个卷来运行（DR-R14-2）。然后**有意识地**决定怎么办——例如把 P 的
-          属主与属组改成 T 的 uid 与 gid（`chown <T 的 uid>:<T 的 gid> <P>`；这同样会改变谁能读它：ACL 的 `group::` 条目从此作用于 T 的
-          组），或去掉它的 ACL（`setfacl -b <P>`，这会改变谁能读它）——把决定和理由写进 handoff，再运行 `publish-maintenance`。
+          属主与属组改成 T 的 uid 与 gid（`chown <T 的 uid>:<T 的 gid> '<P>'`；这同样会改变谁能读它：ACL 的 `group::` 条目从此作用于 T 的
+          组），或去掉它的 ACL（`setfacl -b '<P>'`，这会改变谁能读它）——把决定和理由写进 handoff，再运行 `publish-maintenance`。
           **不要**手工清标记，也不要走 G2 人工出口（DR-R13-2）；
         - P 的访问 ACL 在读取期间变了（Linux，R15-3）：`not completed: local IO failure: the access ACL of <P> changed while it was
           read; nothing was renamed`。ACL 读了两次，两次不同：有人正在改 P 的 ACL 或权限。ADR 0012 支持的模型（Develata L2、M1）里，
@@ -528,7 +530,7 @@ WHERE target_kind = 'article' AND target_id = ?;
           `publish-maintenance`；
         - P 是符号链接（R15-4，Develata L1）：`not completed: invalid path: the report path <P> is a symbolic link; replace or remove it
           by hand`。P 在这条记录暂存之后才变成了链接；发布从不替换最后一级的链接（替换会让链接目标所在目录的访问限制失效）。什么都没
-          改名，P 和它的目标不变，标记保留，T 是 0600。先看清这个链接（`ls -ldn -- "<P>"`）和它的目标，**有意识地**手工替换或删除
+          改名，P 和它的目标不变，标记保留，T 是 0600。先看清这个链接（`ls -ldn -- '<P>'`）和它的目标，**有意识地**手工替换或删除
           它——删除链接不动它的目标；不要改它的目标——把决定和理由写进 handoff，再运行 `publish-maintenance`：P 上没有链接之后，改名
           把这条记录的报告放到 P。这只管最后一级；路径上目录里的链接改指过时，按上面 R11-1 的一条停下；
         - 临时文件本身不对（Linux，R14-1、R15）。这几种都是：什么都没改名，P 不变，标记保留。收紧之前就停下的几种（T 不是普通文件、
@@ -537,12 +539,12 @@ WHERE target_kind = 'article' AND target_id = ?;
           一部分（见下面"不要手工 `mv`"一段，DR-R18-3）：
           - `not completed: local IO failure: the temp file <T> is <种类>, not a regular file; nothing was renamed`，`<种类>` 是 `a symbolic link`、`a directory`、`a FIFO`、`a socket`、`a device` 或 `a special file`：程序不会把
             临时文件写成这样，有别的东西换掉了它。**停下**：在同一服务里用 `docker compose -f docker-compose.scheduler.yml run --rm
-            --no-deps --entrypoint /bin/ls rss-ai-news-scheduler -ldn -- "<T>"` 查看它是什么、是链接时指向哪里（`-d` 只列 T 这一项
+            --no-deps --entrypoint /bin/ls rss-ai-news-scheduler -ldn -- '<T>'` 查看它是什么、是链接时指向哪里（`-d` 只列 T 这一项
             本身：T 是目录时不列它的内容，读不了这个目录时也照样列出它，DR-R15-1）；不要删除或改动它，也不要动它指向的文件；不要手工清标记、不要重建。按下面的**停下清单**记下（这条消息只给出 T，清单里"消息里的目录"取 T 所在的目录，即 P 的目录），
             等人决定；
           - `not completed: local IO failure: the temp file <T> has <n> links, not 1 (another name of the same file exists); nothing was
             renamed`（R15-1）：T 还有别的名字（硬链接），那可能是另一份报告；程序不会这样建临时文件。**停下**，交给人：用同一服务里的
-            `ls -ldn -- "<T>"` 记下它（第二列是链接数）；不要删除 T 或它的别的名字，不要改它们的权限，**不要**手工清标记，不要重建。
+            `ls -ldn -- '<T>'` 记下它（第二列是链接数）；不要删除 T 或它的别的名字，不要改它们的权限，**不要**手工清标记，不要重建。
             按下面的**停下清单**记下（同上，清单里"消息里的目录"取 T 所在的目录，即 P 的目录），等人决定；
           - `not completed: local IO failure: the temp file <T> was removed after it was opened (it has no other name); nothing was renamed`（R17-2；链接数为 0，R17 之前这种情况也报 `has 0 links, not 1`）：没有别的名字可找
             ——这个进程打开 T 之后，另一个服务进程把 T 删掉了（例如同一路径更新的提交丢弃旧临时文件）。标记保留；不用停下：重跑并以新
@@ -559,11 +561,11 @@ WHERE target_kind = 'article' AND target_id = ?;
           - `cannot read the temp file <T>: …`（`lstat`）、`cannot open the temp file <T>: …`、`cannot read the owner of the temp file
             <T>: …`（`fstat`）、`cannot make the temp file <T> private (mode 600): <错误>; its permissions are not confirmed and nothing
             was renamed`：按括号里的操作系统错误排除原因（例如 T 的属主不是 scheduler 时 `Operation not permitted`），再运行
-            `publish-maintenance`；排除之前先确认 T 当前的权限（`ls -ldn -- "<T>"`，ACL 见上面一条的工具），必要时把这一情况写进 handoff。
+            `publish-maintenance`；排除之前先确认 T 当前的权限（`ls -ldn -- '<T>'`，ACL 见上面一条的工具），必要时把这一情况写进 handoff。
             T 以只读方式打开，所以挂载只读、T 不可改这类问题都在收紧时报出来，是 `cannot make the temp file <T> private (mode 600): …`
             （DR-R17-1）：
             - `Operation not permitted (os error 1)`：T 的属主不是服务的 uid，或 T 带着不可改一类的标志（例如 `chattr +i`）。清掉任何
-              标志之前，先用 `ls -ldn -- "<T>"` 确认它是普通文件、链接数 1、属主是服务的 uid（10001）；任何一条不符就**停下**交接（链接数
+              标志之前，先用 `ls -ldn -- '<T>'` 确认它是普通文件、链接数 1、属主是服务的 uid（10001）；任何一条不符就**停下**交接（链接数
               不是 1 时 T 还有别的名字，那可能是另一份报告，清它的标志会连那份一起改）。都符合时查明是谁、为什么设的标志，清掉后再运行；
             - `Read-only file system (os error 30)`：输出所在的挂载变成了只读。让**原来的**挂载恢复可写，再运行；不要换一个卷挂上去，
               那会遮住已经提交的报告；
@@ -621,9 +623,9 @@ WHERE target_kind = 'article' AND target_id = ?;
       - 这条记录：`SELECT id, category_key, report_date, state, local_path, local_pending_rename, local_stored_at FROM publish_records
         WHERE id = <ID>;`
       - P（`local_path`）、`temp_path`，以及消息里的两个目录（`<当前>` / `<P 的目录>` 与 `<暂存>`）；
-      - T 本身（还在时）：同一服务里 `… --entrypoint /bin/ls rss-ai-news-scheduler -ldn -- "<T>"`（DR-R15-1）；
+      - T 本身（还在时）：同一服务里 `… --entrypoint /bin/ls rss-ai-news-scheduler -ldn -- '<T>'`（DR-R15-1）；
       - 两个目录各自的内容，在同一服务里看（与 maintenance 看到的一样）：`docker compose -f docker-compose.scheduler.yml run --rm
-        --no-deps --entrypoint /bin/ls rss-ai-news-scheduler -la -- "<目录>/."`。结尾的 `/.` 让 `ls` 列出目录里面的东西：最后一级是
+        --no-deps --entrypoint /bin/ls rss-ai-news-scheduler -la -- '<目录>/.'`。结尾的 `/.` 让 `ls` 列出目录里面的东西：最后一级是
         目录链接时列它的目标，是悬空链接时报错；不加时 `ls -la` 只列链接本身，悬空链接也照样 exit 0（DR-R14-1）。解析不出的目录记下
         `ls` 的报错；
       - P 所在目录下的其他记录：按 `local_path` 的前缀找，`<D>` 是 P 去掉文件名的部分，拼写与 `local_path` 一致（例如

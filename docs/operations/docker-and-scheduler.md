@@ -176,7 +176,7 @@ docker run --rm --env-file .env \
    各步逐条执行，任一步失败即停。若仍报活动 reindex job，
    写者已停、新二进制又不能续跑它，只能用新二进制 `reindex --abort <id>` 中止后再 `migrate run`。
 6. **从 v0.10.4 升级时，确认被隔离的旧发布记录**：按 [./troubleshooting.md](./troubleshooting.md) §升级 / 回滚清单第 8 步，
-   用同一服务一次性运行，分两次调用：先 `rss-ai-news --config-dir /app/configs publish-audit` 只读列表（第 5 步 `migrate run`
+   用同一服务一次性运行（命令里的 `<P>` 写在单引号里，其中每个 `'` 写成 `'\''`，DR-R19-1），分两次调用：先 `rss-ai-news --config-dir /app/configs publish-audit` 只读列表（第 5 步 `migrate run`
    之后、`migrate check` exit 0 之后；迁移未完成时列表直接 exit 1，不会替你迁移），再逐条
    `--found <ID>` / `--absent <ID>`。确认只在所有写者停着时做（第 4 步），每条确认之前重新列一次、在新列表上判断；写者运行时取的
    列表只供观察（DR-R10-3；跨机器墙钟回拨的残留见第 8 步）。`--found` 要求该路径在固定的 HEAD 上是普通文件，有候选的记录还要求文件是候选或候选出现在
