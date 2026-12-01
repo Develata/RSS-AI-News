@@ -71,6 +71,11 @@ rss-ai-news validate-config          # 一次性列出所有问题
 - `GITHUB_TOKEN` 未设但 `github_owner`+`repo` 非空（且未传 `--local-only`）
 - `{RSSHUB}` 占位符存在但 `RSSHUB_BASE_URL` 未设
 - `path_template` 含 `..` / 反斜杠 / 缺日期 token
+- 路径模板、分类键或输出根含控制字符（Tab、换行、回车……，R20-1），例如
+  `[app.toml] publish.template.path_template: must not contain control characters (tab, newline, carriage return, ...): found '\t'`；分类键报
+  `[categories/<文件>] category.key: category key "<键>" must not contain control characters …`，输出根报
+  `[app.toml] publish.local_output_dir: must not contain control characters …`（`found` 后面是 Rust 的转义写法，例如 `'\t'`）。
+  改掉配置里的这个字符；已经登记了这种路径的旧记录，按升级 / 回滚清单开头的控制字符查询停下交接
 - `report_template` 缺 `{items}` placeholder
 
 ### 6. 启动报 `UserError`（exit 2）
@@ -230,6 +235,8 @@ WHERE target_kind = 'article' AND target_id = ?;
    - exit 1 且错误种类为 `migrate_check_pending`：消息列出本次要应用的版本和已应用的个数，与发布说明核对**完全一致**才继续。
      从 v0.10.4 升到 v0.11.0 必须是 `pending: [8, 9, 10, 11], applied: 7`：已应用的历史先经校验、是合法前缀，7 个即 1–7。
      其它集合（例如指错 SQLite 路径时写池新建的空库是 `pending: [1, …, 11], applied: 0`）都停下（DR-R9-7）；
+   - exit 78（`ConfigError`）：新镜像不接受这份配置。v0.10.4 能用、现在被拒的有路径模板、分类键或输出根里的控制字符
+     （`… must not contain control characters (tab, newline, carriage return, ...): found '\t'`，R20-1，见上面"启动报 `ConfigError`"一节）：先改配置，再预检；
    - 其它（`migrate_check_drift`：checksum 不同、有未成功的行、有缺口或有本镜像不认识的版本——同时缺新版本时也是它；
      或连不上库、权限不足等）：停下排查，不要 `migrate run`。
 
@@ -308,8 +315,9 @@ WHERE target_kind = 'article' AND target_id = ?;
         警告（`report recorded but not yet in place at <P>: <错误>; later maintenance runs retry it; while the cause of a refusal
         remains the mark stays, unless a newer commit of the same path supersedes it`，R15-5：同一路径有更新的提交时，旧的临时文件被
         丢弃、旧标记被清掉，即使拒绝的原因还在）。临时文件已不在、`P` 也不是那份报告时发
-        `publish_local_file_missing`，消息给出补救命令 `rss-ai-news rebuild-report --publish-id <ID> --output <P>`：在同一容器挂载里
-        照做（照做时写成 `--output '<P>'`，见本清单开头，DR-R20-2），改名标记在报告就位之前一直保留（同样除非被同一路径更新的提交取代）。P 不是普通文件（符号链接、FIFO、socket、设备、目录）时这条命令拒绝、什么都不写，
+        `publish_local_file_missing`，消息给出补救命令 `rss-ai-news rebuild-report --publish-id <ID> --output '<P>'`（R20-3：路径已经
+        是一个单引号词，照抄，不要改它的引号）：在同一容器挂载里照做；路径里有控制字符时消息不给命令，而是
+        `no command: the report path of publish record <ID> contains a control character (registered before such paths were rejected); stop and hand off`：**停下**交接。改名标记在报告就位之前一直保留（同样除非被同一路径更新的提交取代）。P 不是普通文件（符号链接、FIFO、socket、设备、目录）时这条命令拒绝、什么都不写，
         按回滚第 3 步的同一做法停下检查（DR-R11-3）。`publish_local_rename_pending` 的说明是 `now resolves to the directory …`（路径上
         的链接在提交之后改指过），或 `the directory <暂存> … was staged in cannot be resolved` 时，不要改指链接、不要重建、不要手工清
         标记：按回滚第 3 步的停下清单记下来，等人决定（DR-R13-1）。说明是 `the temp file <T> is <种类>, not a regular file; …` 时
@@ -510,8 +518,11 @@ WHERE target_kind = 'article' AND target_id = ?;
       - `within_lease`：提交不到一个 lease，没有处理。说明刚有 writer 写过：回到第 1 步确认都已停下，等满一个 lease 再运行。等满之后
         仍是 `within_lease`（例如 `local_stored_at` 记在未来：主机时钟偏差），停下排查；
       - `not_taken`：一次至多处理 500 条，本次没轮到：再运行一次；
-      - `report_missing`：临时文件已不在，`P` 上也不是提交的那份报告（或不是普通文件）。按这条的 `hint`，在同一服务里（同上的
-        `docker compose … run`）运行 `rss-ai-news --config-dir /app/configs rebuild-report --publish-id <ID> --output '<P>'`，再运行
+      - `report_missing`：临时文件已不在，`P` 上也不是提交的那份报告（或不是普通文件）。按这条的 `hint`（R20-3：
+        `rss-ai-news rebuild-report --publish-id <ID> --output '<P>'`，路径已经是一个单引号词，照抄；是
+        `no command: the report path of publish record <ID> contains a control character (registered before such paths were rejected); stop and hand off` 时**停下**交接），在同一服务里（同上的
+        `docker compose … run`）运行它，只在 `rss-ai-news` 后面加上 `--config-dir /app/configs`（即
+        `rss-ai-news --config-dir /app/configs rebuild-report --publish-id <ID> --output '<P>'`，路径那个词仍照抄），再运行
         `publish-maintenance`。`rebuild-report --output` 原子写入（R11-5）：在 P 的目录里新建一个临时文件（0600）写入并 fsync，按发布
         的同一规则给最终权限（沿用被替换文件的权限，没有旧文件时取该目录的默认创建权限；Linux 上经临时文件的一个描述符、按固定顺序
         做，R14-1、R15：先核对临时文件是普通文件、只有一个链接，给它加锁、设为 0600，**然后**才看 P、探测默认创建权限；P 的访问 ACL
