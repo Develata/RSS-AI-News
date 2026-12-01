@@ -73,7 +73,8 @@ rss-ai-news validate-config          # 一次性列出所有问题
 - `path_template` 含 `..` / 反斜杠 / 缺日期 token
 - 路径模板、分类键或输出根含控制字符（Tab、换行、回车……，R20-1），例如
   `[app.toml] publish.template.path_template: must not contain control characters (tab, newline, carriage return, ...): found '\t'`；分类键报
-  `[categories/<文件>] category.key: category key "<键>" must not contain control characters …`，输出根报
+  `[categories/<键>.toml] category.key: category key "<键>" must not contain control characters …`（方括号里是按键拼出的名字，
+  不一定是那个文件的名字，键里的控制字符在那里原样输出；按引号里转义过的键去找文件），输出根报
   `[app.toml] publish.local_output_dir: must not contain control characters …`（`found` 后面是 Rust 的转义写法，例如 `'\t'`）。
   改掉配置里的这个字符；已经登记了这种路径的旧记录，按升级 / 回滚清单开头的控制字符查询停下交接
 - `report_template` 缺 `{items}` placeholder
