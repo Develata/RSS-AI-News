@@ -172,26 +172,40 @@ WHERE target_kind = 'article' AND target_id = ?;
 `docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T --entrypoint /bin/sh rss-ai-news-scheduler -c 'printf "%s\n" "$DATABASE_URL"'`
 显示出来的那一行（宿主 shell 里 `export` 过的 `DATABASE_URL` 优先于 `.env`，所以不要直接抄 `.env`），原样复制，一个字符都不改：
 不做百分号编码，也不解码。`<升级后的库 URL>` 就是它；`<恢复库 URL>` 是把它主机（和端口）之后的 `/库名`（到 `?` 或结尾）
-整段换成 `/rss_ai_news_restored`，别的字符不动。shell 命令里填的值（`<P>`、`<T>`、`<目录>` 与这几个 URL）写在单引号里（命令里印成 `'<P>'`
+整段换成 `/rss_ai_news_restored`，别的字符不动。shell 命令里填的值（`<P>`、`<T>`、`<目录>`、`<K>` 与这几个 URL）写在单引号里（命令里印成 `'<P>'`
 的，替换引号里面的部分），其中每个 `'` 写成 `'\''`；SQL 里还要填的值只有 G2 的 `<temp_path>`，写在 SQL 的单引号里，其中每个
 `'` 写成 `''`。
 
-路径里的控制字符（DR-R20-1）：要在命令或 SQL 里填某条记录的路径（`<P>`、`<T>`、`<目录>`、`<temp_path>`），或动它路径上的
-文件之前，先用它的 `<ID>` 跑下面的只读查询：`has_control` 为 `1`（PostgreSQL 为 `t`），或一行都没有，就**停下**交接——终端的
-行编辑会吞掉或改写 Tab、换行这类字符，填出来的就不是那个路径。它看这条记录的 `local_path`、`local_pending_rename`，以及被拒
-（`invalid_path`）时 `last_error` 里的路径，查 U+0001–U+001F、U+007F–U+009F（文件名里不会有 U+0000）：
+路径里的控制字符与非 ASCII 字符（DR-R20-1）：要在命令或 SQL 里填某条记录的路径或分类（`<P>`、`<T>`、`<目录>`、`<K>`、
+`<temp_path>`），或动它路径上的文件之前，先用它的 `<ID>` 跑下面的只读查询。它看这条记录的 `category_key`、`local_path`、
+`local_pending_rename`，以及被拒（`invalid_path`）时 `last_error` 里的路径：
+- 一行都没有，或 `has_control` 为 `1`（PostgreSQL 为 `t`；含 U+0001–U+001F、U+007F–U+009F，文件名里不会有 U+0000）：**停下**
+  交接——终端的行编辑会吞掉或改写 Tab、换行这类字符，填出来的就不是那个值；
+- `non_ascii` 为 `1`（`t`；含 ASCII 以外的字符，例如 `é`）：先在要输入它的那个终端里运行 `locale charmap`，必须显示 `UTF-8`
+  （不是 UTF-8 时行编辑会把这些字符删掉，填出来的是另一个路径）；这个值从查询结果里复制粘贴，不要重打（不换行空格这类字符看起来
+  和空格一样）。做不到就**停下**交接。
 - SQLite：
   ```sql
-  SELECT id, COALESCE(local_path GLOB c, 0) OR COALESCE(local_pending_rename GLOB c, 0)
-         OR COALESCE(last_error_kind = 'invalid_path' AND last_error GLOB c, 0) AS has_control
-  FROM publish_records, (SELECT '*[' || char(1) || '-' || char(31) || char(127) || '-' || char(159) || ']*' AS c) AS k
+  SELECT id,
+         COALESCE(category_key GLOB c, 0) OR COALESCE(local_path GLOB c, 0) OR COALESCE(local_pending_rename GLOB c, 0)
+         OR COALESCE(last_error_kind = 'invalid_path' AND last_error GLOB c, 0) AS has_control,
+         COALESCE(category_key GLOB n, 0) OR COALESCE(local_path GLOB n, 0) OR COALESCE(local_pending_rename GLOB n, 0)
+         OR COALESCE(last_error_kind = 'invalid_path' AND last_error GLOB n, 0) AS non_ascii
+  FROM publish_records,
+       (SELECT '*[' || char(1) || '-' || char(31) || char(127) || '-' || char(159) || ']*' AS c,
+               '*[^' || char(1) || '-' || char(127) || ']*' AS n) AS k
   WHERE id = <ID>;
   ```
 - PostgreSQL：
   ```sql
-  SELECT id, COALESCE(local_path ~ c, false) OR COALESCE(local_pending_rename ~ c, false)
-         OR COALESCE(last_error_kind = 'invalid_path' AND last_error ~ c, false) AS has_control
-  FROM publish_records, (SELECT '[' || chr(1) || '-' || chr(31) || chr(127) || '-' || chr(159) || ']' AS c) AS k
+  SELECT id,
+         COALESCE(category_key ~ c, false) OR COALESCE(local_path ~ c, false) OR COALESCE(local_pending_rename ~ c, false)
+         OR COALESCE(last_error_kind = 'invalid_path' AND last_error ~ c, false) AS has_control,
+         COALESCE(category_key ~ n, false) OR COALESCE(local_path ~ n, false) OR COALESCE(local_pending_rename ~ n, false)
+         OR COALESCE(last_error_kind = 'invalid_path' AND last_error ~ n, false) AS non_ascii
+  FROM publish_records,
+       (SELECT '[' || chr(1) || '-' || chr(31) || chr(127) || '-' || chr(159) || ']' AS c,
+               '[^' || chr(1) || '-' || chr(127) || ']' AS n) AS k
   WHERE id = <ID>;
   ```
 
@@ -280,11 +294,11 @@ WHERE target_kind = 'article' AND target_id = ?;
       - 本次运行的 settle 刚看到某目标被 GitHub 限流、等待尚未过去：同一次运行的发送阶段不 claim、不发送，`publish` /
         `publish-all` exit 1，事件为 `publish_failed`（`github_rate_limit`，`claimed = false`），消息 `not sent: <目标> is rate
         limited until <时刻> …; the record is left for a later run`。记录原样留着（没有 claim，没有写 GitHub），只有之后**命中同一条
-        记录**的运行才会发送它（DR-R10-4）：普通记录要在那个时刻之后对同一天再跑一次——`--category <K> publish --date <D>`，或 D 在
+        记录**的运行才会发送它（DR-R10-4）：普通记录要在那个时刻之后对同一天再跑一次——`--category '<K>' publish --date <D>`，或 D 在
         `target_timezone` 里仍是今天时的 scheduler 运行——它们用同一个 active 键。换了日期的运行（例如第二天的 scheduler）为那一天新建
         记录，不碰这一条，它的快照仍占着其中的文章，第二天的日报选不到它们。D 过去之后要发送它只能手工
-        `--category <K> publish --date <D>`，而且**先跑下面的同日查询**（分类 K、日期 D，DR-R11-1）：结果里除这条被留下的 active 键
-        记录本身以外，没有别的已发布或未决记录，才可以手工发布。查得到别的记录（例如同一天另一条已由 `--found` 确认的 `--force`
+        `--category '<K>' publish --date <D>`，而且**先跑下面的同日查询**（`<ID>` 是这条被留下的 active 键记录，DR-R11-1、DR-R20-1）：
+        `o.id` 里除它本身以外没有别的已发布或未决记录，才可以手工发布。有别的记录（例如同一天另一条已由 `--found` 确认的 `--force`
         记录，写的是同一路径 P）就**不要发布**：这次发布会把那份已确认的报告替换成这条记录的快照，而目的地占用检查只拦其他分类的
         记录。参照下面 `--force` 记录的已知限制人工处理（先核实远端回执，再决定这条记录的去留），写进 handoff。`--force`
         记录连同一天的普通重跑也命中不了（普通发布用 active 键，不用它的 render 版本），按
@@ -344,11 +358,11 @@ WHERE target_kind = 'article' AND target_id = ?;
            - 只有一行、`holder` 为空：先看清这个链接（`ls -ldn -- '<P>'`，`<P>` 是 `p` 列）和它的目标，**有意识地**手工替换或删除它
              ——删除链接不动它的目标；不要改它的目标——把决定和理由写进 handoff。
         2. 然后补发这一天：只有被拒的记录持有这个分类这一天的 active 键（普通发布的记录）时，同一天的普通重跑才命中它，报
-           `publish record is in conflicting state: failed`；它本身是 `--force` 记录时不会命中。要补发，按下面的同日守卫（先跑同日查询，
-           查不到才 `--force`，查得到就留给之后的日报），与模板渲染出非法路径时相同
+           `publish record is in conflicting state: failed`；它本身是 `--force` 记录时不会命中。要补发，按下面的同日守卫（`<ID>` 是被拒的这条；
+           只有锚行、`o.id` 为空才 `--force`，有别的记录就留给之后的日报），与模板渲染出非法路径时相同
       - `path_template` 或 `github_path_prefix` 渲染出空段、`.` 或 `..`（例如含 `//`、`./`）的报告路径：发送时以 `invalid_path` 拒绝，
         不授权、不写 GitHub；但这是永久错误，本地报告已经写出，记录转为 `failed`（DR-R10-4）。改正模板后，同一天的普通重跑只报
-        conflict（`publish-all` 记 `record_failed`）。要补发这一天，按下面的同日守卫处理：先跑同日查询，查不到才 `--force`，查得到就留给
+        conflict（`publish-all` 记 `record_failed`）。要补发这一天，按下面的同日守卫处理（`<ID>` 是这条 `failed` 记录）：只有锚行、`o.id` 为空才 `--force`，有别的记录就留给
         之后的日报；之后按 active 键核实，才恢复这个分类的普通发布
 
    `--absent` 的记录报告日期是**今天**，或是**昨天**而文章已接近选稿窗口下沿时，先查这个分类、这一天还有没有已发布、已确认
@@ -366,7 +380,7 @@ WHERE target_kind = 'article' AND target_id = ?;
    - 有一行的 `o.id` 不为空：**不要** `--force` 这一天。`--force` 按此刻的候选池重建这一天的报告、写到同一路径，覆盖已发布（或可能已落地）的
      那份：被 `--found` 确认的文章已是已发布，不会再入选，于是从当天的报告里消失（dry run #3，证明里实测复现）。被释放的文章留给
      之后的日报；若它们会在那之前掉出窗口，临时调大 `candidate_window_hours`，那次运行之后按下面的比较核对它们确实入报。
-   - 只有一行、`o.id` 为空：**确认后立即补发**：`rss-ai-news --config-dir /app/configs --category <K> publish --date <D> --force`。释放的记录若正是
+   - 只有一行、`o.id` 为空：**确认后立即补发**：`rss-ai-news --config-dir /app/configs --category '<K>' publish --date <D> --force`。释放的记录若正是
      D 的 active 键记录，这个键已是终态（`failed`），普通 `publish` 只报 conflict；`--force` 新建一条 render 记录，并按此刻的窗口选稿，
      被释放的文章才不会在等下一份日报时掉出窗口。窗口是从运行时刻往前
      `candidate_window_hours`（默认 48）小时：更早的文章不会被选中，确有需要时临时调大 `candidate_window_hours` 再补发。
@@ -442,7 +456,7 @@ WHERE target_kind = 'article' AND target_id = ?;
                    WHERE r.article_id = a.id AND r.state = 'succeeded' AND r.keep_decision = 1)
      GROUP BY fs.category_key ORDER BY fs.category_key;
      ```
-     有行的分类各跑一次 `rss-ai-news --config-dir /app/configs --category <K> backfill --target ai --repair-publish-skipped`
+     有行的分类各跑一次 `rss-ai-news --config-dir /app/configs --category '<K>' backfill --target ai --repair-publish-skipped`
      （可加 `--date-from` / `--date-to`；只修复，不入队、不调 AI；见 [cli-reference](./cli-reference.md) `backfill`）
    - v0.5.2 及更早版本遗留的 `discovered` 条目：`SELECT COUNT(*) FROM feed_entries WHERE state = 'discovered';` 非 0 时跑
      `rss-ai-news --config-dir /app/configs backfill --target extract --include-legacy-discovered`。这个计数是上限：守卫只恢复可安全
