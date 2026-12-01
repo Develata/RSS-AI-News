@@ -731,6 +731,95 @@ mod tests {
         .expect("split date path tokens distinguish report dates");
     }
 
+    /// The control-character diagnostics a structural check reports.
+    fn control_character_errors(app: &AppConfig, categories: &[CategoryConfig]) -> Vec<String> {
+        match run_structural_checks(app, categories, &EnvConfig::default()) {
+            Ok(()) => Vec::new(),
+            Err(error) => error
+                .errors()
+                .into_iter()
+                .filter(|message| message.contains("must not contain control characters"))
+                .collect(),
+        }
+    }
+
+    /// R20-1 (T2): a report path template with a control character (Unicode
+    /// Cc: tab, newline, carriage return, ...) is rejected, in app.toml and in
+    /// a category's override, naming the character.
+    #[test]
+    fn path_templates_with_control_characters_are_rejected() {
+        for (control, shown) in [('\t', "'\\t'"), ('\n', "'\\n'"), ('\r', "'\\r'")] {
+            let mut app = app(false);
+            app.publish.template.path_template = format!("{{category_key}}/{{date}}{control}.md");
+            let found =
+                control_character_errors(&app, &[category("ai", "https://example.test/feed")]);
+            assert_eq!(found.len(), 1, "{control:?}: {found:?}");
+            assert_eq!(
+                found[0],
+                format!(
+                    "must not contain control characters (tab, newline, carriage return, ...): \
+                     found {shown}"
+                )
+            );
+
+            let app = self::app(false);
+            let mut category = category("ai", "https://example.test/feed");
+            category.publish_override = Some(PublishOverride {
+                max_items_per_report: None,
+                min_importance_score: None,
+                include_unscored: None,
+                path_template: Some(format!("custom/ai{control}/{{YYYYMMDD}}.md")),
+            });
+            let found = control_character_errors(&app, &[category]);
+            assert_eq!(found.len(), 1, "override {control:?}: {found:?}");
+        }
+    }
+
+    /// R20-1 (T2): the other two parts of a registered report path, the
+    /// category key (substituted for `{category_key}`) and the output root,
+    /// are held to the same rule.
+    #[test]
+    fn category_keys_and_the_output_root_with_control_characters_are_rejected() {
+        let found = control_character_errors(
+            &app(false),
+            &[category("ai\tml", "https://example.test/feed")],
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with("category key \"ai\\tml\""),
+            "{}",
+            found[0]
+        );
+
+        let mut app = app(false);
+        app.publish.local_output_dir = "out\nput".into();
+        let found = control_character_errors(&app, &[category("ai", "https://example.test/feed")]);
+        assert_eq!(
+            found,
+            vec![
+                "must not contain control characters (tab, newline, carriage return, ...): found \
+                 '\\n'"
+                    .to_string()
+            ]
+        );
+    }
+
+    /// R20-1 (T2): printable non-ASCII is not a control character: a path
+    /// template, category key and output root with `L'équipe` pass.
+    #[test]
+    fn printable_non_ascii_in_report_paths_is_accepted() {
+        let mut app = app(false);
+        app.publish.template.path_template = "L'équipe/{category_key}/{date}.md".to_string();
+        app.publish.local_output_dir = "sortie/L'équipe".into();
+
+        run_structural_checks(
+            &app,
+            &[category("équipe", "https://example.test/feed")],
+            &EnvConfig::default(),
+        )
+        .expect("printable non-ASCII is allowed");
+    }
+
     #[test]
     fn category_path_template_can_omit_category_token() {
         let app = app(false);
