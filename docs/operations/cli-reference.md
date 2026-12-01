@@ -144,9 +144,11 @@ migration 0011 从 v0.10.4 遗留数据隔离的记录（"legacy"，没有记录
     name); nothing was renamed`（没有别的名字可找；重跑 maintenance，并以新结果为准：多半按临时文件已不在处理，同一路径的更新提交
     也可能已把标记清掉）；临时文件的内容不是它名字记录的报告（R18-1，例如从备份恢复了别的字节）→ `not completed: local IO
     failure: the temp file <T> does not hold the report its name records (blob <名字里的 id>, found <内容的 id>); nothing was renamed`（什么都没改名，标记保留，T 与 P 都不变：停下交接，不删 T、不清标记），名字里没有
-    blob id → `… the temp file <T> has no blob id in its name, so what it holds cannot be checked; nothing was renamed`，读 T 失败（打开之后的读取 I/O 错误，例如 `EIO`；权限不足在打开时就失败，报 `cannot open the temp file …`）→ `… cannot read the
-    temp file <T> to check what it holds: <errno>; nothing was renamed`，核对期间 T 的大小与元数据不符（R19-1）→ `… the temp file <T> changed size while it was checked (<len> bytes by its metadata, <read> read); nothing was renamed`。R15-5：Linux 上这些
-    拒绝之前 T 已收紧为 0600（T 本身不是只有一个名字的普通文件时，以及 R18-1 的三种内容拒绝时除外——它们在收紧之前，T 保持原样；其它失败后 T 的样子按最后完成的一步，见 ADR 0012 §3 R16 的
+    blob id → `… the temp file <T> has no blob id in its name, so what it holds cannot be checked; nothing was renamed`，读不出 T 的内容（R19-1：核对用的句柄打不开——只在 Linux 以外；Linux 上 T 已由加锁的描述符打开，权限不足在那时就报
+    `cannot open the temp file …`——、读不到它的长度，或读取出错，例如 `EIO`）→ `… cannot read the temp file <T> to check what
+    it holds: <errno>; nothing was renamed`，核对期间 T 的大小与元数据不符（R19-1）→ `… the temp file <T> changed size while it was checked (<len> bytes by its metadata, <read> read); nothing was renamed`。R15-5：Linux 上这些
+    拒绝之前 T 已收紧为 0600（T 本身不是只有一个名字的普通文件时，以及四种内容拒绝时除外：内容不是名字记录的报告、名字没有 blob id、读不出内容、核对期间
+    大小变化——它们都在第一次 `fchmod` 之前，T 保持原样；其它失败后 T 的样子按最后完成的一步，见 ADR 0012 §3 R16 的
     表）。同一临时文件同时被两次 maintenance 处理时（R15-2），后者等前者的锁，之后看到它已改名，按 `AlreadyInPlace` 收尾；Linux 上
     加锁失败（R17，P1）→ `not completed: local IO failure: cannot lock the temp file <T>: <errno>; nothing was renamed`：
     `Bad file descriptor (os error 9)` 是带服务端锁的 NFS（默认）上的结果（T 以只读打开，排他锁要写描述符；`local_lock=flock|all`
