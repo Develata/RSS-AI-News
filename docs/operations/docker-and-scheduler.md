@@ -187,7 +187,7 @@ docker run --rm --env-file .env \
    不碰它，`--force` 记录连同一天的普通重跑也命中不了（DR-R10-4）。D 过去之后手工 `--category <K> publish --date <D>` 之前，先跑
    第 8 步的同日查询：除这条记录本身外还查得到已发布或未决的记录（例如同一天 `--found` 确认的 `--force` 记录）就不要发布，按
    `--force` 记录的已知限制人工处理，写进 handoff（DR-R11-1）；`publish_local_file_missing` 按消息里的
-   `rebuild-report --publish-id <ID> --output <P>` 补救（原子写入；Linux 上 P 有访问 ACL 时只在属主、属组都与新写的临时文件相同时保留它，否则拒绝、不替换，R13-1；比较的是临时文件的数字
+   `rebuild-report --publish-id <ID> --output '<P>'` 补救（原子写入；Linux 上 P 有访问 ACL 时只在属主、属组都与新写的临时文件相同时保留它，否则拒绝、不替换，R13-1；比较的是临时文件的数字
    uid、gid，不是固定的 10001:10001，setgid 目录里它的 gid 是目录的，DR-R14-2；P 不是
    普通文件时它拒绝、什么都不写，停下检查，DR-R11-3、DR-R12-3）；
    `publish_local_rename_pending` 说 `now resolves to the directory …`（路径上的链接在提交之后改指过），或暂存目录 `cannot be

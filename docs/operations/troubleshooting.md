@@ -295,7 +295,7 @@ WHERE target_kind = 'article' AND target_id = ?;
         remains the mark stays, unless a newer commit of the same path supersedes it`，R15-5：同一路径有更新的提交时，旧的临时文件被
         丢弃、旧标记被清掉，即使拒绝的原因还在）。临时文件已不在、`P` 也不是那份报告时发
         `publish_local_file_missing`，消息给出补救命令 `rss-ai-news rebuild-report --publish-id <ID> --output <P>`：在同一容器挂载里
-        照做，改名标记在报告就位之前一直保留（同样除非被同一路径更新的提交取代）。P 不是普通文件（符号链接、FIFO、socket、设备、目录）时这条命令拒绝、什么都不写，
+        照做（照做时写成 `--output '<P>'`，见本清单开头，DR-R20-2），改名标记在报告就位之前一直保留（同样除非被同一路径更新的提交取代）。P 不是普通文件（符号链接、FIFO、socket、设备、目录）时这条命令拒绝、什么都不写，
         按回滚第 3 步的同一做法停下检查（DR-R11-3）。`publish_local_rename_pending` 的说明是 `now resolves to the directory …`（路径上
         的链接在提交之后改指过），或 `the directory <暂存> … was staged in cannot be resolved` 时，不要改指链接、不要重建、不要手工清
         标记：按回滚第 3 步的停下清单记下来，等人决定（DR-R13-1）。说明是 `the temp file <T> is <种类>, not a regular file; …` 时
@@ -497,7 +497,7 @@ WHERE target_kind = 'article' AND target_id = ?;
         仍是 `within_lease`（例如 `local_stored_at` 记在未来：主机时钟偏差），停下排查；
       - `not_taken`：一次至多处理 500 条，本次没轮到：再运行一次；
       - `report_missing`：临时文件已不在，`P` 上也不是提交的那份报告（或不是普通文件）。按这条的 `hint`，在同一服务里（同上的
-        `docker compose … run`）运行 `rss-ai-news --config-dir /app/configs rebuild-report --publish-id <ID> --output <P>`，再运行
+        `docker compose … run`）运行 `rss-ai-news --config-dir /app/configs rebuild-report --publish-id <ID> --output '<P>'`，再运行
         `publish-maintenance`。`rebuild-report --output` 原子写入（R11-5）：在 P 的目录里新建一个临时文件（0600）写入并 fsync，按发布
         的同一规则给最终权限（沿用被替换文件的权限，没有旧文件时取该目录的默认创建权限；Linux 上经临时文件的一个描述符、按固定顺序
         做，R14-1、R15：先核对临时文件是普通文件、只有一个链接，给它加锁、设为 0600，**然后**才看 P、探测默认创建权限；P 的访问 ACL
@@ -523,7 +523,7 @@ WHERE target_kind = 'article' AND target_id = ?;
 
         **G2 人工出口**（ADR 0012 §3 B2；**只用于**上面重建后仍是 `report_missing` 的情形——目录问题不走 G2，见下面 `failed` 的
         停下清单，Develata J2），**按这个顺序**：
-        1. 用上面的 `rebuild-report --publish-id <ID> --output <P>` 重建 P，不要用别的方式写 P。它原子写入，文件数据已 fsync；目录的 fsync 只在 Unix（包括容器内）上做——原生 Windows
+        1. 用上面的 `rebuild-report --publish-id <ID> --output '<P>'` 重建 P，不要用别的方式写 P。它原子写入，文件数据已 fsync；目录的 fsync 只在 Unix（包括容器内）上做——原生 Windows
            上持久性只覆盖文件的数据，不覆盖改名后的目录项（DR-R12-3）；
         2. 确认重建的报告就是这条记录的快照（`rebuild-report` 按记录的快照渲染，文章相同），写进 handoff；
         3. 在升级后的库上手工清掉这一条的标记，**必须恰好影响 1 行**。先用 `<ID>` 跑本清单开头的控制字符查询，再在数据库的交互式
@@ -532,8 +532,8 @@ WHERE target_kind = 'article' AND target_id = ?;
            DR-R20-1）：
            `UPDATE publish_records SET local_pending_rename = NULL WHERE id = <ID> AND local_pending_rename = '<temp_path>';`
            `<temp_path>` 取自最近一次保存的 maintenance 输出里这条记录的 `temp_path`（`summary.pending_renames_left[]`）。从左往右读
-           这个 JSON 字符串：`\\` 是一个 `\`，`\"` 是一个 `"`；还有别的以 `\` 开头的转义（`\n`、`\t`、`\u0009` 等：路径里有控制字符）
-           就**停下**交接，不清标记（DR-R19-1）。还原之后再把其中每个 `'` 写成 `''`。SQLite 在同一个 `sqlite3` 会话里接着
+           这个 JSON 字符串：`\\` 是一个 `\`，`\"` 是一个 `"`；还有别的以 `\` 开头的转义（这一步不还原它们，例如 `\n`、`\t`、
+           `\/`、`\u0009`）就**停下**交接，不清标记（DR-R19-1、DR-R20-2）。还原之后再把其中每个 `'` 写成 `''`。SQLite 在同一个 `sqlite3` 会话里接着
            `SELECT changes();`，应为 `1`；PostgreSQL 的 psql 应打印 `UPDATE 1`。0 行说明 id 或 `temp_path` 不对，或标记已经变了：不要
            换别的值重试，重新运行 `publish-maintenance` 看当前状态；
         4. 然后再运行 `publish-maintenance`；
@@ -610,11 +610,12 @@ WHERE target_kind = 'article' AND target_id = ?;
           - `not completed: local IO failure: the temp file <T> has no blob id in its name, so what it holds cannot be checked; nothing was renamed`（R18-1）：这个版本写出的、登记报告内容的临时文件名字里都有 blob id，这样的 T 不是它写的。同样
             **停下**交接，不删 T、不清标记；
           - `not completed: local IO failure: the temp file <T> changed size while it was checked (<len> bytes by its metadata, <read> read); nothing was renamed`（R19-1）：从 T 读出的字节数（`<read>`）与核对开始时它的元数据记下的长度
-            （`<len>`）不同：核对期间有人在改 T。T 已加锁，服务账号里的写者不会这样做（条件 1），只能是服务账号之外的写者。**停下**
+            （`<len>`）不同。在受支持的条件下不会出现（T 已加锁，条件 1）。核对在第一次改权限之前，T 的权限没有被这次改动。**停下**
             交接：不要删除 T，不要清标记，不要重建；按下面的**停下清单**记下（清单里"消息里的目录"取 T 所在的目录，即 P 的目录），
             等人决定；
-          - `not completed: local IO failure: cannot read the temp file <T> to check what it holds: <错误>; nothing was renamed`（R18-1）：T 已经打开、读的时候出错（例如 `Input/output error (os error 5)`；
-            读权限不足在打开时就报，是下一条的 `cannot open the temp file <T>: …`，DR-R19-3）。按 `<错误>` 排除原因，再运行
+          - `not completed: local IO failure: cannot read the temp file <T> to check what it holds: <错误>; nothing was renamed`（R18-1）：核对用的句柄打不开（Linux 以外，核对自己打开 T）、取不到 T 的长度
+            （元数据），或读的时候出错（例如 `Input/output error (os error 5)`）；Linux 上读权限不足在第一次打开 T 时就报，是下一条的
+            `cannot open the temp file <T>: …`（DR-R19-3、DR-R20-2）。按 `<错误>` 排除原因，再运行
             `publish-maintenance`；仍然报这一条就停下交接；
           - `cannot read the temp file <T>: …`（`lstat`）、`cannot open the temp file <T>: …`、`cannot read the owner of the temp file
             <T>: …`（`fstat`）、`cannot make the temp file <T> private (mode 600): <错误>; its permissions are not confirmed and nothing
@@ -651,6 +652,9 @@ WHERE target_kind = 'article' AND target_id = ?;
               （`readlink` 的原样字符串）；普通文件的字节（比较内容本身，不是大小加修改时间）；数字 uid 与 gid；完整的权限位（含
               setgid、sticky）；访问 ACL，目录再比默认 ACL。树里有别的类型（FIFO、socket、设备）就停下。服务的 uid 10001 必须能写每一个
               目录；
+            - 树外也比（DR-R20-2）：宿主上目标的挂载点（换过去之后挂到 `/app/output` 的那个目录）连同它的每一级祖先直到 `/`，按
+              权限位与访问 ACL 算谁能一路进入（每一级都要有执行权限），这些 uid 不能多于能一路进入源目录的 uid（源的挂载点连同它在
+              服务器上的每一级祖先）；更宽就先收紧目标的祖先，做不到或确认不了就停下；
             - 确认不了任何一项等同（例如没有能在两侧读出 ACL 的工具），就在切换之前停下；
             - 再从服务的挂载视图核对已提交报告的登记路径（DR-R19-2）：`local_stored_at` 不为空、没有标记的每条记录，它的 `local_path`
               换到新树之后要打得开、字节与换之前相同。先在数据库的交互式会话里把这些路径以十六进制（路径里的任何字符都不经过 shell）
@@ -665,12 +669,13 @@ WHERE target_kind = 'article' AND target_id = ?;
               v=before   # 第二次写 v=after
               rc=0
               COMPOSE_STATUS_STDOUT=0 docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T \
-                -v "$PWD/paths.hex:/tmp/paths.hex:ro" --entrypoint /usr/bin/perl rss-ai-news-scheduler \
-                -ne 'chomp; push @p, pack("H*", $_); END { @p or exit 3; exec "sha256sum", "--", @p; exit 4 }' /tmp/paths.hex \
-                </dev/null >"sums-$v.txt" || rc=$?
+                --entrypoint /usr/bin/perl rss-ai-news-scheduler \
+                -ne 'chomp; $n++; system("sha256sum", "--", pack("H*", $_)) == 0 or $bad++; END { exit($n ? ($bad ? 1 : 0) : 3) }' \
+                <paths.hex >"sums-$v.txt" || rc=$?
               printf '%s\n' "$rc" >"sums-$v.exit"
               ```
-              它以服务的身份打开每个登记路径、算 SHA-256。两个 `.exit` 都必须是 `0`，`cmp sums-before.txt sums-after.txt` 必须 exit 0；
+              清单经标准输入交给服务（运行这段的 root shell 读 `paths.hex`，服务的 uid 不用能读这个文件），服务以自己的身份逐个打开
+              登记路径、各算一次 SHA-256（DR-R20-2）。两个 `.exit` 都必须是 `0`，`cmp sums-before.txt sums-after.txt` 必须 exit 0；
               任何一条不满足，把挂载改回原来的，停下；
             - 都确认之后，按下面"从备份恢复、复制或迁移过输出目录之后"一段运行 `publish-maintenance`；
         - 没有 `local_path`（`local_path` 为 `null`，`detail` 为 `not completed: no local_path is recorded: where its report goes is
@@ -733,8 +738,8 @@ WHERE target_kind = 'article' AND target_id = ?;
       里临时文件的一条：
       - `the temp file <T> does not hold the report its name records (blob <want>, found <got>); nothing was renamed`：T 的字节不是名字记下的那份报告（例如恢复、复制时放进了别的字节）。**停下**，交接；不要删除 T，不要清标记；
       - `the temp file <T> has no blob id in its name, so what it holds cannot be checked; nothing was renamed`：同样**停下**交接（这个版本写出的、登记报告内容的临时文件名字里都有 blob id），不删 T、不清标记；
-      - `the temp file <T> changed size while it was checked (<len> bytes by its metadata, <read> read); nothing was renamed`：核对期间 T 的长度变了，有服务账号之外的写者在改它（R19-1）。**停下**，交接；不要删除 T，不要清标记；
-      - `cannot read the temp file <T> to check what it holds: <错误>; nothing was renamed`：T 已经打开、读的时候出错（例如 `Input/output error (os error 5)`）。按操作系统错误排除原因，再运行 `publish-maintenance`；仍然报这一条就停下交接。
+      - `the temp file <T> changed size while it was checked (<len> bytes by its metadata, <read> read); nothing was renamed`：读到的字节数与核对开始时元数据记下的长度不同（R19-1；受支持的条件下不会出现）。**停下**，交接；不要删除 T，不要清标记；
+      - `cannot read the temp file <T> to check what it holds: <错误>; nothing was renamed`：核对用的句柄打不开（Linux 以外）、取不到 T 的长度，或读的时候出错（例如 `Input/output error (os error 5)`）。按操作系统错误排除原因，再运行 `publish-maintenance`；仍然报这一条就停下交接。
 
    2. 再从升级后的库导出升级以来发布过的记录，以及仍结果未知的记录：记录 id、分类、日期、远端回执
       （`remote_target` / `commit_sha` / `remote_published_at`）、本地回执（`local_path` / `local_stored_at`）、未决写入的证据
