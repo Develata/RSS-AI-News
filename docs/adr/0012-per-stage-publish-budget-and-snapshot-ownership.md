@@ -391,7 +391,8 @@ R10-2（第 5 轮审查 BLOCKER 4）：只有"不存在"（`NotFound`）才算�
 R10-3（F2）：`rss-ai-news publish-maintenance` 只运行这一套 maintenance（回收过期 lease、终结耗尽的记录、完成待改名的本地报告，与阶段
 入口同一套改名、最终权限、fsync 与内容核对），只接受全局 flag，以写入方式打开存储、只处理本地文件；之后列出**所有**仍有
 `local_pending_rename` 的记录（不论多久之前提交），有任何一条即 exit 1，每条带原因：`within_lease`（提交不到一个发布 lease，未处理）、
-`not_taken`（超出一次 500 条）、`report_missing`（附 `rebuild-report --publish-id <id> --output <P>`）、`failed`（附错误）。回滚
+`not_taken`（超出一次 500 条）、`report_missing`（附 `rebuild-report --publish-id <id> --output '<P>'`，R20-3 起 P 为一个 shell
+单词）、`failed`（附错误）。回滚
 （runbook 由实现者 B 维护）先停掉所有写入者、等满一个 lease，再运行它，exit 0 之后才导出；导出在仍有待改名记录时失败关闭，由导出
 自己计算 `superseded` 与生成 `rollback-files.sh` 的做法撤销（F2）。
 R11-1（第 6 轮两份报告的 BLOCKER 1）：改名的目标是临时文件所在目录里 `local_path` 的文件名——暂存时该目录已规范化，而 `local_path`
@@ -639,6 +640,13 @@ R20（第 15 轮；U1、U2 与 V2–V6 在 runbook，由实现者 B 按 T1 处�
   非 ASCII（例如 `L'équipe`）照常允许。于是新登记的路径不会再含控制字符；T2 之前登记的含控制字符的路径见残留。
 - R20-2：cli-reference 写明四种内容拒绝都在第一次 `fchmod` 之前（V1），消息 3 涵盖 Linux 以外核对句柄打不开、读不到长度与读取
   出错（V2）。
+- R20-3（关闭 R12 的残留"`report_missing` 提示不对 P 做 shell 转义"）：运维会复制的命令里，值写成一个 POSIX shell 单词
+  （`shell_word`：单引号括起，`'` 写成 `'\''`；空格、`$`、反引号、`\`、`'` 与非 ASCII 都原样到达）：`publish-maintenance` 的
+  `report_missing` hint 与事件 `publish_local_file_missing` 里的 `rss-ai-news rebuild-report --publish-id <id> --output '<P>'`，以及
+  settle 事件里的 `rss-ai-news --category '<key>' publish-audit`。P 含控制字符（T2 之前登记的）时不给命令、不原样打印控制字符：
+  hint 为 `no command: the report path of publish record <id> contains a control character (registered before such paths were rejected); stop and hand off`，事件里的路径以转义形式出现。测试：`a_shell_word_is_read_back_as_itself`（`/bin/sh` 把每个单词原样
+  打印回来）、`the_rebuild_hint_quotes_the_path`、`the_rebuild_hint_gives_no_command_for_a_path_with_a_control_character`（后两者在
+  65aeb0c 失败），`publish_cmd_tests` 的 hint 断言随之更新。
 
 测试（`crates/config`）：`path_templates_with_control_characters_are_rejected`（app 模板中的 tab、换行、回车各自被拒，诊断原文
 相同；分类覆盖模板中的同样被拒）、`category_keys_and_the_output_root_with_control_characters_are_rejected`、
@@ -778,8 +786,6 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
   仍只带权限位（Windows 见 plan/04 §4.1）。缓解：在报告目录上设默认 ACL，新文件按它继承。
 - **挂载别名的误拒**（R12，fail-safe，待 Develata 的 D3 签认）：R11-1 比较的是规范路径字符串，经两个挂载别名（macOS firmlink、Linux
   bind mount）到达同一目录时会被判为不一致而拒绝；标记保留，不会误改名。
-- **`report_missing` 提示不对 P 做 shell 转义**（R12，待 Develata 的 D3 签认）：`hint: rss-ai-news rebuild-report --publish-id <id>
-  --output <P>` 原样拼接 P，路径含空格等字符时不能直接复制执行。
 - **FIFO 测试的析构可能留下阻塞的读线程**（R12，待 Develata 的 D3 签认）：`rebuild_report_refuses_an_output_that_is_a_fifo` 的析构在
   测试失败时另起线程以读方式打开 FIFO，没有写入者时该线程一直阻塞（只影响测试进程，进程退出时结束）。
 - **Windows 上 `rebuild-report` 不 fsync 目录**（R12，待 Develata 的 D3 签认）：目录 fsync 只在 Unix 上；原生 Windows 上持久性只及于
