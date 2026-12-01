@@ -79,15 +79,33 @@ impl PendingRenameLeft {
         }
     }
 
-    /// The command that regenerates the report, where that is the remedy.
+    /// The command that regenerates the report, where that is the remedy
+    /// (`rebuild_command`: the path as one shell word, R20-3).
     pub fn rebuild_hint(&self) -> Option<String> {
         let local_path = self.local_path.as_deref()?;
-        matches!(self.reason, RenameLeftReason::ReportMissing).then(|| {
-            format!(
-                "rss-ai-news rebuild-report --publish-id {} --output {local_path}",
-                self.publish_record_id
-            )
-        })
+        matches!(self.reason, RenameLeftReason::ReportMissing)
+            .then(|| rebuild_command(self.publish_record_id, local_path))
+    }
+}
+
+/// R20-3: `value` as one POSIX shell word, for a command an operator copies:
+/// single-quoted, each `'` written `'\''`, so a space, `$`, a backquote, `\`
+/// or `'` stays itself. `None` when it holds a control character (a path
+/// registered before T2): such a value is never printed raw in a command.
+pub(super) fn shell_word(value: &str) -> Option<String> {
+    (!value.chars().any(char::is_control)).then(|| format!("'{}'", value.replace('\'', "'\\''")))
+}
+
+/// R20-3: the command that regenerates publish record `id`'s report at
+/// `local_path`, or, for a path with a control character (registered before
+/// T2), the instruction to stop and hand off instead of a command.
+fn rebuild_command(id: i64, local_path: &str) -> String {
+    match shell_word(local_path) {
+        Some(path) => format!("rss-ai-news rebuild-report --publish-id {id} --output {path}"),
+        None => format!(
+            "no command: the report path of publish record {id} contains a control character \
+             (registered before such paths were rejected); stop and hand off"
+        ),
     }
 }
 
@@ -456,13 +474,20 @@ impl PublishFlow {
                         "warn",
                         Some("publish_record"),
                         Some(publish_record_id),
-                        &format!(
-                            "the report of publish record {publish_record_id} is not in place at \
-                             {local_path} and its temp file is gone; regenerate it with \
-                             `rss-ai-news rebuild-report --publish-id {publish_record_id} --output \
-                             {local_path}` (the pending rename is kept until the report is in \
-                             place)"
-                        ),
+                        &match shell_word(local_path) {
+                            Some(_) => format!(
+                                "the report of publish record {publish_record_id} is not in place \
+                                 at {local_path} and its temp file is gone; regenerate it with \
+                                 `{}` (the pending rename is kept until the report is in place)",
+                                rebuild_command(publish_record_id, local_path)
+                            ),
+                            None => format!(
+                                "the report of publish record {publish_record_id} is not in place \
+                                 at {local_path:?} and its temp file is gone; {} (the pending \
+                                 rename is kept)",
+                                rebuild_command(publish_record_id, local_path)
+                            ),
+                        },
                         Some(json!({
                             "phase": "store_local",
                             "local_path": local_path,
@@ -928,5 +953,87 @@ impl PublishFlow {
                 }),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn missing(local_path: &str) -> PendingRenameLeft {
+        PendingRenameLeft {
+            publish_record_id: 7,
+            local_path: Some(local_path.to_string()),
+            temp_path: "/out/.rss-ai-news.t.tmp".to_string(),
+            reason: RenameLeftReason::ReportMissing,
+        }
+    }
+
+    /// R20-3: the `report_missing` hint is a command an operator copies, so
+    /// the path is one shell word: single-quoted, `'` written `'\''`. A path
+    /// with a space, `$`, a backquote, `\`, `'` or non-ASCII reaches
+    /// `rebuild-report` as itself.
+    #[test]
+    fn the_rebuild_hint_quotes_the_path() {
+        assert_eq!(
+            missing("out/L'équipe/$5 `x` a\\b.md")
+                .rebuild_hint()
+                .as_deref(),
+            Some(
+                "rss-ai-news rebuild-report --publish-id 7 --output 'out/L'\\''équipe/$5 `x` a\\b.md'"
+            )
+        );
+        assert_eq!(
+            missing("out/ai/20261201.md").rebuild_hint().as_deref(),
+            Some("rss-ai-news rebuild-report --publish-id 7 --output 'out/ai/20261201.md'")
+        );
+    }
+
+    /// R20-3: `shell_word` gives one POSIX shell word for plain, space, `$5`,
+    /// backquote, backslash, `'` and non-ASCII values (checked by letting
+    /// `/bin/sh` print the word back), and nothing for a control character.
+    #[test]
+    fn a_shell_word_is_read_back_as_itself() {
+        let values = [
+            "out/ai/2026/20261201.md",
+            "out/a b.md",
+            "out/AI$5/x.md",
+            "out/a`id`b.md",
+            "out/a\\b.md",
+            "out/L'équipe.md",
+            "out/é.md",
+            "'",
+            "",
+        ];
+        for value in values {
+            let word = shell_word(value).unwrap();
+            assert!(word.starts_with('\'') && word.ends_with('\''), "{word}");
+            #[cfg(unix)]
+            {
+                let printed = std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(format!("printf '%s' {word}"))
+                    .output()
+                    .unwrap();
+                assert!(printed.status.success(), "{word}");
+                assert_eq!(String::from_utf8(printed.stdout).unwrap(), value, "{word}");
+            }
+        }
+        assert_eq!(shell_word("L'équipe").as_deref(), Some("'L'\\''équipe'"));
+        for control in ["a\tb", "a\nb", "a\rb", "a\u{7f}b"] {
+            assert_eq!(shell_word(control), None, "{control:?}");
+        }
+    }
+
+    /// R20-3: a path registered before T2 with a control character gets no
+    /// command (no control character is printed raw): the hint says to stop
+    /// and hand off.
+    #[test]
+    fn the_rebuild_hint_gives_no_command_for_a_path_with_a_control_character() {
+        let hint = missing("out/ai\t/20261201.md").rebuild_hint().unwrap();
+
+        assert!(!hint.chars().any(char::is_control), "{hint:?}");
+        assert!(!hint.contains("rebuild-report --publish-id"), "{hint}");
+        assert!(hint.contains("stop and hand off"), "{hint}");
     }
 }

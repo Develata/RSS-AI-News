@@ -111,6 +111,14 @@ pub(super) async fn candidate_at(
 /// at `path` is no candidate cannot pass the Trees check (a regular file's
 /// blob is its Contents blob), so only a Contents match is walked. Contents
 /// answers a symlink with its target's blob: the Trees check decides.
+/// R20-3: a category key as one shell word in a copyable
+/// `rss-ai-news --category … publish-audit` command (`shell_word`). Keys never
+/// hold a control character (config validation rejects them, T2); the escaped
+/// form is only the fallback.
+fn category_word(key: &str) -> String {
+    super::store_local::shell_word(key).unwrap_or_else(|| format!("{key:?}"))
+}
+
 async fn located_at(
     target: &dyn PublishTarget,
     path: &str,
@@ -333,7 +341,7 @@ impl PublishFlow {
                         "no recorded write to check (recorded before this release); \
                          confirm with `rss-ai-news --category {category_key} publish-audit` \
                          and `publish-audit --found {id}` or `--absent {id}`{path_note}",
-                        category_key = scope.category_key,
+                        category_key = category_word(scope.category_key),
                         id = record.id
                     ),
                     None,
@@ -358,7 +366,7 @@ impl PublishFlow {
                 format!(
                     "{count} more legacy records hold articles and were not reported in this run; \
                  list them with `rss-ai-news --category {} publish-audit`",
-                    scope.category_key
+                    category_word(scope.category_key)
                 ),
             ),
             Err(error) => (
@@ -367,7 +375,7 @@ impl PublishFlow {
                     "more legacy records may hold articles (not counted: {}); list them with \
                  `rss-ai-news --category {} publish-audit`",
                     error.display_user(),
-                    scope.category_key
+                    category_word(scope.category_key)
                 ),
             ),
         };
@@ -516,7 +524,7 @@ impl PublishFlow {
                             "no candidate at {path} at head {head}, {history}; confirm with \
                              `rss-ai-news --category {category} publish-audit` and \
                              `publish-audit --found {id}` or `--absent {id}`",
-                            category = record.category_key,
+                            category = category_word(&record.category_key),
                             id = record.id
                         ),
                         None,
