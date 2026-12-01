@@ -390,19 +390,23 @@ docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
 #    --absent <ID>，每条一次调用；写者运行时的列表只供观察（DR-R10-3）。--found 要求普通文件、有候选时文件属于候选
 #    （或候选在该路径的历史中）且只确认记录的路径；已知落地提交 H 不在最近历史里时 --found <ID> --commit <H>；记录了
 #    路径却没有候选的行 --found 一律被拒绝；legacy 报告在另一仓库或分支时
-#    --found <ID> --target <owner/repo:branch> --path <P> [--commit <40 位 SHA>]。unknown 证据项不是"不在"；
+#    --found <ID> --target '<owner/repo:branch>' --path '<P>' [--commit <40 位 SHA>]（值写在单引号里，' 写成 '\''）。
+#    unknown 证据项不是"不在"；
 #    "changed after its evidence was gathered" 要重新列出。优先处理文章仍在窗口内或与待发快照重叠的记录
 docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
   --entrypoint /usr/local/bin/rss-ai-news \
   rss-ai-news-scheduler --config-dir /app/configs publish-audit
-# 6a. 对今天（或接近窗口下沿的昨天）的记录 --absent 后：先按清单第 8 步查这个分类、这一天有没有已发布、已确认找到
-#     或仍未决的记录。查不到才立即补发；查得到时不要 --force（会覆盖当天已发布的报告），释放的文章留给之后的日报
-#     （必要时调大 candidate_window_hours），并按第 8 步比较文章 id 集合（DR-R9-6；按文章 id 关联，不按记录 id 先后）：
-#     ... rss-ai-news-scheduler --config-dir /app/configs --category <K> publish --date <D> --force
-#     两种情况下，以及当天任何 --found 确认过的记录：第 7 步之前按第 8 步查这一天的 active 键记录；没有终态
-#     （published_local / published_remote / failed）记录时，这个分类的普通发布（scheduler、宿主 cron、手工 publish /
-#     publish-all / run）停到这一天在 target_timezone 里过去，否则普通发布会新建记录、覆盖确认过或补发的报告（DR-R10-2）
-# 6b. 按清单第 8 步的查询决定：--category <K> backfill --target ai --repair-publish-skipped；
+# 6a. 对今天（或接近窗口下沿的昨天）的记录 --absent 后：以这条 --absent 记录的 id 作 <ID>，在数据库的交互式会话里跑
+#     清单第 8 步的同日守卫（锚行查询，DR-R20-1；分类 <K> 与日期 <D> 抄自锚行，不手输）。一行都没有：<ID> 不对或连错了
+#     库，停下。只有锚行、o.id 为空：确认后立即补发（<K> 写在单引号里，其中的 ' 写成 '\''）：
+#     ... rss-ai-news-scheduler --config-dir /app/configs --category '<K>' publish --date <D> --force
+#     有 o.id 不为空的行（这一天已有已发布、已确认找到或仍未决的记录）：不要 --force（会覆盖当天已发布的报告），释放的
+#     文章留给之后的日报（必要时调大 candidate_window_hours）。两种情况都按第 8 步比较文章 id 集合（DR-R9-6；按文章 id
+#     关联，不按记录 id 先后）。两种情况下，以及当天任何 --found 确认过的记录：第 7 步之前用这条记录（--absent 或 --found
+#     的那条）的 <ID> 按第 8 步查这一天的 active 键记录，一行都没有就停下；p.id 为空或不是终态（published_local /
+#     published_remote / failed）时，这个分类的普通发布（scheduler、宿主 cron、手工 publish / publish-all / run）停到这一天
+#     在 target_timezone 里过去，否则普通发布会新建记录、覆盖确认过或补发的报告（DR-R10-2）
+# 6b. 按清单第 8 步的查询决定：--category '<K>' backfill --target ai --repair-publish-skipped；
 #     backfill --target extract --include-legacy-discovered（同时重置窗内 failed 条目，用 --category / --date-from 限定）
 
 # 7. 以新版启动 scheduler

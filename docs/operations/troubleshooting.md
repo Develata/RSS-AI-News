@@ -71,6 +71,12 @@ rss-ai-news validate-config          # 一次性列出所有问题
 - `GITHUB_TOKEN` 未设但 `github_owner`+`repo` 非空（且未传 `--local-only`）
 - `{RSSHUB}` 占位符存在但 `RSSHUB_BASE_URL` 未设
 - `path_template` 含 `..` / 反斜杠 / 缺日期 token
+- 路径模板、分类键或输出根含控制字符（Tab、换行、回车……，R20-1），例如
+  `[app.toml] publish.template.path_template: must not contain control characters (tab, newline, carriage return, ...): found '\t'`；分类键报
+  `[categories/<键>.toml] category.key: category key "<键>" must not contain control characters …`（方括号里是按键拼出的名字，
+  不一定是那个文件的名字，键里的控制字符在那里原样输出；按引号里转义过的键去找文件），输出根报
+  `[app.toml] publish.local_output_dir: must not contain control characters …`（`found` 后面是 Rust 的转义写法，例如 `'\t'`）。
+  改掉配置里的这个字符；已经登记了这种路径的旧记录，按升级 / 回滚清单开头的控制字符查询停下交接
 - `report_template` 缺 `{items}` placeholder
 
 ### 6. 启动报 `UserError`（exit 2）
@@ -163,13 +169,52 @@ WHERE target_kind = 'article' AND target_id = ?;
 升级（详见 [./docker-and-scheduler.md](./docker-and-scheduler.md) §升级顺序）。**逐条执行，任何一步失败就停下**：不要把
 整段命令一次粘贴进终端（前一条失败后后面照样会跑），写成脚本时以 `set -e` 开头。
 
-填值的约定（DR-R19-1）。本清单里要填值（`<P>`、`<D>`、`<temp_path>` 等）的 SQL 都在数据库的交互式会话里输入，不要写进
-shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的就成了另一个路径。会话：SQLite 在 compose 目录里以 root 运行
+填值的约定（DR-R19-1、DR-R20-1）。决定能不能动链接、能不能 `--force` 的查询只认记录 id：操作员只输入整数 `<ID>`，路径、
+分类、日期都由查询从这条记录里取，不手输。这些查询的结果总有 `<ID>` 这条记录本身的一行（锚行）：一行都没有，说明 `<ID>` 不对
+或连错了库，**停下**。SQL 在数据库的交互式会话里输入，不要写进 shell 命令行。会话：SQLite 在 compose 目录里以 root 运行
 `sqlite3 -readonly data/rss-ai-news.db`（库的位置按 `[database].sqlite_path`；只有 G2 的 UPDATE 不加 `-readonly`）；PostgreSQL
-运行 `psql '<URL>' -X`，会话里**先**执行 `SET standard_conforming_strings = on;`，再执行查询。SQL 里的值写在单引号里，其中每个
-`'` 写成 `''`。shell 命令里填的值（`<P>`、`<T>`、`<目录>`）也写在单引号里（命令里印成 `'<P>'` 的，替换引号里面的部分），其中
-每个 `'` 写成 `'\''`。`<URL>` 是连接 URI，其中的 `%`、空格、`$`、`` ` ``、`\`、`"`、`'` 都写成百分号编码（`%25`、`%20`、`%24`、
-`%60`、`%5C`、`%22`、`%27`；psql 不接受 URI 里的空格），这样它在单引号、双引号里都原样传给 `psql`、`pg_restore`。
+运行 `psql '<URL>' -X`，会话里**先**执行 `SET standard_conforming_strings = on;`，再执行查询。`<URL>` 是服务实际拿到的
+`DATABASE_URL`，用在 compose 目录里运行
+`docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T --entrypoint /bin/sh rss-ai-news-scheduler -c 'printf "%s\n" "$DATABASE_URL"'`
+显示出来的那一行（宿主 shell 里 `export` 过的 `DATABASE_URL` 优先于 `.env`，所以不要直接抄 `.env`），原样复制，一个字符都不改：
+不做百分号编码，也不解码。`<升级后的库 URL>` 就是它；`<恢复库 URL>` 是把它主机（和端口）之后的 `/库名`（到 `?` 或结尾）
+整段换成 `/rss_ai_news_restored`，别的字符不动。shell 命令里填的值（`<P>`、`<T>`、`<目录>`、`<K>` 与这几个 URL）写在单引号里（命令里印成 `'<P>'`
+的，替换引号里面的部分），其中每个 `'` 写成 `'\''`；SQL 里还要填的值只有 G2 的 `<temp_path>`，写在 SQL 的单引号里，其中每个
+`'` 写成 `''`。
+
+路径里的控制字符与非 ASCII 字符（DR-R20-1）：要在命令或 SQL 里填某条记录的路径或分类（`<P>`、`<T>`、`<目录>`、`<K>`、
+`<temp_path>`），或动它路径上的文件之前，先用它的 `<ID>` 跑下面的只读查询。它看这条记录的 `category_key`、`local_path`、
+`local_pending_rename`，以及被拒（`invalid_path`）时 `last_error` 里的路径：
+- 一行都没有，或 `has_control` 为 `1`（PostgreSQL 为 `t`；含 U+0001–U+001F、U+007F–U+009F，文件名里不会有 U+0000）：**停下**
+  交接——终端的行编辑会吞掉或改写 Tab、换行这类字符，填出来的就不是那个值；
+- `non_ascii` 为 `1`（`t`；含 ASCII 以外的字符，例如 `é`）：先在要输入它的那个终端里运行 `locale charmap`，必须显示 `UTF-8`
+  （不是 UTF-8 时行编辑会把这些字符删掉，填出来的是另一个路径）；这个值从查询结果里复制粘贴，不要重打（不换行空格这类字符看起来
+  和空格一样）。做不到就**停下**交接。
+- SQLite：
+  ```sql
+  SELECT id,
+         COALESCE(category_key GLOB c, 0) OR COALESCE(local_path GLOB c, 0) OR COALESCE(local_pending_rename GLOB c, 0)
+         OR COALESCE(last_error_kind = 'invalid_path' AND last_error GLOB c, 0) AS has_control,
+         COALESCE(category_key GLOB n, 0) OR COALESCE(local_path GLOB n, 0) OR COALESCE(local_pending_rename GLOB n, 0)
+         OR COALESCE(last_error_kind = 'invalid_path' AND last_error GLOB n, 0) AS non_ascii
+  FROM publish_records,
+       (SELECT '*[' || char(1) || '-' || char(31) || char(127) || '-' || char(159) || ']*' AS c,
+               '*[^' || char(1) || '-' || char(127) || ']*' AS n) AS k
+  WHERE id = <ID>;
+  ```
+- PostgreSQL：
+  ```sql
+  SELECT id,
+         COALESCE(category_key ~ c, false) OR COALESCE(local_path ~ c, false) OR COALESCE(local_pending_rename ~ c, false)
+         OR COALESCE(last_error_kind = 'invalid_path' AND last_error ~ c, false) AS has_control,
+         COALESCE(category_key ~ n, false) OR COALESCE(local_path ~ n, false) OR COALESCE(local_pending_rename ~ n, false)
+         OR COALESCE(last_error_kind = 'invalid_path' AND last_error ~ n, false) AS non_ascii
+  FROM publish_records,
+       (SELECT '[' || chr(1) || '-' || chr(31) || chr(127) || '-' || chr(159) || ']' AS c,
+               '[^' || chr(1) || '-' || chr(127) || ']' AS n) AS k
+  WHERE id = <ID>;
+  ```
+
 1. 核对镜像：`docker compose -f docker-compose.scheduler.yml config --images` 显示 compose **实际生效**的镜像，应只输出目标
    `<version>-scheduler`。插值时宿主 shell 里 `export` 过的 `RSS_AI_NEWS_VERSION` 优先于 `.env`，compose 把 `image:` 写死时只改
    `.env` 也无效，这两种情况这里都会暴露；一次性 migrate 经同一服务解析镜像，所以放在 migrate 之前
@@ -191,6 +236,8 @@ shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的
    - exit 1 且错误种类为 `migrate_check_pending`：消息列出本次要应用的版本和已应用的个数，与发布说明核对**完全一致**才继续。
      从 v0.10.4 升到 v0.11.0 必须是 `pending: [8, 9, 10, 11], applied: 7`：已应用的历史先经校验、是合法前缀，7 个即 1–7。
      其它集合（例如指错 SQLite 路径时写池新建的空库是 `pending: [1, …, 11], applied: 0`）都停下（DR-R9-7）；
+   - exit 78（`ConfigError`）：新镜像不接受这份配置。v0.10.4 能用、现在被拒的有路径模板、分类键或输出根里的控制字符
+     （`… must not contain control characters (tab, newline, carriage return, ...): found '\t'`，R20-1，见上面"启动报 `ConfigError`"一节）：先改配置，再预检；
    - 其它（`migrate_check_drift`：checksum 不同、有未成功的行、有缺口或有本镜像不认识的版本——同时缺新版本时也是它；
      或连不上库、权限不足等）：停下排查，不要 `migrate run`。
 
@@ -245,7 +292,7 @@ shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的
       - 记录了路径、却没有候选的行（不是 legacy，也没有可核对的 blob）：`--found` 一律被拒绝。报告确实不在时 `--absent`；报告其实已在
         远端时不要 `--absent`（会释放已发布的文章），保留这条记录、写进 handoff；
       - legacy 记录（没有记录的写入）的报告在**另一个仓库或分支**（旧版当时配置的目标不同）：
-        `publish-audit --found <ID> --target <owner/repo:branch> --path <P> [--commit <SHA>]`。`--target` 只用于 legacy 行，必须与
+        `publish-audit --found <ID> --target '<owner/repo:branch>' --path '<P>' [--commit <SHA>]`。`--target` 只用于 legacy 行，必须与
         `--found`、`--path` 同用；用配置的 token 在该目的地的 HEAD（或给定提交，40 位小写十六进制）上只读核对，`P` 须是普通文件，
         回执记为该目的地的（`--target` 就是配置的目标时沿用本次调用固定的 HEAD）；
       - 报告不在：`publish-audit --absent <ID>`，记录转为 `failed` / `remote_write_absent`，文章回到选稿池；带标记的 `stored_local`
@@ -255,11 +302,11 @@ shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的
       - 本次运行的 settle 刚看到某目标被 GitHub 限流、等待尚未过去：同一次运行的发送阶段不 claim、不发送，`publish` /
         `publish-all` exit 1，事件为 `publish_failed`（`github_rate_limit`，`claimed = false`），消息 `not sent: <目标> is rate
         limited until <时刻> …; the record is left for a later run`。记录原样留着（没有 claim，没有写 GitHub），只有之后**命中同一条
-        记录**的运行才会发送它（DR-R10-4）：普通记录要在那个时刻之后对同一天再跑一次——`--category <K> publish --date <D>`，或 D 在
+        记录**的运行才会发送它（DR-R10-4）：普通记录要在那个时刻之后对同一天再跑一次——`--category '<K>' publish --date <D>`，或 D 在
         `target_timezone` 里仍是今天时的 scheduler 运行——它们用同一个 active 键。换了日期的运行（例如第二天的 scheduler）为那一天新建
         记录，不碰这一条，它的快照仍占着其中的文章，第二天的日报选不到它们。D 过去之后要发送它只能手工
-        `--category <K> publish --date <D>`，而且**先跑下面的同日查询**（分类 K、日期 D，DR-R11-1）：结果里除这条被留下的 active 键
-        记录本身以外，没有别的已发布或未决记录，才可以手工发布。查得到别的记录（例如同一天另一条已由 `--found` 确认的 `--force`
+        `--category '<K>' publish --date <D>`，而且**先跑下面的同日查询**（`<ID>` 是这条被留下的 active 键记录，DR-R11-1、DR-R20-1）：
+        `o.id` 里除它本身以外没有别的已发布或未决记录，才可以手工发布。有别的记录（例如同一天另一条已由 `--found` 确认的 `--force`
         记录，写的是同一路径 P）就**不要发布**：这次发布会把那份已确认的报告替换成这条记录的快照，而目的地占用检查只拦其他分类的
         记录。参照下面 `--force` 记录的已知限制人工处理（先核实远端回执，再决定这条记录的去留），写进 handoff。`--force`
         记录连同一天的普通重跑也命中不了（普通发布用 active 键，不用它的 render 版本），按
@@ -269,8 +316,9 @@ shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的
         警告（`report recorded but not yet in place at <P>: <错误>; later maintenance runs retry it; while the cause of a refusal
         remains the mark stays, unless a newer commit of the same path supersedes it`，R15-5：同一路径有更新的提交时，旧的临时文件被
         丢弃、旧标记被清掉，即使拒绝的原因还在）。临时文件已不在、`P` 也不是那份报告时发
-        `publish_local_file_missing`，消息给出补救命令 `rss-ai-news rebuild-report --publish-id <ID> --output <P>`：在同一容器挂载里
-        照做，改名标记在报告就位之前一直保留（同样除非被同一路径更新的提交取代）。P 不是普通文件（符号链接、FIFO、socket、设备、目录）时这条命令拒绝、什么都不写，
+        `publish_local_file_missing`，消息给出补救命令 `rss-ai-news rebuild-report --publish-id <ID> --output '<P>'`（R20-3：路径已经
+        是一个单引号词，照抄，不要改它的引号）：在同一容器挂载里照做；路径里有控制字符时消息不给命令，而是
+        `no command: the report path of publish record <ID> contains a control character (registered before such paths were rejected); stop and hand off`：**停下**交接。改名标记在报告就位之前一直保留（同样除非被同一路径更新的提交取代）。P 不是普通文件（符号链接、FIFO、socket、设备、目录）时这条命令拒绝、什么都不写，
         按回滚第 3 步的同一做法停下检查（DR-R11-3）。`publish_local_rename_pending` 的说明是 `now resolves to the directory …`（路径上
         的链接在提交之后改指过），或 `the directory <暂存> … was staged in cannot be resolved` 时，不要改指链接、不要重建、不要手工清
         标记：按回滚第 3 步的停下清单记下来，等人决定（DR-R13-1）。说明是 `the temp file <T> is <种类>, not a regular file; …` 时
@@ -289,40 +337,59 @@ shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的
         `publish` exit 1，`store_local=Failed { error_kind: "invalid_path" }`，记录转为 `failed`；消息在这条记录的 `last_error` 和
         `publish_failed` 事件里：`invalid path: the report path <P> is a symbolic link; replace or remove it by hand`。链接的目标不变。
         路径上**目录**里的链接照旧跟随（I2/J2），这里只管最后一级。处理（写者都已停下；DR-R16-1）：
-        1. **先**查这个路径上的其他记录，不分分类、日期与状态，在动这个链接、做任何 `--force` 之前。在数据库的交互式会话里查
-           （见本清单开头，不要写进 shell 命令行）；PostgreSQL 的会话里**先**执行 `SET standard_conforming_strings = on;`（9.1 起的
-           默认），让 `<P>` 里的反斜杠按字面比较（DR-R17-3、DR-R18-3、DR-R19-1），再执行：
-           `SELECT id, category_key, report_date, state, local_stored_at, local_pending_rename FROM publish_records WHERE local_path =
-           '<P>' AND id <> <ID> AND local_stored_at IS NOT NULL ORDER BY id;`
-           `<P>` 是消息里的路径，拼写与 `local_path` 相同（其中每个 `'` 写成 `''`），`<ID>` 是被拒的这条记录。与发布时的路径占用检查一样按
-           `local_path = …` 的拼写比较：经别的拼写、别的链接到达同一文件的记录查不出来。
-           - 查得到任何一行：**停下**——链接留着，不要 `--force`，交给人。这是路径碰撞（另一条记录，可能是另一个分类、另一天的，登记
+        1. **先**查这个路径上的其他记录，不分分类、日期与状态，在动这个链接、做任何 `--force` 之前。`<ID>` 是被拒的这条记录。
+           被拒的记录没有 `local_path`（暂存之前就拒绝，什么都没记下），路径由查询从它的 `last_error`（上面那条消息）里按头尾两段
+           固定文字取出，不手输（DR-R20-1）。先用 `<ID>` 跑本清单开头的控制字符查询，再在交互式会话里执行（两方言通用）：
+           ```sql
+           WITH r AS (
+             SELECT id,
+                    last_error_kind = 'invalid_path'
+                    AND substr(last_error, 1, length('invalid path: the report path ')) = 'invalid path: the report path '
+                    AND substr(last_error, length(last_error) - length(' is a symbolic link; replace or remove it by hand') + 1)
+                        = ' is a symbolic link; replace or remove it by hand' AS message_ok,
+                    CASE WHEN length(last_error) > length('invalid path: the report path ') + length(' is a symbolic link; replace or remove it by hand')
+                         THEN substr(last_error, length('invalid path: the report path ') + 1,
+                                     length(last_error) - length('invalid path: the report path ') - length(' is a symbolic link; replace or remove it by hand')) END AS p
+             FROM publish_records WHERE id = <ID>)
+           SELECT r.id AS refused, r.message_ok, r.p, h.id AS holder, h.category_key, h.report_date, h.state,
+                  h.local_stored_at, h.local_pending_rename
+           FROM r LEFT JOIN publish_records h
+             ON r.message_ok AND h.local_path = r.p AND h.id <> r.id AND h.local_stored_at IS NOT NULL
+           ORDER BY h.id;
+           ```
+           与发布时的路径占用检查一样按 `local_path = …` 的拼写比较：经别的拼写、别的链接到达同一文件的记录查不出来。
+           - 一行都没有（`<ID>` 不对或连错了库），或 `message_ok` 不是 `1`（PostgreSQL 为 `t`；这条记录的 `last_error` 不是上面那条
+             消息）：**停下**交接；
+           - 有一行的 `holder` 不为空：**停下**——链接留着，不要 `--force`，交给人。这是路径碰撞（另一条记录，可能是另一个分类、另一天的，登记
              的就是这个 P：删掉或换掉链接，它的报告就从登记的路径上消失了，而它没有标记可供恢复），或是一条已提交、还没就位的记录
              （`stored_local`、带 `local_pending_rename`：`--force` 的新记录会取代它，它的临时文件被丢弃、标记被清掉，这份报告就丢了）。
              把查询结果、链接和它的目标写进 handoff；
-           - 查不到：先看清这个链接（`ls -ldn -- '<P>'`）和它的目标，**有意识地**手工替换或删除它——删除链接不动它的目标；不要改它的
-             目标——把决定和理由写进 handoff。
+           - 只有一行、`holder` 为空：先看清这个链接（`ls -ldn -- '<P>'`，`<P>` 是 `p` 列）和它的目标，**有意识地**手工替换或删除它
+             ——删除链接不动它的目标；不要改它的目标——把决定和理由写进 handoff。
         2. 然后补发这一天：只有被拒的记录持有这个分类这一天的 active 键（普通发布的记录）时，同一天的普通重跑才命中它，报
-           `publish record is in conflicting state: failed`；它本身是 `--force` 记录时不会命中。要补发，按下面的同日守卫（先跑同日查询，
-           查不到才 `--force`，查得到就留给之后的日报），与模板渲染出非法路径时相同
+           `publish record is in conflicting state: failed`；它本身是 `--force` 记录时不会命中。要补发，按下面的同日守卫（`<ID>` 是被拒的这条；
+           只有锚行、`o.id` 为空才 `--force`，有别的记录就留给之后的日报），与模板渲染出非法路径时相同
       - `path_template` 或 `github_path_prefix` 渲染出空段、`.` 或 `..`（例如含 `//`、`./`）的报告路径：发送时以 `invalid_path` 拒绝，
         不授权、不写 GitHub；但这是永久错误，本地报告已经写出，记录转为 `failed`（DR-R10-4）。改正模板后，同一天的普通重跑只报
-        conflict（`publish-all` 记 `record_failed`）。要补发这一天，按下面的同日守卫处理：先跑同日查询，查不到才 `--force`，查得到就留给
+        conflict（`publish-all` 记 `record_failed`）。要补发这一天，按下面的同日守卫处理（`<ID>` 是这条 `failed` 记录）：只有锚行、`o.id` 为空才 `--force`，有别的记录就留给
         之后的日报；之后按 active 键核实，才恢复这个分类的普通发布
 
    `--absent` 的记录报告日期是**今天**，或是**昨天**而文章已接近选稿窗口下沿时，先查这个分类、这一天还有没有已发布、已确认
-   找到或仍未决的记录（DR-R9-6；这一节的查询都在数据库的交互式会话里输入，见本清单开头；PostgreSQL 的会话里先执行
-   `SET standard_conforming_strings = on;`，再执行查询，DR-R17-3、DR-R18-3、DR-R19-1）：
+   找到或仍未决的记录（DR-R9-6；这一节的查询都在数据库的交互式会话里输入，见本清单开头。`<ID>` 是 `--absent` 释放的那条记录，
+   或上面被拒、要补发那一天的那条；分类 `<K>` 与日期 `<D>` 由查询从它取，结果的第一列 `anchor` 就是它，DR-R20-1）：
    ```sql
-   SELECT id, state, idempotency_key FROM publish_records
-   WHERE category_key = '<K>' AND report_date = '<D>'
-     AND (state IN ('published_local', 'published_remote') OR last_error_kind = 'remote_write_unverified')
-   ORDER BY id;
+   SELECT a.id AS anchor, a.category_key, a.report_date, o.id, o.state, o.idempotency_key
+   FROM publish_records a LEFT JOIN publish_records o
+     ON o.category_key = a.category_key AND o.report_date = a.report_date
+    AND (o.state IN ('published_local', 'published_remote') OR o.last_error_kind = 'remote_write_unverified')
+   WHERE a.id = <ID>
+   ORDER BY o.id;
    ```
-   - 查得到：**不要** `--force` 这一天。`--force` 按此刻的候选池重建这一天的报告、写到同一路径，覆盖已发布（或可能已落地）的
+   一行都没有：`<ID>` 不对或连错了库，**停下**。下面说的 `<K>`、`<D>` 都抄自锚行的 `category_key`、`report_date`。
+   - 有一行的 `o.id` 不为空：**不要** `--force` 这一天。`--force` 按此刻的候选池重建这一天的报告、写到同一路径，覆盖已发布（或可能已落地）的
      那份：被 `--found` 确认的文章已是已发布，不会再入选，于是从当天的报告里消失（dry run #3，证明里实测复现）。被释放的文章留给
      之后的日报；若它们会在那之前掉出窗口，临时调大 `candidate_window_hours`，那次运行之后按下面的比较核对它们确实入报。
-   - 查不到：**确认后立即补发**：`rss-ai-news --config-dir /app/configs --category <K> publish --date <D> --force`。释放的记录若正是
+   - 只有一行、`o.id` 为空：**确认后立即补发**：`rss-ai-news --config-dir /app/configs --category '<K>' publish --date <D> --force`。释放的记录若正是
      D 的 active 键记录，这个键已是终态（`failed`），普通 `publish` 只报 conflict；`--force` 新建一条 render 记录，并按此刻的窗口选稿，
      被释放的文章才不会在等下一份日报时掉出窗口。窗口是从运行时刻往前
      `candidate_window_hours`（默认 48）小时：更早的文章不会被选中，确有需要时临时调大 `candidate_window_hours` 再补发。
@@ -334,12 +401,15 @@ shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的
    刚由上面的 `--force` 补发——普通发布为 D 新建记录、按此刻的候选池选稿（`--found` 确认的、刚补发的文章都已发布，不会再入选，
    入选的是之后抓到的文章）、写到同一路径，覆盖那份报告（证明里两种都实测复现）。所以第 9 步启动之前查 D 的 active 键记录：
    ```sql
-   SELECT p.id, p.state FROM publish_records p
-   WHERE p.category_key = '<K>' AND p.report_date = '<D>'
-     AND p.idempotency_key = '<K>-<D>-v' || (SELECT r.id FROM rule_versions r WHERE r.kind = 'render' AND r.status = 'active');
+   SELECT a.id AS anchor, a.category_key, a.report_date, p.id, p.state
+   FROM publish_records a LEFT JOIN publish_records p
+     ON p.category_key = a.category_key AND p.report_date = a.report_date
+    AND p.idempotency_key = a.category_key || '-' || a.report_date || '-v'
+                            || (SELECT r.id FROM rule_versions r WHERE r.kind = 'render' AND r.status = 'active')
+   WHERE a.id = <ID>;
    ```
-   恰好一行且 `state` 为 `published_local`、`published_remote` 或 `failed`，才算核实为终态：普通发布对它什么都不做，或报 conflict
-   （`publish-all` 记 `record_failed`、跳过这个分类），可以照常启动。查不到，或是 `pending` / `snapshot_frozen` / `rendered` /
+   一行都没有：**停下**。恰好一行、`p.id` 不为空且 `state` 为 `published_local`、`published_remote` 或 `failed`，才算核实为终态：普通发布对它什么都不做，或报 conflict
+   （`publish-all` 记 `record_failed`、跳过这个分类），可以照常启动。`p.id` 为空，或是 `pending` / `snapshot_frozen` / `rendered` /
    `stored_local`：这个分类的普通发布一直停着，直到 D 在 `target_timezone` 里已经过去——scheduler 不启动，或先注释掉 crontab 里的
    推送行和 `run` 行、只留 `ingest` / `ai-run`（`publish-all` 与 `run` 覆盖所有分类，不能只关一个分类；只发这个分类的
    `--category <K> publish` 行可以单独注释），也不要手工 `publish` / `publish-all` / `run`。
@@ -358,11 +428,14 @@ shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的
    释放时仍为 `ready_for_publish` 的每一篇，都要至少有一行 `published_in` 非空（收入它的已发布记录，`landed_at` 是它的回执时刻）；
    掉出窗口的除外，记进 handoff。D 过去之后再核对 D 的报告没有被换掉：
    ```sql
-   SELECT id, state, idempotency_key FROM publish_records
-   WHERE category_key = '<K>' AND report_date = '<D>' AND state IN ('published_local', 'published_remote')
-   ORDER BY id;
+   SELECT a.id AS anchor, o.id, o.state, o.idempotency_key
+   FROM publish_records a LEFT JOIN publish_records o
+     ON o.category_key = a.category_key AND o.report_date = a.report_date
+    AND o.state IN ('published_local', 'published_remote')
+   WHERE a.id = <ID>
+   ORDER BY o.id;
    ```
-   只应是守卫查到的已发布记录（`--found` 确认的那条），或上面补发的那条 `--force` 记录；多出一条已发布记录，说明它写过同一路径、
+   一行都没有：**停下**。`o.id` 只应是守卫查到的已发布记录（`--found` 确认的那条），或上面补发的那条 `--force` 记录；多出一条已发布记录，说明它写过同一路径、
    换掉了那份报告，记进 handoff。
 
    优先处理两类记录：文章仍在选稿窗口内的；**或**与待发快照重叠的——即使文章已出窗，它也挡着那份快照（以及快照里的新稿）。
@@ -392,7 +465,7 @@ shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的
                    WHERE r.article_id = a.id AND r.state = 'succeeded' AND r.keep_decision = 1)
      GROUP BY fs.category_key ORDER BY fs.category_key;
      ```
-     有行的分类各跑一次 `rss-ai-news --config-dir /app/configs --category <K> backfill --target ai --repair-publish-skipped`
+     有行的分类各跑一次 `rss-ai-news --config-dir /app/configs --category '<K>' backfill --target ai --repair-publish-skipped`
      （可加 `--date-from` / `--date-to`；只修复，不入队、不调 AI；见 [cli-reference](./cli-reference.md) `backfill`）
    - v0.5.2 及更早版本遗留的 `discovered` 条目：`SELECT COUNT(*) FROM feed_entries WHERE state = 'discovered';` 非 0 时跑
      `rss-ai-news --config-dir /app/configs backfill --target extract --include-legacy-discovered`。这个计数是上限：守卫只恢复可安全
@@ -446,8 +519,11 @@ shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的
       - `within_lease`：提交不到一个 lease，没有处理。说明刚有 writer 写过：回到第 1 步确认都已停下，等满一个 lease 再运行。等满之后
         仍是 `within_lease`（例如 `local_stored_at` 记在未来：主机时钟偏差），停下排查；
       - `not_taken`：一次至多处理 500 条，本次没轮到：再运行一次；
-      - `report_missing`：临时文件已不在，`P` 上也不是提交的那份报告（或不是普通文件）。按这条的 `hint`，在同一服务里（同上的
-        `docker compose … run`）运行 `rss-ai-news --config-dir /app/configs rebuild-report --publish-id <ID> --output <P>`，再运行
+      - `report_missing`：临时文件已不在，`P` 上也不是提交的那份报告（或不是普通文件）。按这条的 `hint`（R20-3：
+        `rss-ai-news rebuild-report --publish-id <ID> --output '<P>'`，路径已经是一个单引号词，照抄；是
+        `no command: the report path of publish record <ID> contains a control character (registered before such paths were rejected); stop and hand off` 时**停下**交接），在同一服务里（同上的
+        `docker compose … run`）运行它，只在 `rss-ai-news` 后面加上 `--config-dir /app/configs`（即
+        `rss-ai-news --config-dir /app/configs rebuild-report --publish-id <ID> --output '<P>'`，路径那个词仍照抄），再运行
         `publish-maintenance`。`rebuild-report --output` 原子写入（R11-5）：在 P 的目录里新建一个临时文件（0600）写入并 fsync，按发布
         的同一规则给最终权限（沿用被替换文件的权限，没有旧文件时取该目录的默认创建权限；Linux 上经临时文件的一个描述符、按固定顺序
         做，R14-1、R15：先核对临时文件是普通文件、只有一个链接，给它加锁、设为 0600，**然后**才看 P、探测默认创建权限；P 的访问 ACL
@@ -473,15 +549,17 @@ shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的
 
         **G2 人工出口**（ADR 0012 §3 B2；**只用于**上面重建后仍是 `report_missing` 的情形——目录问题不走 G2，见下面 `failed` 的
         停下清单，Develata J2），**按这个顺序**：
-        1. 用上面的 `rebuild-report --publish-id <ID> --output <P>` 重建 P，不要用别的方式写 P。它原子写入，文件数据已 fsync；目录的 fsync 只在 Unix（包括容器内）上做——原生 Windows
+        1. 用上面的 `rebuild-report --publish-id <ID> --output '<P>'` 重建 P，不要用别的方式写 P。它原子写入，文件数据已 fsync；目录的 fsync 只在 Unix（包括容器内）上做——原生 Windows
            上持久性只覆盖文件的数据，不覆盖改名后的目录项（DR-R12-3）；
         2. 确认重建的报告就是这条记录的快照（`rebuild-report` 按记录的快照渲染，文章相同），写进 handoff；
-        3. 在升级后的库上手工清掉这一条的标记，**必须恰好影响 1 行**。在数据库的交互式会话里输入（见本清单开头；SQLite 这里
-           不加 `-readonly`）；PostgreSQL 的会话里先执行 `SET standard_conforming_strings = on;`（DR-R18-3、DR-R19-1），再执行：
+        3. 在升级后的库上手工清掉这一条的标记，**必须恰好影响 1 行**。先用 `<ID>` 跑本清单开头的控制字符查询，再在数据库的交互式
+           会话里输入（见本清单开头；SQLite 这里不加 `-readonly`）；PostgreSQL 的会话里先执行 `SET standard_conforming_strings = on;`
+           （DR-R18-3、DR-R19-1），再执行（这里仍要填 `<temp_path>`：UPDATE 已按 `id = <ID>` 限定，填错只会是 0 行，清不到别的记录，
+           DR-R20-1）：
            `UPDATE publish_records SET local_pending_rename = NULL WHERE id = <ID> AND local_pending_rename = '<temp_path>';`
            `<temp_path>` 取自最近一次保存的 maintenance 输出里这条记录的 `temp_path`（`summary.pending_renames_left[]`）。从左往右读
-           这个 JSON 字符串：`\\` 是一个 `\`，`\"` 是一个 `"`；还有别的以 `\` 开头的转义（`\n`、`\t`、`\u0009` 等：路径里有控制字符）
-           就**停下**交接，不清标记（DR-R19-1）。还原之后再把其中每个 `'` 写成 `''`。SQLite 在同一个 `sqlite3` 会话里接着
+           这个 JSON 字符串：`\\` 是一个 `\`，`\"` 是一个 `"`；还有别的以 `\` 开头的转义（这一步不还原它们，例如 `\n`、`\t`、
+           `\/`、`\u0009`）就**停下**交接，不清标记（DR-R19-1、DR-R20-2）。还原之后再把其中每个 `'` 写成 `''`。SQLite 在同一个 `sqlite3` 会话里接着
            `SELECT changes();`，应为 `1`；PostgreSQL 的 psql 应打印 `UPDATE 1`。0 行说明 id 或 `temp_path` 不对，或标记已经变了：不要
            换别的值重试，重新运行 `publish-maintenance` 看当前状态；
         4. 然后再运行 `publish-maintenance`；
@@ -558,11 +636,12 @@ shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的
           - `not completed: local IO failure: the temp file <T> has no blob id in its name, so what it holds cannot be checked; nothing was renamed`（R18-1）：这个版本写出的、登记报告内容的临时文件名字里都有 blob id，这样的 T 不是它写的。同样
             **停下**交接，不删 T、不清标记；
           - `not completed: local IO failure: the temp file <T> changed size while it was checked (<len> bytes by its metadata, <read> read); nothing was renamed`（R19-1）：从 T 读出的字节数（`<read>`）与核对开始时它的元数据记下的长度
-            （`<len>`）不同：核对期间有人在改 T。T 已加锁，服务账号里的写者不会这样做（条件 1），只能是服务账号之外的写者。**停下**
+            （`<len>`）不同。在受支持的条件下不会出现（T 已加锁，条件 1）。核对在第一次改权限之前，T 的权限没有被这次改动。**停下**
             交接：不要删除 T，不要清标记，不要重建；按下面的**停下清单**记下（清单里"消息里的目录"取 T 所在的目录，即 P 的目录），
             等人决定；
-          - `not completed: local IO failure: cannot read the temp file <T> to check what it holds: <错误>; nothing was renamed`（R18-1）：T 已经打开、读的时候出错（例如 `Input/output error (os error 5)`；
-            读权限不足在打开时就报，是下一条的 `cannot open the temp file <T>: …`，DR-R19-3）。按 `<错误>` 排除原因，再运行
+          - `not completed: local IO failure: cannot read the temp file <T> to check what it holds: <错误>; nothing was renamed`（R18-1）：核对用的句柄打不开（Linux 以外，核对自己打开 T）、取不到 T 的长度
+            （元数据），或读的时候出错（例如 `Input/output error (os error 5)`）；Linux 上读权限不足在第一次打开 T 时就报，是下一条的
+            `cannot open the temp file <T>: …`（DR-R19-3、DR-R20-2）。按 `<错误>` 排除原因，再运行
             `publish-maintenance`；仍然报这一条就停下交接；
           - `cannot read the temp file <T>: …`（`lstat`）、`cannot open the temp file <T>: …`、`cannot read the owner of the temp file
             <T>: …`（`fstat`）、`cannot make the temp file <T> private (mode 600): <错误>; its permissions are not confirmed and nothing
@@ -599,6 +678,9 @@ shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的
               （`readlink` 的原样字符串）；普通文件的字节（比较内容本身，不是大小加修改时间）；数字 uid 与 gid；完整的权限位（含
               setgid、sticky）；访问 ACL，目录再比默认 ACL。树里有别的类型（FIFO、socket、设备）就停下。服务的 uid 10001 必须能写每一个
               目录；
+            - 树外也比（DR-R20-2）：宿主上目标的挂载点（换过去之后挂到 `/app/output` 的那个目录）连同它的每一级祖先直到 `/`，按
+              权限位与访问 ACL 算谁能一路进入（每一级都要有执行权限），这些 uid 不能多于能一路进入源目录的 uid（源的挂载点连同它在
+              服务器上的每一级祖先）；更宽或确认不了，就在切换之前**停下**交接——不要去收紧宿主上的祖先目录，别的东西可能共用它；
             - 确认不了任何一项等同（例如没有能在两侧读出 ACL 的工具），就在切换之前停下；
             - 再从服务的挂载视图核对已提交报告的登记路径（DR-R19-2）：`local_stored_at` 不为空、没有标记的每条记录，它的 `local_path`
               换到新树之后要打得开、字节与换之前相同。先在数据库的交互式会话里把这些路径以十六进制（路径里的任何字符都不经过 shell）
@@ -613,12 +695,13 @@ shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的
               v=before   # 第二次写 v=after
               rc=0
               COMPOSE_STATUS_STDOUT=0 docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T \
-                -v "$PWD/paths.hex:/tmp/paths.hex:ro" --entrypoint /usr/bin/perl rss-ai-news-scheduler \
-                -ne 'chomp; push @p, pack("H*", $_); END { @p or exit 3; exec "sha256sum", "--", @p; exit 4 }' /tmp/paths.hex \
-                </dev/null >"sums-$v.txt" || rc=$?
+                --entrypoint /usr/bin/perl rss-ai-news-scheduler \
+                -ne 'chomp; $n++; system("sha256sum", "--", pack("H*", $_)) == 0 or $bad++; END { exit($n ? ($bad ? 1 : 0) : 3) }' \
+                <paths.hex >"sums-$v.txt" || rc=$?
               printf '%s\n' "$rc" >"sums-$v.exit"
               ```
-              它以服务的身份打开每个登记路径、算 SHA-256。两个 `.exit` 都必须是 `0`，`cmp sums-before.txt sums-after.txt` 必须 exit 0；
+              清单经标准输入交给服务（运行这段的 root shell 读 `paths.hex`，服务的 uid 不用能读这个文件），服务以自己的身份逐个打开
+              登记路径、各算一次 SHA-256（DR-R20-2）。两个 `.exit` 都必须是 `0`，`cmp sums-before.txt sums-after.txt` 必须 exit 0；
               任何一条不满足，把挂载改回原来的，停下；
             - 都确认之后，按下面"从备份恢复、复制或迁移过输出目录之后"一段运行 `publish-maintenance`；
         - 没有 `local_path`（`local_path` 为 `null`，`detail` 为 `not completed: no local_path is recorded: where its report goes is
@@ -634,14 +717,20 @@ shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的
         --no-deps --entrypoint /bin/ls rss-ai-news-scheduler -la -- '<目录>/.'`。结尾的 `/.` 让 `ls` 列出目录里面的东西：最后一级是
         目录链接时列它的目标，是悬空链接时报错；不加时 `ls -la` 只列链接本身，悬空链接也照样 exit 0（DR-R14-1）。解析不出的目录记下
         `ls` 的报错；
-      - P 所在目录下的其他记录：按 `local_path` 的前缀找，`<D>` 是 P 去掉文件名的部分，拼写与 `local_path` 一致（例如
-        `output/AI/2026`），两方言通用，在数据库的交互式会话里输入（见本清单开头；PostgreSQL 的会话里先执行
-        `SET standard_conforming_strings = on;`，再执行，DR-R18-3、DR-R19-1）：
-        `SELECT id, category_key, report_date, state, local_path, local_pending_rename FROM publish_records WHERE id <> <ID> AND
-        substr(local_path, 1, length('<D>/')) = '<D>/' ORDER BY id;`
-        `<D>` 放在单引号里，它自己的每个 `'` 都要写成两个 `''`（DR-R14-1）：目录 `output/L'équipe/2026` 写成
-        `substr(local_path, 1, length('output/L''équipe/2026/')) = 'output/L''équipe/2026/'`；`_` 与 `%` 不用转义（这里不是 `LIKE`）。
-        （它只找到拼写相同的路径；经别的链接、别的拼写到达同一目录的记录不会出现，`ls -la` 里的文件要逐个对上）；
+      - P 所在目录下的其他记录：按 `local_path` 的前缀找，前缀由查询从这条记录（`<ID>`）的 `local_path` 去掉文件名得出（`dir` 列，
+        带结尾的 `/`），不手输（DR-R20-1）；两方言通用，在数据库的交互式会话里输入（见本清单开头）：
+        ```sql
+        SELECT s.id AS stopped, rtrim(s.local_path, replace(s.local_path, '/', '')) AS dir,
+               o.id, o.category_key, o.report_date, o.state, o.local_path, o.local_pending_rename
+        FROM publish_records s LEFT JOIN publish_records o
+          ON o.id <> s.id AND rtrim(s.local_path, replace(s.local_path, '/', '')) <> ''
+         AND substr(o.local_path, 1, length(rtrim(s.local_path, replace(s.local_path, '/', ''))))
+             = rtrim(s.local_path, replace(s.local_path, '/', ''))
+        WHERE s.id = <ID>
+        ORDER BY o.id;
+        ```
+        一行都没有，或 `dir` 为空：记下这一点（这条记录没有可用的 `local_path`）。它只找到拼写相同的路径；经别的链接、别的拼写
+        到达同一目录的记录不会出现，`ls -la` 里的文件要逐个对上；
       - 停下时那一次 maintenance 保存的输出与退出码：`maintenance-$n.json` 与 `maintenance-$n.exit`（`summary.pending_renames_left[]`
         里有 `temp_path` 与 `detail`）。不要为了取证再跑一次 maintenance：它会写库、改名，记下的就不是停下时的现场（DR-R15-1）。
 
@@ -666,8 +755,8 @@ shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的
       DR-R18-2）。运行之前，先只读确认服务配置的就是升级后的那个库、它就在（DR-R19-3）：maintenance 按正常写入路径打开库，
       SQLite 的库文件不在时它新建一个空库，exit 0、清单为空，什么都没核对。SQLite：同一服务里 `docker compose -f
       docker-compose.scheduler.yml run --rm --no-deps --entrypoint /bin/ls rss-ai-news-scheduler -ln -- /app/data/rss-ai-news.db`
-      （`[database].sqlite_path` 相对工作目录 `/app`，示例配置即这个路径）要列出一个非空的普通文件；PostgreSQL：在交互式会话里（`<URL>` 取服务
-      自己的 `DATABASE_URL`）`SELECT version, success FROM _sqlx_migrations ORDER BY version;` 要是 1–11、全为 `t`。不是这样就停下。
+      （`[database].sqlite_path` 相对工作目录 `/app`，示例配置即这个路径）要列出一个非空的普通文件；PostgreSQL：在交互式会话里（`<URL>` 见本清单
+      开头）`SELECT version, success FROM _sqlx_migrations ORDER BY version;` 要是 1–11、全为 `t`。不是这样就停下。
       这一次 maintenance 实际要改名的每个临时文件 T，改名之前先核对内容（lease 内的、超过每次 500 条的、已被同一路径更新的提交
       取代的记录照原有规则处理：`within_lease`、`not_taken`，取代时丢弃旧 T、清掉它的标记，DR-R19-3）。T 的名字
       `.rss-ai-news.<40 位十六进制>.<…>.tmp` 里的 40 位十六进制是这份报告内容的 git blob id；从 T 读出的字节算出的 blob id 必须与它
@@ -675,8 +764,8 @@ shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的
       里临时文件的一条：
       - `the temp file <T> does not hold the report its name records (blob <want>, found <got>); nothing was renamed`：T 的字节不是名字记下的那份报告（例如恢复、复制时放进了别的字节）。**停下**，交接；不要删除 T，不要清标记；
       - `the temp file <T> has no blob id in its name, so what it holds cannot be checked; nothing was renamed`：同样**停下**交接（这个版本写出的、登记报告内容的临时文件名字里都有 blob id），不删 T、不清标记；
-      - `the temp file <T> changed size while it was checked (<len> bytes by its metadata, <read> read); nothing was renamed`：核对期间 T 的长度变了，有服务账号之外的写者在改它（R19-1）。**停下**，交接；不要删除 T，不要清标记；
-      - `cannot read the temp file <T> to check what it holds: <错误>; nothing was renamed`：T 已经打开、读的时候出错（例如 `Input/output error (os error 5)`）。按操作系统错误排除原因，再运行 `publish-maintenance`；仍然报这一条就停下交接。
+      - `the temp file <T> changed size while it was checked (<len> bytes by its metadata, <read> read); nothing was renamed`：读到的字节数与核对开始时元数据记下的长度不同（R19-1；受支持的条件下不会出现）。**停下**，交接；不要删除 T，不要清标记；
+      - `cannot read the temp file <T> to check what it holds: <错误>; nothing was renamed`：核对用的句柄打不开（Linux 以外）、取不到 T 的长度，或读的时候出错（例如 `Input/output error (os error 5)`）。按操作系统错误排除原因，再运行 `publish-maintenance`；仍然报这一条就停下交接。
 
    2. 再从升级后的库导出升级以来发布过的记录，以及仍结果未知的记录：记录 id、分类、日期、远端回执
       （`remote_target` / `commit_sha` / `remote_published_at`）、本地回执（`local_path` / `local_stored_at`）、未决写入的证据
@@ -689,7 +778,7 @@ shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的
         Debian 的 sqlite3 3.40 和 3.46 都能这样打开；不能写 `data/` 时报 `attempt to write a readonly database (8)`。macOS 自带的
         `/usr/bin/sqlite3`（Apple 构建）在这两个文件都不在时用 `-readonly` 打不开库，报 `unable to open database file (14)`。两种失败都
         exit 非零、不写输出，在同一台机器上重跑也一样失败：换到 Linux 宿主上运行，不要去掉 `-readonly` 或改用别的打开方式
-      - PostgreSQL：`(cd rollback-export && psql "<升级后的库 URL>" -X -v ON_ERROR_STOP=1 -f rollback-export.pg.sql)`（只建临时
+      - PostgreSQL：`(cd rollback-export && psql '<升级后的库 URL>' -X -v ON_ERROR_STOP=1 -f rollback-export.pg.sql)`（只建临时
         视图；用临时容器时同样放进子 shell，`-v "$PWD:/work"` 挂的就是 `rollback-export/`）
 
       仍有任何记录带 `local_pending_rename`（不论状态）时导出拒绝，不写任何输出文件：SQLite 先逐条列出
@@ -707,11 +796,11 @@ shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的
 4. 把备份恢复到**新的空库或空目录**，校验后再切换；不要覆盖升级后的库，它留作对照：
    - PostgreSQL：
      ```sh
-     createdb -T template0 rss_ai_news_restored
-     pg_restore --exit-on-error --single-transaction --dbname "<恢复库 URL>" rss-ai-news-pre-<version>.dump
-     psql "<恢复库 URL>" -c "SELECT version, success FROM _sqlx_migrations ORDER BY version"   # 只有 1–7，全为 t
-     psql "<恢复库 URL>" -c "SELECT to_regclass('ai_fresh_share_state')"                       # 空：0009 的表不在
-     psql "<恢复库 URL>" -c "SELECT id, category_key, report_date, state FROM publish_records ORDER BY id DESC LIMIT 5"
+     createdb --maintenance-db='<升级后的库 URL>' -T template0 rss_ai_news_restored
+     pg_restore --exit-on-error --single-transaction --dbname '<恢复库 URL>' rss-ai-news-pre-<version>.dump
+     psql '<恢复库 URL>' -c "SELECT version, success FROM _sqlx_migrations ORDER BY version"   # 只有 1–7，全为 t
+     psql '<恢复库 URL>' -c "SELECT to_regclass('ai_fresh_share_state')"                       # 空：0009 的表不在
+     psql '<恢复库 URL>' -c "SELECT id, category_key, report_date, state FROM publish_records ORDER BY id DESC LIMIT 5"
      ```
      最后一条应是升级前的最后几条记录。**不要**用 `pg_restore --clean` 恢复进升级后的库：`--clean` 只删除备份里有的对象，0009 新建的
      `ai_fresh_share_state` 会留下，账本却退回 0007，下次升级在 0009 失败（PostgreSQL 16 实测：
@@ -763,7 +852,7 @@ shell 命令行：双引号里 shell 照样改写 `$`、`` ` `` 与 `\`，查的
    标记脚本，同样在
    子 shell 里进入 `rollback-export/`（`rollback-data.sql` 在那里；`../data` 此时是第 6 步换上的恢复目录）：
    - SQLite：`(cd rollback-export && sqlite3 -bail ../data/rss-ai-news.db < rollback-mark.sqlite.sql)`
-   - PostgreSQL：`(cd rollback-export && psql "<恢复库 URL>" -X -v ON_ERROR_STOP=1 -f rollback-mark.pg.sql)`
+   - PostgreSQL：`(cd rollback-export && psql '<恢复库 URL>' -X -v ON_ERROR_STOP=1 -f rollback-mark.pg.sql)`
 
    脚本在一个事务里：
    - 先把导出的文章**一次性**解析成恢复库里的文章 id：同一 id 且同一 `content_hash`，或同一 `canonical_link`（升级后被 reindex

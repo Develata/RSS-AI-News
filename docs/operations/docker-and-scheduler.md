@@ -181,13 +181,14 @@ docker run --rm --env-file .env \
    `--found <ID>` / `--absent <ID>`。确认只在所有写者停着时做（第 4 步），每条确认之前重新列一次、在新列表上判断；写者运行时取的
    列表只供观察（DR-R10-3；跨机器墙钟回拨的残留见第 8 步）。`--found` 要求该路径在固定的 HEAD 上是普通文件，有候选的记录还要求文件是候选或候选出现在
    该路径的历史中，且只确认记录的路径；已知落地提交 H 不在最近的历史里时用 `--found <ID> --commit <H>`；记录了路径却没有候选的行
-   `--found` 一律被拒绝；legacy 记录的报告在另一仓库或分支时用 `--found <ID> --target <owner/repo:branch> --path <P> [--commit <SHA>]`
+   `--found` 一律被拒绝；legacy 记录的报告在另一仓库或分支时用 `--found <ID> --target '<owner/repo:branch>' --path '<P>' [--commit <SHA>]`
    （`--target` 只用于 legacy 行，需 `--found` 与 `--path`）。`unknown` 证据项不是"不在"；"changed after its evidence was gathered"
    的拒绝要重新列出。限流等待中的 `publish` exit 1 不发送：之后对同一天再跑（同一个 active 键）才会发送那条记录，换了日期的运行
-   不碰它，`--force` 记录连同一天的普通重跑也命中不了（DR-R10-4）。D 过去之后手工 `--category <K> publish --date <D>` 之前，先跑
-   第 8 步的同日查询：除这条记录本身外还查得到已发布或未决的记录（例如同一天 `--found` 确认的 `--force` 记录）就不要发布，按
+   不碰它，`--force` 记录连同一天的普通重跑也命中不了（DR-R10-4）。D 过去之后手工 `--category '<K>' publish --date <D>` 之前，先用这条记录的
+   id 跑第 8 步的同日查询：`o.id` 里除它本身外还有已发布或未决的记录（例如同一天 `--found` 确认的 `--force` 记录）就不要发布，按
    `--force` 记录的已知限制人工处理，写进 handoff（DR-R11-1）；`publish_local_file_missing` 按消息里的
-   `rebuild-report --publish-id <ID> --output <P>` 补救（原子写入；Linux 上 P 有访问 ACL 时只在属主、属组都与新写的临时文件相同时保留它，否则拒绝、不替换，R13-1；比较的是临时文件的数字
+   `rebuild-report --publish-id <ID> --output '<P>'` 补救（R20-3：消息里的路径已经是单引号词，照抄；消息是 `no command: … stop and
+   hand off` 时停下交接；原子写入；Linux 上 P 有访问 ACL 时只在属主、属组都与新写的临时文件相同时保留它，否则拒绝、不替换，R13-1；比较的是临时文件的数字
    uid、gid，不是固定的 10001:10001，setgid 目录里它的 gid 是目录的，DR-R14-2；P 不是
    普通文件时它拒绝、什么都不写，停下检查，DR-R11-3、DR-R12-3）；
    `publish_local_rename_pending` 说 `now resolves to the directory …`（路径上的链接在提交之后改指过），或暂存目录 `cannot be
@@ -198,18 +199,18 @@ docker run --rm --env-file .env \
    说明是 `cannot read the temp file <T> to check what it holds` 时排除原因后重跑；说明是
    `the temp file <T> was removed after it was opened (it has no other name); nothing was renamed` 时（R17-2，链接数为 0）临时文件是在打开之后被另一个服务进程删掉的，没有别的名字：重跑并以新结果为准；说明是 `the report path <P> is a
    symbolic link; replace or remove it by hand` 时（R15-4），有意识地手工替换或删除这个链接、写进 handoff 再重跑；发布时报告路径
-   的最后一级就是符号链接，记录以 `invalid_path` 失败、什么都不提交：动这个链接之前，先按 troubleshooting 本地报告一节对这个 P 跑
-   一次占用查询（`local_path` 相同、`local_stored_at` 不为空的其他记录，不分分类、日期与状态；在数据库的交互式会话里输入，不写进
-   shell 命令行，PostgreSQL 先执行 `SET standard_conforming_strings = on;`，DR-R19-1），查得到就停下交接，不动链接、不
-   `--force`（DR-R16-1）；查不到再处理链接，按第 8 步的同日守卫补发；说明是 `the access ACL
+   的最后一级就是符号链接，记录以 `invalid_path` 失败、什么都不提交：动这个链接之前，先按 troubleshooting 本地报告一节用被拒记录的
+   id 跑一次占用查询（`local_path` 相同、`local_stored_at` 不为空的其他记录，不分分类、日期与状态；路径由查询从这条记录的
+   `last_error` 取出，不手输；在数据库的交互式会话里输入，DR-R19-1、DR-R20-1），锚行不在、消息对不上或查到别的记录就停下交接，
+   不动链接、不 `--force`（DR-R16-1）；只查到锚行再处理链接，按第 8 步的同日守卫补发；说明是 `the access ACL
    of <P> changed while it was read` 时，等没人在改 P 时重跑；模板渲染出空段、`.`、`..` 的路径发送时报 `invalid_path`，记录转为 `failed`，
    改正模板后按第 8 步的同日守卫补发（细节见第 8 步）。
    自动核对从不释放文章，未确认的记录
    （failed-unknown，以及带标记、lease 已过期的 `stored_local`）会一直占住其文章，与之重叠的快照也停在发送前等待；
    `--absent` 让它们成为终态。优先处理文章仍在窗口内或与待发快照重叠的记录。对今天（或接近窗口下沿的昨天）的记录 `--absent` 后，
    先按第 8 步的查询确认这个分类、这一天没有已发布、已确认找到或仍未决的记录，才立即
-   `rss-ai-news --config-dir /app/configs --category <K> publish --date <D> --force` 补发（按此刻的 `candidate_window_hours` 选稿）；
-   查得到时不要 `--force`（会覆盖当天已发布的报告），释放的文章留给之后的日报，并按第 8 步比较文章 id 集合（DR-R9-6；按文章 id
+   `rss-ai-news --config-dir /app/configs --category '<K>' publish --date <D> --force` 补发（按此刻的 `candidate_window_hours` 选稿）；
+   `<ID>` 是 `--absent` 的那条记录，有别的记录时不要 `--force`（会覆盖当天已发布的报告），释放的文章留给之后的日报，并按第 8 步比较文章 id 集合（DR-R9-6；按文章 id
    关联，不按记录 id 的先后）。两种情况下，以及当天任何 `--found` 确认过的记录，第 7 步启动之前按第 8 步查这一天的 active 键记录：
    没有终态（`published_local` / `published_remote` / `failed`）记录时，这个分类的普通发布（scheduler、宿主 cron、手工 `publish` /
    `publish-all` / `run`）一直停到这一天在 `target_timezone` 里过去，否则普通发布会新建记录、覆盖确认过或补发的报告（DR-R10-2）。
