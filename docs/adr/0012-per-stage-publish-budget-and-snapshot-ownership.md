@@ -621,7 +621,12 @@ R19（第 14 轮；B1、B2 在 runbook，由实现者 B 处理）：
 测试：`the_streamed_blob_id_is_git_blob_sha`（空、短、CRLF、含 NUL 与跨多个块的内容，整读与每次只给几个字节的 reader，结果都等于
 `git_blob_sha`，四个短内容另与 `git hash-object` 的结果对照）、`a_temp_that_cannot_be_read_or_changes_size_is_refused`（`EIO` →
 消息 3；比元数据短或长 → 大小变化的拒绝）、`a_temp_refused_for_its_content_keeps_its_mode`（Linux）。实施者 B 的证明
-（DR-R19-4）：〔协调者合并时补〕。
+（DR-R19-4，R19 镜像，9daa36e）：E3 在 SQLite 与 PostgreSQL 上，R19 与 562bb09 都以消息 1 拒绝、标记保留，P 的字节、inode、权限位与
+ACL 不变，字节正确的 T 照常提交。64 MiB 的正确 T 在 `--memory=32m`（无 swap）下：R19 提交（exit 0，P 即 T 的字节，标记清掉）；
+562bb09 被 OOM 终止（exit 137，`OOMKilled=true`，没有 JSON 输出），T 与标记保留，P 未建。大小变化的拒绝（`changed size while
+it was checked`）只由单元测试覆盖（受支持的条件下不可达）。runbook：它与消息 1–3 并列，停下交接；G2 只还原 `\\` 与 `\"`，其它 JSON
+转义停下（实测：含真实 tab、换行的路径停下；含字面反斜杠的路径 `UPDATE 1` / `changes() = 1`）。以往全部证明（含 NFS 失败关闭、
+X1、SQL 变异 32/32）在 R19 镜像上重跑通过。
 J2（2026-11-27，仅文档；回滚 runbook 由实现者 B 维护）：撤回 I2 对目录情形的扩大，G2 的手工出口收回到 `report_missing`。R11-1 的
 "now resolves to the directory …"与"the directory <暂存目录> the report of <P> was staged in cannot be resolved"在回滚第 3 步都是
 停止：不改指链接、不重建、不清标记，回滚等人工处理。"the directory <P 所在目录> of the report path <P> cannot be resolved"按消息里的
