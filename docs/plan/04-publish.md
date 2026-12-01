@@ -195,7 +195,9 @@ path_template = "zh-news/{category_key}/{YYYY}/{YYYYMMDD}.md"  # 覆盖全局；
 详见 [./06-config.md](./06-config.md) + [../adr/0008-per-category-path-template.md](../adr/0008-per-category-path-template.md)。
 
 支持的占位符：`{category_key}` / `{CATEGORY_KEY}` / `{date}` / `{YYYY}` / `{MM}` / `{DD}` / `{YYYYMMDD}`；
-必须含日期占位符（`{date}`、`{YYYYMMDD}`，或 `{YYYY}` + `{MM}` + `{DD}`），不得含 `..` / `\` / 绝对路径。
+必须含日期占位符（`{date}`、`{YYYYMMDD}`，或 `{YYYY}` + `{MM}` + `{DD}`），不得含 `..` / `\` / 绝对路径，也不得含控制字符
+（2026-12-01 R20-1，T2：Unicode Cc，含 tab、换行、回车；诊断 `must not contain control characters (tab, newline, carriage return, ...): found <字符>`）。同一规则也用于分类 key（代入
+`{category_key}`）与 `publish.local_output_dir`，登记的报告路径于是不含控制字符；可打印的非 ASCII 允许。
 
 写入语义（2026-11-21）：先在目标目录内写隐藏临时文件并 fsync，再 `rename` 覆盖目标（Unix 上随后 fsync 目录），
 中断不会留下截断或半份报告。临时文件名（2026-11-22，R1-P-S8）与报告文件名无关、长度固定且短

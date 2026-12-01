@@ -1806,8 +1806,9 @@ async fn publish_maintenance_exits_1_while_a_report_is_not_in_place() {
         left.hint.as_deref(),
         Some(
             format!(
-                "rss-ai-news rebuild-report --publish-id {} --output {}",
-                crashed.publish_record_id, crashed.local_path
+                "rss-ai-news rebuild-report --publish-id {} --output '{}'",
+                crashed.publish_record_id,
+                crashed.local_path.replace('\'', "'\\''")
             )
             .as_str()
         )

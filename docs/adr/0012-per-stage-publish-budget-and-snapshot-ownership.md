@@ -28,7 +28,9 @@
   带服务端锁（默认）的 NFS 上以 `EBADF` 失败关闭，`local_lock=flock|all` 上锁可能成功、同样不受支持）、P2（第 12 轮 X4 列为残留；M1 的手工修改限于 runbook 指示的那些，运维造成的其它 T 状态在模型之外）、
   P3（R17 一并修第 12 轮的非阻断发现，step-3 的遗留 `.exit` 与并发编号列为残留）；2026-11-30 R18：S1（从 NFS 移到本地是要求加交接，
   不给命令）、S2（二进制在改名之前核对 T 的 blob id，**只对 X4 撤回 P2**）、S3（第 14 轮的条件文字加一句：留下不受支持状态的
-  runbook 步骤，按它对受支持的本地树做了什么来审；它对不受支持的源的影响仍在模型之外））
+  runbook 步骤，按它对受支持的本地树做了什么来审；它对不受支持的源的影响仍在模型之外）；2026-12-01 R20：T1（决定能否删除、替换或
+  强制的安全查询不用运维手打的值：取值来自数据库、以运维输入的整数记录 id 为键，做不到即停下交接；PostgreSQL URL 是服务自己的
+  `DATABASE_URL`，原样使用）、T2（配置校验拒绝报告路径模板里的控制字符））
 - 来源：RSS-AI-News 审计报告 2026-11-21（main `f420d95`），§2 P1 第 5、6、7 项与 §2 表格"多报告重试会重复建 commit"；
   Codex 盲审与对抗核查均判 BLOCKER / SHOULD_FIX，复核后机制全部成立
 
@@ -389,7 +391,8 @@ R10-2（第 5 轮审查 BLOCKER 4）：只有"不存在"（`NotFound`）才算�
 R10-3（F2）：`rss-ai-news publish-maintenance` 只运行这一套 maintenance（回收过期 lease、终结耗尽的记录、完成待改名的本地报告，与阶段
 入口同一套改名、最终权限、fsync 与内容核对），只接受全局 flag，以写入方式打开存储、只处理本地文件；之后列出**所有**仍有
 `local_pending_rename` 的记录（不论多久之前提交），有任何一条即 exit 1，每条带原因：`within_lease`（提交不到一个发布 lease，未处理）、
-`not_taken`（超出一次 500 条）、`report_missing`（附 `rebuild-report --publish-id <id> --output <P>`）、`failed`（附错误）。回滚
+`not_taken`（超出一次 500 条）、`report_missing`（附 `rebuild-report --publish-id <id> --output '<P>'`，R20-3 起 P 为一个 shell
+单词）、`failed`（附错误）。回滚
 （runbook 由实现者 B 维护）先停掉所有写入者、等满一个 lease，再运行它，exit 0 之后才导出；导出在仍有待改名记录时失败关闭，由导出
 自己计算 `superseded` 与生成 `rollback-files.sh` 的做法撤销（F2）。
 R11-1（第 6 轮两份报告的 BLOCKER 1）：改名的目标是临时文件所在目录里 `local_path` 的文件名——暂存时该目录已规范化，而 `local_path`
@@ -627,6 +630,30 @@ ACL 不变，字节正确的 T 照常提交。64 MiB 的正确 T 在 `--memory=3
 it was checked`）只由单元测试覆盖（受支持的条件下不可达）。runbook：它与消息 1–3 并列，停下交接；G2 只还原 `\\` 与 `\"`，其它 JSON
 转义停下（实测：含真实 tab、换行的路径停下；含字面反斜杠的路径 `UPDATE 1` / `changes() = 1`）。以往全部证明（含 NFS 失败关闭、
 X1、SQL 变异 32/32）在 R19 镜像上重跑通过。
+R20（第 15 轮；U1、U2 与 V2–V6 在 runbook，由实现者 B 按 T1 处理）：
+- R20-1（T2）：`validate-config`（以及每个命令启动时的结构校验）拒绝登记的报告路径里可能出现的控制字符（Unicode Cc，含 tab、
+  换行、回车）：`must not contain control characters (tab, newline, carriage return, ...): found <字符>`（`<字符>` 以 Rust 的转义形式显示，例如 `'\t'`），退出码 78。登记的 `local_path` 由三部分组成，三处都检查：
+  报告路径模板（`publish.template.path_template` 与分类的 `publish_override.path_template`，经 `validate_path_template`，与 `\`、
+  `..` 的检查同一个函数）、分类 key（代入 `{category_key}`；`validate_category_key_path_safety` 原先只拒 `/`、`\` 与
+  `.`/`..`/绝对路径，现在也拒控制字符：`category key "<key>" must not contain control characters …`）、输出根
+  `publish.local_output_dir`（只来自 app.toml，没有环境变量或命令行覆盖；登记的路径以它开头）。日期占位符只渲染数字。可打印的
+  非 ASCII（例如 `L'équipe`）照常允许。于是新登记的路径不会再含控制字符；T2 之前登记的含控制字符的路径见残留。
+- R20-2：cli-reference 写明四种内容拒绝都在第一次 `fchmod` 之前（V1），消息 3 涵盖 Linux 以外核对句柄打不开、读不到长度与读取
+  出错（V2）。
+- R20-3（关闭 R12 的残留"`report_missing` 提示不对 P 做 shell 转义"）：运维会复制的命令里，值写成一个 POSIX shell 单词
+  （`shell_word`：单引号括起，`'` 写成 `'\''`；空格、`$`、反引号、`\`、`'` 与非 ASCII 都原样到达）：`publish-maintenance` 的
+  `report_missing` hint 与事件 `publish_local_file_missing` 里的 `rss-ai-news rebuild-report --publish-id <id> --output '<P>'`，以及
+  settle 事件里的 `rss-ai-news --category '<key>' publish-audit`。P 含控制字符（T2 之前登记的）时不给命令、不原样打印控制字符：
+  hint 为 `no command: the report path of publish record <id> contains a control character (registered before such paths were rejected); stop and hand off`，事件里的路径以转义形式出现。测试：`a_shell_word_is_read_back_as_itself`（`/bin/sh` 把每个单词原样
+  打印回来）、`the_rebuild_hint_quotes_the_path`、`the_rebuild_hint_gives_no_command_for_a_path_with_a_control_character`（后两者在
+  65aeb0c 失败），`publish_cmd_tests` 的 hint 断言随之更新。
+
+测试（`crates/config`）：`path_templates_with_control_characters_are_rejected`（app 模板中的 tab、换行、回车各自被拒，诊断原文
+相同；分类覆盖模板中的同样被拒）、`category_keys_and_the_output_root_with_control_characters_are_rejected`、
+`printable_non_ascii_in_report_paths_is_accepted`；前两者在 1dcae76 失败（没有诊断），第三个是守卫。随仓库发布的两套示例配置
+（`app.toml.example` + `categories/ai.toml.example`，`app.daily-math.toml.example` + `categories/daily-math.toml.example`）用 R20 的
+二进制跑 `validate-config` 都是 exit 0（前者需要 `OPENAI_*` 与 `RSSHUB_BASE_URL` 设了值，否则只在 env 阶段报缺少）。实施者 B 的
+证明（DR-R20-3/4）：〔协调者合并时补〕。
 J2（2026-11-27，仅文档；回滚 runbook 由实现者 B 维护）：撤回 I2 对目录情形的扩大，G2 的手工出口收回到 `report_missing`。R11-1 的
 "now resolves to the directory …"与"the directory <暂存目录> the report of <P> was staged in cannot be resolved"在回滚第 3 步都是
 停止：不改指链接、不重建、不清标记，回滚等人工处理。"the directory <P 所在目录> of the report path <P> cannot be resolved"按消息里的
@@ -709,7 +736,7 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
 在此之内，同一临时文件的并发提交由 `flock` 串行——**只在 Linux 上**（其它 Unix 与 Windows 不取锁），且只约束同样取锁的本服务
 进程；途中目录被换成越界链接等检查—使用竞态按 plan/04 §4.1 的"已接受风险"处理。
 
-**残留（2026-11-25，R9 之后仍未处理；2026-11-26 R10、R11、R12 与 2026-11-27 R13、R14、R15、2026-11-28 R16、2026-11-29 R17 与 2026-11-30 R18 增补，每条待 Develata 的 D3 签认；D3：本版本引入的问题与承诺修复而未修复的问题
+**残留（2026-11-25，R9 之后仍未处理；2026-11-26 R10、R11、R12 与 2026-11-27 R13、R14、R15、2026-11-28 R16、2026-11-29 R17、2026-11-30 R18 与 2026-12-01 R20 增补，每条待 Develata 的 D3 签认；D3：本版本引入的问题与承诺修复而未修复的问题
 之外，v0.10.4 既有的问题一并列于此）**：
 - **"P 不存在"与改名之间的窗口**（R16，OUT_OF_MODEL（M1），b94d676 起即如此，待 Develata 的 D3 签认）：判断 P 不存在之后、改名之前
   在 P 处建的链接会被改名替换。
@@ -728,6 +755,9 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
   `EOPNOTSUPP` 的挂载停下，但这两个 errno 本地文件系统上也可能出现，先核对挂载类型）。从 NFS 移到本地是要求加交接、不给命令（S1：
   写入者全部停下、从 NFS 服务器的底层文件系统复制、接收端以 root 运行、目标是新的空目录、切换前逐个文件比较路径、字节、数字属主
   属组、权限与访问 / 默认 ACL；runbook 由实现者 B 维护）。
+- **T2 之前登记的含控制字符的路径**（R20 / T2，PRE_EXISTING，待 Develata 的 D3 签认）：R20-1 只阻止新登记；升级之前登记的
+  `local_path` 或 `local_pending_rename` 里若有控制字符（例如 tab），这些记录一律停下交接——runbook 以只读、只按记录 id 的查询列出
+  它们（`char(9)` / `chr(9)` 等，不手打路径），在任何会输入或触碰该路径的步骤之前（runbook 由实现者 B 维护）。
 - **step 3 的遗留 `.exit` 与并发编号**（R17 / P3，PRE_EXISTING，低，待 Develata 的 D3 签认）：step-3 的编号只看 `.json`，遗留的
   `.exit` 会被覆盖；两个同时运行的 shell 可能取到同一编号。
 - **去掉属主读位的 umask**（R15 / L1 第 10 轮 (4)，L2 支持模型之外，待 Develata 的 D3 签认）：umask 去掉属主的读位（例如 `0477`）时，
@@ -756,8 +786,6 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
   仍只带权限位（Windows 见 plan/04 §4.1）。缓解：在报告目录上设默认 ACL，新文件按它继承。
 - **挂载别名的误拒**（R12，fail-safe，待 Develata 的 D3 签认）：R11-1 比较的是规范路径字符串，经两个挂载别名（macOS firmlink、Linux
   bind mount）到达同一目录时会被判为不一致而拒绝；标记保留，不会误改名。
-- **`report_missing` 提示不对 P 做 shell 转义**（R12，待 Develata 的 D3 签认）：`hint: rss-ai-news rebuild-report --publish-id <id>
-  --output <P>` 原样拼接 P，路径含空格等字符时不能直接复制执行。
 - **FIFO 测试的析构可能留下阻塞的读线程**（R12，待 Develata 的 D3 签认）：`rebuild_report_refuses_an_output_that_is_a_fifo` 的析构在
   测试失败时另起线程以读方式打开 FIFO，没有写入者时该线程一直阻塞（只影响测试进程，进程退出时结束）。
 - **Windows 上 `rebuild-report` 不 fsync 目录**（R12，待 Develata 的 D3 签认）：目录 fsync 只在 Unix 上；原生 Windows 上持久性只及于
