@@ -887,7 +887,7 @@ fn validate_template_placeholders(
             report.push(Diagnostic::new(
                 source.clone(),
                 field_path,
-                format!("unknown template placeholder {{{name}}}"),
+                format!("unknown template placeholder {{{}}}", escape_controls(name)),
             ));
         }
         index = end_index + 1;
@@ -1007,8 +1007,29 @@ fn is_blank(value: Option<&str>) -> bool {
     value.is_none_or(|value| value.trim().is_empty())
 }
 
+/// The diagnostic source of a category, `categories/<key>.toml`. R20-4: a
+/// control character in the key is printed escaped (`\t`), never raw.
 fn category_source_file(category: &CategoryConfig) -> String {
-    format!("categories/{}.toml", category.category.key)
+    format!(
+        "categories/{}.toml",
+        escape_controls(&category.category.key)
+    )
+}
+
+/// R20-4: `value` with each control character escaped (`\t`, `\n`,
+/// `\u{7f}`, ...) and everything else as it is, for a diagnostic that would
+/// otherwise print it raw.
+fn escape_controls(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| {
+            if ch.is_control() {
+                ch.escape_debug().to_string()
+            } else {
+                ch.to_string()
+            }
+        })
+        .collect()
 }
 
 /// `target_timezone` must name a zone in the IANA time zone database (the
