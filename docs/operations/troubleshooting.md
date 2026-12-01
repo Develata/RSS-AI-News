@@ -292,7 +292,7 @@ WHERE target_kind = 'article' AND target_id = ?;
       - 记录了路径、却没有候选的行（不是 legacy，也没有可核对的 blob）：`--found` 一律被拒绝。报告确实不在时 `--absent`；报告其实已在
         远端时不要 `--absent`（会释放已发布的文章），保留这条记录、写进 handoff；
       - legacy 记录（没有记录的写入）的报告在**另一个仓库或分支**（旧版当时配置的目标不同）：
-        `publish-audit --found <ID> --target <owner/repo:branch> --path <P> [--commit <SHA>]`。`--target` 只用于 legacy 行，必须与
+        `publish-audit --found <ID> --target '<owner/repo:branch>' --path '<P>' [--commit <SHA>]`。`--target` 只用于 legacy 行，必须与
         `--found`、`--path` 同用；用配置的 token 在该目的地的 HEAD（或给定提交，40 位小写十六进制）上只读核对，`P` 须是普通文件，
         回执记为该目的地的（`--target` 就是配置的目标时沿用本次调用固定的 HEAD）；
       - 报告不在：`publish-audit --absent <ID>`，记录转为 `failed` / `remote_write_absent`，文章回到选稿池；带标记的 `stored_local`

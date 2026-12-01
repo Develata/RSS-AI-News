@@ -181,7 +181,7 @@ docker run --rm --env-file .env \
    `--found <ID>` / `--absent <ID>`。确认只在所有写者停着时做（第 4 步），每条确认之前重新列一次、在新列表上判断；写者运行时取的
    列表只供观察（DR-R10-3；跨机器墙钟回拨的残留见第 8 步）。`--found` 要求该路径在固定的 HEAD 上是普通文件，有候选的记录还要求文件是候选或候选出现在
    该路径的历史中，且只确认记录的路径；已知落地提交 H 不在最近的历史里时用 `--found <ID> --commit <H>`；记录了路径却没有候选的行
-   `--found` 一律被拒绝；legacy 记录的报告在另一仓库或分支时用 `--found <ID> --target <owner/repo:branch> --path <P> [--commit <SHA>]`
+   `--found` 一律被拒绝；legacy 记录的报告在另一仓库或分支时用 `--found <ID> --target '<owner/repo:branch>' --path '<P>' [--commit <SHA>]`
    （`--target` 只用于 legacy 行，需 `--found` 与 `--path`）。`unknown` 证据项不是"不在"；"changed after its evidence was gathered"
    的拒绝要重新列出。限流等待中的 `publish` exit 1 不发送：之后对同一天再跑（同一个 active 键）才会发送那条记录，换了日期的运行
    不碰它，`--force` 记录连同一天的普通重跑也命中不了（DR-R10-4）。D 过去之后手工 `--category '<K>' publish --date <D>` 之前，先用这条记录的
