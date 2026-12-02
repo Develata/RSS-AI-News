@@ -111,12 +111,16 @@ pub(super) async fn candidate_at(
 /// at `path` is no candidate cannot pass the Trees check (a regular file's
 /// blob is its Contents blob), so only a Contents match is walked. Contents
 /// answers a symlink with its target's blob: the Trees check decides.
-/// R20-3: a category key as one shell word in a copyable
-/// `rss-ai-news --category … publish-audit` command (`shell_word`). Keys never
-/// hold a control character (config validation rejects them, T2); the escaped
-/// form is only the fallback.
-fn category_word(key: &str) -> String {
-    super::store_local::shell_word(key).unwrap_or_else(|| format!("{key:?}"))
+/// R21-3 (Z5): the copyable `publish-audit` listing of category `key`, with
+/// the key as `--category='<key>'` (`shell_word`): one word, which clap reads
+/// as the option's value even when the key begins with `-`. Keys never hold
+/// a control character (config validation rejects them, T2); for one that
+/// did, the listing of every category is given instead, never a value.
+fn audit_command(key: &str) -> String {
+    match super::store_local::shell_word(key) {
+        Some(word) => format!("rss-ai-news --category={word} publish-audit"),
+        None => "rss-ai-news publish-audit".to_string(),
+    }
 }
 
 async fn located_at(
@@ -339,9 +343,9 @@ impl PublishFlow {
                     OPERATOR_REQUIRED,
                     format!(
                         "no recorded write to check (recorded before this release); \
-                         confirm with `rss-ai-news --category {category_key} publish-audit` \
+                         confirm with `{audit}` \
                          and `publish-audit --found {id}` or `--absent {id}`{path_note}",
-                        category_key = category_word(scope.category_key),
+                        audit = audit_command(scope.category_key),
                         id = record.id
                     ),
                     None,
@@ -365,17 +369,17 @@ impl PublishFlow {
                 Some(count),
                 format!(
                     "{count} more legacy records hold articles and were not reported in this run; \
-                 list them with `rss-ai-news --category {} publish-audit`",
-                    category_word(scope.category_key)
+                 list them with `{}`",
+                    audit_command(scope.category_key)
                 ),
             ),
             Err(error) => (
                 None,
                 format!(
                     "more legacy records may hold articles (not counted: {}); list them with \
-                 `rss-ai-news --category {} publish-audit`",
+                 `{}`",
                     error.display_user(),
-                    category_word(scope.category_key)
+                    audit_command(scope.category_key)
                 ),
             ),
         };
@@ -522,9 +526,8 @@ impl PublishFlow {
                         OPERATOR_REQUIRED,
                         format!(
                             "no candidate at {path} at head {head}, {history}; confirm with \
-                             `rss-ai-news --category {category} publish-audit` and \
-                             `publish-audit --found {id}` or `--absent {id}`",
-                            category = category_word(&record.category_key),
+                             `{audit}` and `publish-audit --found {id}` or `--absent {id}`",
+                            audit = audit_command(&record.category_key),
                             id = record.id
                         ),
                         None,
@@ -618,5 +621,37 @@ impl PublishFlow {
                 })),
             )
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R21-3 (Z5, Z8): the whole `publish-audit` command, as `/bin/sh` reads
+    /// it, is three words, the second `--category=<key>` for a key with a
+    /// leading `-`, `'`, `$`, a space or non-ASCII; no value at all for a key
+    /// with a control character (which configuration rejects, T2).
+    #[test]
+    fn the_audit_command_reads_back_as_three_words() {
+        for key in ["ai", "-x'y", "L'équipe $5", "'123'"] {
+            let command = audit_command(key);
+            assert!(command.starts_with("rss-ai-news --category='"), "{command}");
+            #[cfg(unix)]
+            {
+                let printed = std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(format!("set -- {command}; printf '%s|' \"$#\" \"$@\""))
+                    .output()
+                    .unwrap();
+                assert!(printed.status.success(), "{command}");
+                assert_eq!(
+                    String::from_utf8(printed.stdout).unwrap(),
+                    format!("3|rss-ai-news|--category={key}|publish-audit|"),
+                    "{command}"
+                );
+            }
+        }
+        assert_eq!(audit_command("a\tb"), "rss-ai-news publish-audit");
     }
 }

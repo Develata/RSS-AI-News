@@ -80,11 +80,11 @@ impl PendingRenameLeft {
     }
 
     /// The command that regenerates the report, where that is the remedy
-    /// (`rebuild_command`: the path as one shell word, R20-3).
+    /// (`rebuild_command`: ID-only, R21-3).
     pub fn rebuild_hint(&self) -> Option<String> {
-        let local_path = self.local_path.as_deref()?;
+        self.local_path.as_ref()?;
         matches!(self.reason, RenameLeftReason::ReportMissing)
-            .then(|| rebuild_command(self.publish_record_id, local_path))
+            .then(|| rebuild_command(self.publish_record_id))
     }
 }
 
@@ -96,17 +96,12 @@ pub(super) fn shell_word(value: &str) -> Option<String> {
     (!value.chars().any(char::is_control)).then(|| format!("'{}'", value.replace('\'', "'\\''")))
 }
 
-/// R20-3: the command that regenerates publish record `id`'s report at
-/// `local_path`, or, for a path with a control character (registered before
-/// T2), the instruction to stop and hand off instead of a command.
-fn rebuild_command(id: i64, local_path: &str) -> String {
-    match shell_word(local_path) {
-        Some(path) => format!("rss-ai-news rebuild-report --publish-id {id} --output {path}"),
-        None => format!(
-            "no command: the report path of publish record {id} contains a control character \
-             (registered before such paths were rejected); stop and hand off"
-        ),
-    }
+/// R21-3 (W1): the command that regenerates publish record `id`'s report at
+/// the path it registered. It names no path, so nothing is copied from a
+/// display; `rebuild-report` refuses a registered path with a control
+/// character (registered before T2) and says to stop and hand off (R21-2).
+fn rebuild_command(id: i64) -> String {
+    format!("rss-ai-news rebuild-report --publish-id {id} --to-registered-path")
 }
 
 /// R10-3: what one maintenance pass did with the pending local renames.
@@ -474,20 +469,17 @@ impl PublishFlow {
                         "warn",
                         Some("publish_record"),
                         Some(publish_record_id),
-                        &match shell_word(local_path) {
-                            Some(_) => format!(
-                                "the report of publish record {publish_record_id} is not in place \
-                                 at {local_path} and its temp file is gone; regenerate it with \
-                                 `{}` (the pending rename is kept until the report is in place)",
-                                rebuild_command(publish_record_id, local_path)
-                            ),
-                            None => format!(
-                                "the report of publish record {publish_record_id} is not in place \
-                                 at {local_path:?} and its temp file is gone; {} (the pending \
-                                 rename is kept)",
-                                rebuild_command(publish_record_id, local_path)
-                            ),
-                        },
+                        &format!(
+                            "the report of publish record {publish_record_id} is not in place at \
+                             {} and its temp file is gone; regenerate it with `{}` (the pending \
+                             rename is kept until the report is in place)",
+                            // Escaped when it holds a control character (before T2).
+                            match shell_word(local_path) {
+                                Some(_) => local_path.to_string(),
+                                None => format!("{local_path:?}"),
+                            },
+                            rebuild_command(publish_record_id)
+                        ),
                         Some(json!({
                             "phase": "store_local",
                             "local_path": local_path,
@@ -969,29 +961,35 @@ mod tests {
         }
     }
 
-    /// R20-3: the `report_missing` hint is a command an operator copies, so
-    /// the path is one shell word: single-quoted, `'` written `'\''`. A path
-    /// with a space, `$`, a backquote, `\`, `'` or non-ASCII reaches
-    /// `rebuild-report` as itself.
+    /// R21-3 (W1): the `report_missing` hint is a command an operator
+    /// copies, so it names the record only, whatever its path holds (a space,
+    /// `$`, a backquote, `\`, `'`, `"`, non-ASCII, or a control character
+    /// registered before T2): `rebuild-report --to-registered-path` reads the
+    /// path from the record. No path, no hint.
     #[test]
-    fn the_rebuild_hint_quotes_the_path() {
-        assert_eq!(
-            missing("out/L'équipe/$5 `x` a\\b.md")
-                .rebuild_hint()
-                .as_deref(),
-            Some(
-                "rss-ai-news rebuild-report --publish-id 7 --output 'out/L'\\''équipe/$5 `x` a\\b.md'"
-            )
-        );
-        assert_eq!(
-            missing("out/ai/20261201.md").rebuild_hint().as_deref(),
-            Some("rss-ai-news rebuild-report --publish-id 7 --output 'out/ai/20261201.md'")
-        );
+    fn the_rebuild_hint_names_only_the_record() {
+        for path in [
+            "out/ai/20261201.md",
+            "out/L'équipe/$5 `x` \"q\" a\\b.md",
+            "out/ai\t/20261201.md",
+        ] {
+            assert_eq!(
+                missing(path).rebuild_hint().as_deref(),
+                Some("rss-ai-news rebuild-report --publish-id 7 --to-registered-path"),
+                "{path:?}"
+            );
+        }
+        let no_path = PendingRenameLeft {
+            local_path: None,
+            ..missing("out/ai/20261201.md")
+        };
+        assert_eq!(no_path.rebuild_hint(), None);
     }
 
     /// R20-3: `shell_word` gives one POSIX shell word for plain, space, `$5`,
-    /// backquote, backslash, `'` and non-ASCII values (checked by letting
-    /// `/bin/sh` print the word back), and nothing for a control character.
+    /// backquote, backslash, `'`, non-ASCII and empty values (checked by
+    /// letting `/bin/sh` count the words and print the first back; R21-3: one
+    /// word for the empty value too), and nothing for a control character.
     #[test]
     fn a_shell_word_is_read_back_as_itself() {
         let values = [
@@ -1012,28 +1010,20 @@ mod tests {
             {
                 let printed = std::process::Command::new("/bin/sh")
                     .arg("-c")
-                    .arg(format!("printf '%s' {word}"))
+                    .arg(format!("set -- {word}; printf '%s:%s' \"$#\" \"$1\""))
                     .output()
                     .unwrap();
                 assert!(printed.status.success(), "{word}");
-                assert_eq!(String::from_utf8(printed.stdout).unwrap(), value, "{word}");
+                assert_eq!(
+                    String::from_utf8(printed.stdout).unwrap(),
+                    format!("1:{value}"),
+                    "{word}"
+                );
             }
         }
         assert_eq!(shell_word("L'équipe").as_deref(), Some("'L'\\''équipe'"));
         for control in ["a\tb", "a\nb", "a\rb", "a\u{7f}b"] {
             assert_eq!(shell_word(control), None, "{control:?}");
         }
-    }
-
-    /// R20-3: a path registered before T2 with a control character gets no
-    /// command (no control character is printed raw): the hint says to stop
-    /// and hand off.
-    #[test]
-    fn the_rebuild_hint_gives_no_command_for_a_path_with_a_control_character() {
-        let hint = missing("out/ai\t/20261201.md").rebuild_hint().unwrap();
-
-        assert!(!hint.chars().any(char::is_control), "{hint:?}");
-        assert!(!hint.contains("rebuild-report --publish-id"), "{hint}");
-        assert!(hint.contains("stop and hand off"), "{hint}");
     }
 }

@@ -435,10 +435,14 @@ async fn upgraded_legacy_record_holds_its_articles_until_an_operator_confirms() 
     assert_eq!(events.len(), 1);
     let event: serde_json::Value = serde_json::from_str(&events[0]).unwrap();
     assert_eq!(event["outcome"], "operator_required");
-    assert!(
-        event["reason"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("publish-audit")),
+    // R21-3 (Z5, Z8): the whole reason, both commands as copied.
+    assert_eq!(
+        event["reason"],
+        format!(
+            "no recorded write to check (recorded before this release); confirm with \
+             `rss-ai-news --category='ai' publish-audit` and `publish-audit --found {old}` or \
+             `--absent {old}`"
+        ),
         "{event}"
     );
 }

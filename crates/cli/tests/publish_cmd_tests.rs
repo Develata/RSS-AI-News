@@ -4,10 +4,12 @@
 
 use std::{fs, path::Path};
 
+use clap::Parser;
+
 use rss_ai_news_cli::{
     args::{
         AiRunArgs, Cli, Command, LogFormat, OutputFormat, PublishArgs, PublishAuditArgs,
-        RebuildReportArgs, RunArgs,
+        PublishOneArgs, RebuildReportArgs, RunArgs,
     },
     commands::{
         ai_run,
@@ -77,10 +79,13 @@ async fn publish_store_local_failure_is_reported_as_failure() {
     pool.close().await;
 
     let mut cli = cli_for(temp.path(), "ai");
-    cli.command = Command::Publish(PublishArgs {
-        date: None,
-        local_only: true,
-        force: false,
+    cli.command = Command::Publish(PublishOneArgs {
+        shared: PublishArgs {
+            date: None,
+            local_only: true,
+            force: false,
+        },
+        from_record: None,
     });
     let summary = publish::run(&cli, publish_args(&cli))
         .await
@@ -328,10 +333,13 @@ async fn publish_force_creates_unique_non_active_render_versions_on_a_fresh_db()
     migrated_pool(&db_path).await.close().await;
 
     let mut cli = cli_for(temp.path(), "ai");
-    cli.command = Command::Publish(PublishArgs {
-        date: Some(REPORT_DATE.to_string()),
-        local_only: true,
-        force: true,
+    cli.command = Command::Publish(PublishOneArgs {
+        shared: PublishArgs {
+            date: Some(REPORT_DATE.to_string()),
+            local_only: true,
+            force: true,
+        },
+        from_record: None,
     });
     let first = publish::run(&cli, publish_args(&cli))
         .await
@@ -345,10 +353,13 @@ async fn publish_force_creates_unique_non_active_render_versions_on_a_fresh_db()
     );
     assert_ne!(first.publish_record_id, second.publish_record_id);
 
-    cli.command = Command::Publish(PublishArgs {
-        date: Some(REPORT_DATE.to_string()),
-        local_only: true,
-        force: false,
+    cli.command = Command::Publish(PublishOneArgs {
+        shared: PublishArgs {
+            date: Some(REPORT_DATE.to_string()),
+            local_only: true,
+            force: false,
+        },
+        from_record: None,
     });
     let normal = publish::run(&cli, publish_args(&cli))
         .await
@@ -389,10 +400,13 @@ async fn publish_default_date_uses_the_effective_timezone_and_rejects_unknown_zo
 
     let mut cli = cli_for(temp.path(), "ai");
     cli.timezone = Some("Mars/Olympus_Mons".to_string());
-    cli.command = Command::Publish(PublishArgs {
-        date: None,
-        local_only: true,
-        force: false,
+    cli.command = Command::Publish(PublishOneArgs {
+        shared: PublishArgs {
+            date: None,
+            local_only: true,
+            force: false,
+        },
+        from_record: None,
     });
     let error = publish::run(&cli, publish_args(&cli))
         .await
@@ -1081,7 +1095,7 @@ async fn a_same_day_plain_publish_completes_a_pending_local_rename() {
 
     // `publish-all` of the same date likewise.
     crash().await;
-    publish_all::run(&cli, publish_args(&cli))
+    publish_all::run(&cli, &publish_args(&cli).shared)
         .await
         .expect("publish-all runs");
     completed().await;
@@ -1154,6 +1168,7 @@ async fn a_missing_report_rebuilt_in_place_clears_its_pending_rename() {
         publish_id: Some(first.publish_record_id),
         date: None,
         output: Some(Path::new(&local_path).to_path_buf()),
+        to_registered_path: false,
     };
     rebuild.command = Command::RebuildReport(args.clone());
     rebuild_report::run(&rebuild, &args)
@@ -1537,6 +1552,321 @@ async fn publish_maintenance_lists_every_pending_rename() {
     );
 }
 
+/// R21-1 (W1, Y1): keys `123` and `'123'` (which sqlite3's interactive mode
+/// displays alike), one record each on the same date. `publish --from-record
+/// <the 123 record> --force` force-publishes `123` only: a new `123` record;
+/// the `'123'` record and its report directory untouched; the summary names
+/// what it used, escaped. Without `--force`, `--from-record <the '123'
+/// record>` is the plain same-day `publish` of `'123'`: that record again.
+#[tokio::test]
+async fn publish_from_record_publishes_the_records_own_category_and_date() {
+    let temp = TempDir::new().expect("temp dir");
+    let db_path = temp.path().join("rss.sqlite");
+    write_config(temp.path(), &db_path, &temp.path().join("output"));
+    set_category_key(temp.path(), "ai", "123");
+    set_category_key(temp.path(), "math", "'123'");
+    let pool = migrated_pool(&db_path).await;
+    seed_persisted_article(&pool, "123").await;
+    pool.close().await;
+    let plain = cli_for(temp.path(), "123");
+    let digits = publish::run(&plain, publish_args(&plain))
+        .await
+        .expect("publish 123");
+    let plain = cli_for(temp.path(), "'123'");
+    let quoted = publish::run(&plain, publish_args(&plain))
+        .await
+        .expect("publish '123'");
+    let quoted_before = records_of(&db_path, "'123'").await;
+    assert_eq!(quoted_before.len(), 1);
+
+    let cli = from_record_cli(temp.path(), digits.publish_record_id, true);
+    let forced = publish::run(&cli, publish_args(&cli))
+        .await
+        .expect("--from-record runs");
+
+    assert_eq!(
+        (
+            forced.category.as_str(),
+            forced.date.as_str(),
+            forced.forced
+        ),
+        ("123", REPORT_DATE, true)
+    );
+    assert_eq!(forced.from_record, Some(digits.publish_record_id));
+    assert_ne!(forced.publish_record_id, digits.publish_record_id);
+    assert_eq!(
+        records_of(&db_path, "123").await.len(),
+        2,
+        "one forced record"
+    );
+    assert_eq!(records_of(&db_path, "'123'").await, quoted_before);
+    assert!(!temp.path().join("output").join("'123'").exists());
+    let mut pretty = Vec::new();
+    forced.render_pretty(&mut pretty).unwrap();
+    let pretty = String::from_utf8(pretty).unwrap();
+    assert!(
+        pretty.contains(&format!(
+            "  Record:   from publish record {}: category \"123\", date \"{REPORT_DATE}\"\n",
+            digits.publish_record_id
+        )),
+        "{pretty}"
+    );
+    let json = serde_json::to_value(&forced).unwrap();
+    assert_eq!(
+        (&json["category"], &json["from_record"]),
+        (&json!("123"), &json!(digits.publish_record_id))
+    );
+
+    let cli = from_record_cli(temp.path(), quoted.publish_record_id, false);
+    let again = publish::run(&cli, publish_args(&cli))
+        .await
+        .expect("--from-record runs");
+
+    assert_eq!(
+        (again.category.as_str(), again.publish_record_id),
+        ("'123'", quoted.publish_record_id)
+    );
+    assert_eq!(records_of(&db_path, "123").await.len(), 2);
+    assert_eq!(records_of(&db_path, "'123'").await.len(), 1);
+    let mut pretty = Vec::new();
+    again.render_pretty(&mut pretty).unwrap();
+    assert!(
+        String::from_utf8(pretty)
+            .unwrap()
+            .contains("category \"'123'\""),
+        "escaped"
+    );
+}
+
+/// R21-1: `--from-record --force` of an unknown record, of one whose
+/// category the configuration does not hold, or of one whose date is not
+/// `YYYY-MM-DD` is refused (exit 1) before the maintenance and the `--force`
+/// trace: no record, rule version or event is added and the report is
+/// unchanged. One category is configured, so falling back to the only one
+/// would show; the unconfigured keys are `math` and `ai` followed by a NUL
+/// (an old database can hold it, a display truncates it to `ai`), shown
+/// escaped, as is the bad date (with a newline).
+#[tokio::test]
+async fn publish_from_record_refuses_an_unknown_record_or_an_unconfigured_category() {
+    let temp = TempDir::new().expect("temp dir");
+    let db_path = temp.path().join("rss.sqlite");
+    write_config(temp.path(), &db_path, &temp.path().join("output"));
+    fs::remove_file(temp.path().join("categories").join("math.toml")).unwrap();
+    let pool = migrated_pool(&db_path).await;
+    seed_persisted_article(&pool, "ai").await;
+    pool.close().await;
+    let cli = cli_for(temp.path(), "ai");
+    let first = publish::run(&cli, publish_args(&cli))
+        .await
+        .expect("publish runs");
+    let local_path = first.local_path.clone().expect("local path");
+    let report = fs::read(&local_path).unwrap();
+    let math = insert_record_like(&db_path, first.publish_record_id, "math", None).await;
+    let nul = insert_record_like(&db_path, first.publish_record_id, "ai\u{0}", None).await;
+    let bad_date = insert_record_like(
+        &db_path,
+        first.publish_record_id,
+        "ai",
+        Some("2026-05-18\n"),
+    )
+    .await;
+    let counts = table_counts(&db_path).await;
+    let unknown = nul + 1000;
+
+    for (id, kind, message) in [
+        (
+            unknown,
+            "publish_record_not_found",
+            format!("publish record not found: id:{unknown}"),
+        ),
+        (
+            math,
+            "runtime",
+            format!(
+                "config: publish record {math} has category \"math\", which the loaded \
+                 configuration does not hold; nothing was published (stop and hand off)"
+            ),
+        ),
+        (
+            nul,
+            "runtime",
+            format!(
+                "config: publish record {nul} has category \"ai\\0\", which the loaded \
+                 configuration does not hold; nothing was published (stop and hand off)"
+            ),
+        ),
+        (
+            bad_date,
+            "runtime",
+            "config: invalid date \"2026-05-18\\n\"; expected YYYY-MM-DD".to_string(),
+        ),
+    ] {
+        let cli = from_record_cli(temp.path(), id, true);
+        let error = publish::run(&cli, publish_args(&cli))
+            .await
+            .expect_err("refused");
+
+        assert_eq!(
+            (error.error_kind(), error.exit_code()),
+            (kind, ExitCode::RuntimeError),
+            "{error}"
+        );
+        assert_eq!(error.display_user(), message);
+        assert_eq!(table_counts(&db_path).await, counts, "{message}");
+    }
+    assert_eq!(fs::read(&local_path).unwrap(), report);
+}
+
+/// R21-1: a refused `--from-record` runs no maintenance: a crash left a
+/// committed report in its temp file and an old report at P, the commit
+/// older than a lease, which any publish's maintenance would rename into
+/// place. `--from-record <unknown> --force` is refused and leaves both, and
+/// the mark, as they were.
+#[tokio::test]
+async fn publish_from_record_refused_runs_no_maintenance() {
+    let crashed = crashed_rename(true).await;
+    let cli = from_record_cli(
+        &crashed.cli.config_dir,
+        crashed.publish_record_id + 1000,
+        true,
+    );
+
+    let error = publish::run(&cli, publish_args(&cli))
+        .await
+        .expect_err("refused");
+
+    assert_eq!(error.error_kind(), "publish_record_not_found", "{error}");
+    assert_eq!(fs::read(&crashed.local_path).unwrap(), b"old report");
+    assert_eq!(fs::read(&crashed.temp_file).unwrap(), crashed.committed);
+    assert!(
+        pending_rename_of(&crashed.db_path, crashed.publish_record_id)
+            .await
+            .is_some(),
+        "mark kept"
+    );
+}
+
+/// R21-1: `--from-record` with `--category` or `--date` is refused (exit 2)
+/// before the configuration is loaded (there is none here). clap refuses
+/// `--date` too; the top-level `--category` only the command sees.
+#[tokio::test]
+async fn publish_from_record_refuses_a_given_category_or_date() {
+    let temp = TempDir::new().expect("temp dir");
+    let absent = temp.path().join("absent");
+    let mut with_category = from_record_cli(&absent, 1, true);
+    with_category.category = Some("ai".to_string());
+    let mut with_date = from_record_cli(&absent, 1, true);
+    if let Command::Publish(args) = &mut with_date.command {
+        args.shared.date = Some(REPORT_DATE.to_string());
+    }
+
+    for (cli, flag) in [(with_category, "--category"), (with_date, "--date")] {
+        let error = publish::run(&cli, publish_args(&cli))
+            .await
+            .expect_err("refused");
+
+        assert_eq!(
+            (error.error_kind(), error.exit_code()),
+            ("publish_from_record_conflict", ExitCode::UserError)
+        );
+        assert_eq!(
+            error.display_user(),
+            format!(
+                "publish --from-record takes the category and the date from the record; \
+                 remove {flag}; nothing was run"
+            )
+        );
+    }
+    assert!(!absent.exists());
+}
+
+/// R21-2 (W1, Y3): `rebuild-report --publish-id <ID> --to-registered-path`
+/// writes the report at exactly the path the record registered, read from
+/// the record: one holding `"`, `'`, `$`, `\`, spaces and `é` gets the
+/// committed bytes through the atomic replace (the old file there is
+/// replaced), and nothing else appears in its directory.
+#[cfg(unix)]
+#[tokio::test]
+async fn rebuild_report_to_the_registered_path_writes_exactly_there() {
+    let case = rebuildable().await;
+    let dir = case.temp.path().join("registered");
+    fs::create_dir(&dir).unwrap();
+    let registered = dir.join("r \"d\" 'q' $HOME \\b é.md");
+    fs::write(&registered, b"old bytes").unwrap();
+    set_local_path(&case, Some(registered.to_str().unwrap())).await;
+    let (cli, args) = registered_cli(&case);
+
+    let summary = rebuild_report::run(&cli, &args)
+        .await
+        .expect("rebuild-report runs");
+
+    assert_eq!(fs::read(&registered).unwrap(), case.committed);
+    assert_eq!(summary.output_path.as_deref(), registered.to_str());
+    assert_eq!(summary.markdown, None);
+    let names: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, vec![registered.file_name().unwrap().to_os_string()]);
+}
+
+/// R21-2: `--to-registered-path` for a record that registered no path (or an
+/// empty one), or a path with a control character (registered before T2), is
+/// refused (exit 1,
+/// stop and hand off, the path escaped) and writes nothing; a symbolic link
+/// at the registered path is refused as for `--output`, its target
+/// unchanged.
+#[cfg(unix)]
+#[tokio::test]
+async fn rebuild_report_to_the_registered_path_refuses_what_it_cannot_write() {
+    let case = rebuildable().await;
+    let id = case.publish_record_id;
+    let tab = case.temp.path().join("a\tb.md");
+    let tab_shown = format!("{:?}", tab.to_str().unwrap());
+
+    let no_path = format!(
+        "rebuild-report --to-registered-path: publish record {id} has no registered report \
+         path; nothing was written (stop and hand off)"
+    );
+    for (local_path, message) in [
+        (None, no_path.clone()),
+        (Some(""), no_path.clone()),
+        (
+            Some(tab.to_str().unwrap()),
+            format!(
+                "rebuild-report --to-registered-path: the registered report path of publish \
+                 record {id}, {tab_shown}, contains a control character (registered before \
+                 such paths were rejected); nothing was written (stop and hand off)"
+            ),
+        ),
+    ] {
+        set_local_path(&case, local_path).await;
+        let (cli, args) = registered_cli(&case);
+
+        let error = rebuild_report::run(&cli, &args).await.expect_err("refused");
+
+        assert_eq!(
+            (error.error_kind(), error.exit_code()),
+            ("rebuild_registered_path_unusable", ExitCode::RuntimeError)
+        );
+        assert_eq!(error.display_user(), message);
+        assert!(!tab.exists());
+    }
+
+    let q = case.temp.path().join("q.md");
+    fs::write(&q, b"q stays").unwrap();
+    let p = case.temp.path().join("p.md");
+    std::os::unix::fs::symlink(&q, &p).unwrap();
+    set_local_path(&case, Some(p.to_str().unwrap())).await;
+    let (cli, args) = registered_cli(&case);
+
+    let error = rebuild_report::run(&cli, &args).await.expect_err("refused");
+
+    assert_eq!(error.error_kind(), "rebuild_output_not_a_regular_file");
+    assert_eq!(fs::read(&q).unwrap(), b"q stays");
+    assert!(fs::symlink_metadata(&p).unwrap().file_type().is_symlink());
+}
+
 /// R11-5: a published local record, and the `rebuild-report --publish-id
 /// <id> --output <path>` invocation for it.
 struct Rebuildable {
@@ -1564,11 +1894,125 @@ async fn rebuildable() -> Rebuildable {
     }
 }
 
+/// R21-1: `publish --from-record <id>` (local only), as parsed: no
+/// `--category`, no `--date`.
+fn from_record_cli(config_dir: &Path, id: i64, force: bool) -> Cli {
+    let mut argv = vec!["rss-ai-news".to_string(), "--config-dir".to_string()];
+    argv.push(config_dir.to_string_lossy().into_owned());
+    argv.extend(["publish", "--local-only", "--from-record"].map(String::from));
+    argv.push(id.to_string());
+    if force {
+        argv.push("--force".to_string());
+    }
+    let mut cli = Cli::try_parse_from(argv).expect("parse");
+    cli.output_format = OutputFormat::Json;
+    cli
+}
+
+/// R21-1: the category key in `categories/<file>.toml` (the file name stays).
+fn set_category_key(root: &Path, file: &str, key: &str) {
+    let path = root.join("categories").join(format!("{file}.toml"));
+    let toml = fs::read_to_string(&path).unwrap();
+    let old = format!("key = \"{file}\"\n");
+    assert_eq!(toml.matches(&old).count(), 1, "{toml}");
+    fs::write(&path, toml.replace(&old, &format!("key = \"{key}\"\n"))).unwrap();
+}
+
+/// R21-1: the publish records of `category`, as (id, state, render version,
+/// updated at).
+async fn records_of(db_path: &Path, category: &str) -> Vec<(i64, String, i64, String)> {
+    let pool = build_sqlite_pool(db_path, 1, 5_000).await.expect("pool");
+    let rows = sqlx::query_as(
+        "SELECT id, state, render_version, CAST(updated_at AS TEXT) FROM publish_records \
+         WHERE category_key = ? ORDER BY id",
+    )
+    .bind(category)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    rows
+}
+
+/// R21-1: a pending record of `category` on the rule versions and (unless
+/// `report_date` is given) the date of record `like`.
+async fn insert_record_like(
+    db_path: &Path,
+    like: i64,
+    category: &str,
+    report_date: Option<&str>,
+) -> i64 {
+    let pool = build_sqlite_pool(db_path, 1, 5_000).await.expect("pool");
+    let id = sqlx::query_scalar(
+        "INSERT INTO publish_records (idempotency_key, category_key, report_date, \
+         target_timezone, render_version, selection_policy_version, state) \
+         SELECT ?, ?, COALESCE(?, report_date), target_timezone, render_version, \
+         selection_policy_version, 'pending' FROM publish_records WHERE id = ? RETURNING id",
+    )
+    .bind(format!("like-{like}-{category}-{report_date:?}"))
+    .bind(category)
+    .bind(report_date)
+    .bind(like)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    id
+}
+
+/// R21-1: the rows of `publish_records`, `rule_versions` and `run_events`.
+async fn table_counts(db_path: &Path) -> (i64, i64, i64) {
+    let pool = build_sqlite_pool(db_path, 1, 5_000).await.expect("pool");
+    let counts = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM publish_records), (SELECT COUNT(*) FROM rule_versions), \
+         (SELECT COUNT(*) FROM run_events)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    counts
+}
+
+/// R21-2: the registered report path of the rebuildable record.
+async fn set_local_path(case: &Rebuildable, local_path: Option<&str>) {
+    let pool = build_sqlite_pool(&case.temp.path().join("rss.sqlite"), 1, 5_000)
+        .await
+        .expect("pool");
+    sqlx::query("UPDATE publish_records SET local_path = ? WHERE id = ?")
+        .bind(local_path)
+        .bind(case.publish_record_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+}
+
+/// R21-2: `rebuild-report --publish-id <id> --to-registered-path`, as parsed.
+fn registered_cli(case: &Rebuildable) -> (Cli, RebuildReportArgs) {
+    let id = case.publish_record_id.to_string();
+    let mut cli = Cli::try_parse_from([
+        "rss-ai-news",
+        "rebuild-report",
+        "--publish-id",
+        &id,
+        "--to-registered-path",
+    ])
+    .expect("parse");
+    cli.config_dir = case.temp.path().to_path_buf();
+    cli.output_format = OutputFormat::Json;
+    let Command::RebuildReport(args) = cli.command.clone() else {
+        unreachable!()
+    };
+    (cli, args)
+}
+
 fn rebuild_cli(case: &Rebuildable, output: &Path) -> (Cli, RebuildReportArgs) {
     let args = RebuildReportArgs {
         publish_id: Some(case.publish_record_id),
         date: None,
         output: Some(output.to_path_buf()),
+        to_registered_path: false,
     };
     let mut cli = cli_for(case.temp.path(), "ai");
     cli.command = Command::RebuildReport(args.clone());
@@ -1802,15 +2246,12 @@ async fn publish_maintenance_exits_1_while_a_report_is_not_in_place() {
         Some(crashed.local_path.as_str())
     );
     assert_eq!(left.reason, "report_missing");
+    let hint = left.hint.clone().expect("hint");
     assert_eq!(
-        left.hint.as_deref(),
-        Some(
-            format!(
-                "rss-ai-news rebuild-report --publish-id {} --output '{}'",
-                crashed.publish_record_id,
-                crashed.local_path.replace('\'', "'\\''")
-            )
-            .as_str()
+        hint,
+        format!(
+            "rss-ai-news rebuild-report --publish-id {} --to-registered-path",
+            crashed.publish_record_id
         )
     );
     let mut pretty = Vec::new();
@@ -1829,6 +2270,27 @@ async fn publish_maintenance_exits_1_while_a_report_is_not_in_place() {
             .await
             .is_some(),
         "mark kept"
+    );
+
+    // R21-3 (W1, Y3): the hint, run word for word as printed (nothing to
+    // unquote), writes the committed report at P; the next pass clears the
+    // mark.
+    let mut rebuild = Cli::try_parse_from(hint.split_whitespace()).expect("the hint parses");
+    rebuild.config_dir = crashed.cli.config_dir.clone();
+    let Command::RebuildReport(args) = rebuild.command.clone() else {
+        panic!("{hint}")
+    };
+    rebuild_report::run(&rebuild, &args)
+        .await
+        .expect("the hint runs");
+    assert_eq!(fs::read(&crashed.local_path).unwrap(), crashed.committed);
+    let summary = publish_maintenance::run(&crashed.cli)
+        .await
+        .expect("publish-maintenance runs");
+    assert_eq!(summary.exit_code(), ExitCode::Success, "{summary:?}");
+    assert_eq!(
+        pending_rename_of(&crashed.db_path, crashed.publish_record_id).await,
+        None
     );
 }
 
@@ -1953,10 +2415,13 @@ async fn audit_absent_then_forced_publish_puts_the_released_article_in_the_new_r
     );
 
     let mut force_cli = cli_for(temp.path(), "ai");
-    force_cli.command = Command::Publish(PublishArgs {
-        date: Some(REPORT_DATE.to_string()),
-        local_only: true,
-        force: true,
+    force_cli.command = Command::Publish(PublishOneArgs {
+        shared: PublishArgs {
+            date: Some(REPORT_DATE.to_string()),
+            local_only: true,
+            force: true,
+        },
+        from_record: None,
     });
     let forced = publish::run(&force_cli, publish_args(&force_cli))
         .await
@@ -2035,15 +2500,18 @@ fn cli_for(config_dir: &Path, category: &str) -> Cli {
         dry_run: false,
         category: Some(category.to_string()),
         timezone: None,
-        command: Command::Publish(PublishArgs {
-            date: Some(REPORT_DATE.to_string()),
-            local_only: true,
-            force: false,
+        command: Command::Publish(PublishOneArgs {
+            shared: PublishArgs {
+                date: Some(REPORT_DATE.to_string()),
+                local_only: true,
+                force: false,
+            },
+            from_record: None,
         }),
     }
 }
 
-fn publish_args(cli: &Cli) -> &PublishArgs {
+fn publish_args(cli: &Cli) -> &PublishOneArgs {
     match &cli.command {
         Command::Publish(args) => args,
         _ => panic!("expected publish command"),

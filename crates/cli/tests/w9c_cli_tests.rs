@@ -464,6 +464,7 @@ fn publish_summary() -> PublishCommandSummary {
             verdict: StageVerdict::Ok,
         }],
         forced: false,
+        from_record: None,
     }
 }
 

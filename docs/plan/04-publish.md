@@ -106,6 +106,12 @@ SQLite 由此持有写锁、串行化并发 freeze）；② PG 按 id 顺序 `SE
 同一秒内重复 force 也互不复用），状态恒为 `pending`（ADR 0004 的 partial unique 之外），因此产生新的
 render_version / 新记录，且**不会**成为 active——新库上首次 force 之后，普通发布仍使用 `default` render 规则。
 
+`publish --from-record <ID>`（2026-12-02 R21-1，W1：分类键与日期从不从显示复制进命令）从发布记录 `<ID>` 取分类与报告日期，
+等同 `--category <其键> publish --date <其日期>`（`--force`、`--local-only` 照常）；用哪条记录、是否新建，与那条等价命令相同（不是
+定向续跑：不带 `--force` 时是 active render 版本的那一条）。键与加载的配置逐字节比较、不退到唯一的分类；记录不存在、配置里没有该键
+（错误里键以转义形式出现，消息让运维停下交接）或日期不是 `YYYY-MM-DD` 时，在 maintenance 与 `--force` 的 trace 之前拒绝（exit 1）；
+同时给 `--category` 或 `--date` 在读配置之前拒绝（exit 2）。`publish-all` 没有这个 flag。消息原文见 cli-reference 与 ADR 0012 的 R21。
+
 非 force 时，publish / publish-all 用的 render 与 selection_policy 版本必须是该 kind 当前 **active** 的行（无任何行时登记
 `default` 为 active）。若 `default` 行已 `superseded` 且没有 active 行，引导在建任何记录之前报错（`RuntimeError::Config`），
 不再按 tag 回读并盖上一个已 superseded 的版本（R1-P-S6；否则按日期 rebuild-report 随后会失败）。
@@ -291,11 +297,12 @@ SQLite 按 `julianday` 的整毫秒量化计算并只存整毫秒，R10-1），�
 的提交顺序就是 `local_stored_at` 的顺序。提交之后改名或目录 fsync 失败或崩溃：保留待改名标记；之后每次运行的 maintenance（每个阶段
 入口，以及 `publish` / `publish-all` 在 init 与终态短路之前，R9 Q6）在提交一个发布 lease 之后把临时文件改名就位；若已有更晚提交的记录
 登记了同一路径则丢弃临时文件；临时文件已不在时，目标文件的 git blob id 等于临时文件名里的 id 才清标记，否则保留标记并报告
-`publish_local_file_missing`（`rebuild-report --publish-id <id> --output <P>` 重建，R9 Q5）；P 不是普通文件（FIFO、设备、socket）同样
+`publish_local_file_missing`（`rebuild-report --publish-id <id> --to-registered-path` 重建，R9 Q5；R21-2 之前为 `--output <P>`）；P 不是普通文件（FIFO、设备、socket）同样
 保留标记、报告 `publish_local_file_missing`，以非阻塞方式打开、从不等待（R10-2）；查看临时文件的错误除"不存在"外都保留标记（R10-2）。
 `rss-ai-news publish-maintenance` 只运行这套 maintenance，之后仍有待改名记录（不论多久之前提交，不加其它过滤，R11-4）即 exit 1
 并逐条列出（R10-3）。改名与临时文件已不在的核对之前，`local_path` 现在解析到的目录必须就是暂存时的目录（规范形式比较），否则保留
-标记、列为 `failed`（R11-1：途中的链接被改指向）。`rebuild-report --output <P>` 原子写入，P 不是普通文件即拒绝、从不打开（R11-5）。每次至多 500 条、单条失败不中断，其余以
+标记、列为 `failed`（R11-1：途中的链接被改指向）。`rebuild-report --output <P>` 与 `--to-registered-path`（写登记的 P）原子写入，P 不是
+普通文件即拒绝、从不打开（R11-5）。每次至多 500 条、单条失败不中断，其余以
 `publish_local_rename_pending` 事件计数（R9 Q8）。存在持有者 → 丢弃临时
 文件、不改名，记录以 `local_path_conflict` 终态 `failed`，`last_error` 写明路径、两个分类与持有记录的 id，并建议在路径模板中加入
 `{category_key}`。同一分类覆盖自己的文件，不在此列。
@@ -475,8 +482,14 @@ freeze 的选稿按调用方的 `category_key` 进行，因此（R1-P-S15）无 
 
 ```bash
 rss-ai-news rebuild-report --publish-id <id> [--output <PATH>]
+rss-ai-news rebuild-report --publish-id <id> --to-registered-path
 rss-ai-news --category <KEY> rebuild-report --date <YYYY-MM-DD> [--output <PATH>]
 ```
+
+`--to-registered-path`（2026-12-02 R21-2，W1）写到记录登记的 `local_path`（从数据库读出，路径不经人手），与 `--output` 同一套原子
+替换与拒绝；记录没有登记路径或路径含控制字符（T2 之前登记的）时在渲染之前拒绝、什么都不写，消息让运维停下交接。需要
+`--publish-id`，与 `--output`、`--date` 冲突，不接受 `--dry-run`。`publish-maintenance` 的 `report_missing` hint 与
+`publish_local_file_missing` 事件给的就是这条只含记录 id 的命令（R21-3）。
 
 读 `publish_records` + `publish_items` 冷列，重新走 `render_markdown` + `frontmatter_builder`；
 `--output` 写文件，省略时 pretty 模式 stdout 为同样的 Markdown 字节（不补末尾换行；JSON 模式放入
@@ -519,7 +532,7 @@ Markdown **byte-equal**；跨渲染器版本（例如 YAML 引号规则调整）
 | 目标给不出该报告的 blob（`remote_blob` 为 `None`） | `PublishError::InvalidPath`（R7 N5） | 任何发送之前 `failed`（候选非空时为 failed-unknown）；批量中只该成员失败 |
 | 错误状态已到、响应体挂起 | 按状态分类，诊断 `response body unreadable (timeout)`（R7 S-a） | 与同状态码的完整响应相同；读取时限 min(5 s, 阶段 deadline − 250 ms)；422 不当作 non-fast-forward |
 | 本地路径已被另一分类的记录占用（已提交该路径，不同日期渲染到同一文件） | 结果 `local_path_conflict`（B2 / R8 D2） | 临时文件丢弃、目标文件不动；`failed`（终态）；在路径模板中加入 `{category_key}` 后以新 render 版本重发 |
-| 本地提交之后、改名之前崩溃，或改名 / 目录 fsync 失败 | 事件 `publish_local_rename_pending`（R8 D2，R9 Q5） | 记录已推进、文章已晋升、待改名标记保留；下一次运行（含当天重跑的 `publish` / `publish-all`，R9 Q6）的 maintenance 在提交一个发布 lease 之后改名就位（已被更晚提交的记录登记同一路径则丢弃，R9 Q7）；临时文件不在、目标不是提交的内容 → 保留标记、`publish_local_file_missing`，`rebuild-report --publish-id <id> --output <P>`（R9 Q5） |
+| 本地提交之后、改名之前崩溃，或改名 / 目录 fsync 失败 | 事件 `publish_local_rename_pending`（R8 D2，R9 Q5） | 记录已推进、文章已晋升、待改名标记保留；下一次运行（含当天重跑的 `publish` / `publish-all`，R9 Q6）的 maintenance 在提交一个发布 lease 之后改名就位（已被更晚提交的记录登记同一路径则丢弃，R9 Q7）；临时文件不在、目标不是提交的内容 → 保留标记、`publish_local_file_missing`，`rebuild-report --publish-id <id> --to-registered-path`（R9 Q5；R21-2） |
 | 已拿到回执（远端已有报告），终态推进返回存储错误（可重试与否） | `StorageError`（R5-1；结果 `error_kind = remote_write_unverified`，事件 `cause_kind` 为存储错误） | 保持 `stored_local`、**退还**本次 claim、写 `remote_write_unverified`、文章归属保留；下一次 claim 的恢复比对命中即记回执、不写 |
 | 2xx 但超过 16 MiB / 缺必需字段 | `ResponseTooLarge` / `GitHubApiError { status: 502 }` | 前者 `failed`；后者按 5xx 计预算 |
 | 目标漂移：record 的 `remote_target`（init 时写入的 `owner/repo:branch`）≠ 当前配置目标 | `PublishError::RemoteTargetMismatch`（`PublishRemoteStatus::TargetMismatch { stored, current }`） | 发请求前拦截，不重试，state='failed'，`last_error` 含两个目标；恢复配置或 `--force` 由运维决定 |

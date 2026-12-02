@@ -758,6 +758,62 @@ async fn a_missing_temp_file_clears_the_mark_only_when_the_report_is_in_place() 
     );
 }
 
+/// R21-3: a pending rename whose registered P holds a control character
+/// (registered before T2) and whose temp file is gone. The
+/// `publish_local_file_missing` message shows P escaped (no raw control
+/// character) and its command names only the record (`rebuild-report
+/// --to-registered-path` refuses such a P itself, R21-2); the mark stays.
+#[tokio::test]
+async fn a_missing_report_with_a_control_character_in_its_path_is_shown_escaped() {
+    let (_dir, pool) = make_test_pool().await;
+    let rendered_at = fixed_time();
+    let output_dir = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(output_dir.path()).unwrap();
+    let id = seed_rendered_publish_record(&pool, None, rendered_at).await;
+    let dest = dir.join("a\tb.md");
+    let temp = dir.join(format!(
+        ".rss-ai-news.{}.0.0.0.tmp",
+        rss_ai_news_publish::git_blob_sha(b"report")
+    ));
+    sqlx::query(
+        "UPDATE publish_records SET state = 'published_local', local_path = ?, \
+         local_pending_rename = ?, local_stored_at = ? WHERE id = ?",
+    )
+    .bind(dest.to_string_lossy().into_owned())
+    .bind(temp.to_string_lossy().into_owned())
+    .bind(OffsetDateTime::now_utc() - time::Duration::hours(1))
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let flow = short_lease_flow(
+        pool.clone(),
+        Arc::new(LocalFsTarget::new(output_dir.path().to_path_buf())),
+    );
+
+    flow.store_local(store_opts(rendered_at)).await;
+
+    let message: String = sqlx::query_scalar(
+        "SELECT message FROM run_events WHERE event_kind = 'publish_local_file_missing' \
+         AND target_id = ?",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        message,
+        format!(
+            "the report of publish record {id} is not in place at {:?} and its temp file is \
+             gone; regenerate it with `rss-ai-news rebuild-report --publish-id {id} \
+             --to-registered-path` (the pending rename is kept until the report is in place)",
+            dest.to_str().unwrap()
+        )
+    );
+    assert!(!message.chars().any(char::is_control), "{message:?}");
+    assert!(pending_rename(&pool, id).await.is_some(), "mark kept");
+}
+
 /// R9 Q8: twenty pending renames that fail every time do not starve the
 /// twenty-first: one maintenance pass reaches it.
 #[tokio::test]

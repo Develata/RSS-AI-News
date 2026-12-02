@@ -119,6 +119,18 @@ pub enum CliError {
     /// not a regular file; nothing was written, the path was never opened.
     #[error("rebuild-report --output {path}: a {kind}, not a regular file")]
     RebuildOutputNotARegularFile { path: String, kind: &'static str },
+    /// R21-1: `publish --from-record` with `--category` or `--date`, which
+    /// the record supplies. Refused before the configuration is loaded.
+    #[error(
+        "publish --from-record takes the category and the date from the record; remove {flag}; nothing was run"
+    )]
+    PublishFromRecordConflict { flag: &'static str },
+    /// R21-2: `rebuild-report --to-registered-path` for a record whose
+    /// registered report path cannot be written; nothing was written.
+    #[error(
+        "rebuild-report --to-registered-path: {reason}; nothing was written (stop and hand off)"
+    )]
+    RebuildRegisteredPathUnusable { reason: String },
 }
 
 impl CliError {
@@ -147,6 +159,8 @@ impl CliError {
             Self::PublishRecordNotFound { .. } => "publish_record_not_found",
             Self::PublishConflict { .. } => "publish_conflict",
             Self::RebuildOutputNotARegularFile { .. } => "rebuild_output_not_a_regular_file",
+            Self::PublishFromRecordConflict { .. } => "publish_from_record_conflict",
+            Self::RebuildRegisteredPathUnusable { .. } => "rebuild_registered_path_unusable",
         }
     }
 
@@ -162,6 +176,7 @@ impl CliError {
             | Self::BackfillFlagRequiresTarget { .. }
             | Self::ReindexAbortInvalidJobId { .. }
             | Self::RecentEntriesCategoryRequired
+            | Self::PublishFromRecordConflict { .. }
             | Self::DryRunUnsupported { .. } => ExitCode::UserError,
             Self::Runtime(_)
             | Self::Io(_)
@@ -175,7 +190,8 @@ impl CliError {
             | Self::ReplayArtifactNotFound { .. }
             | Self::PublishRecordNotFound { .. }
             | Self::PublishConflict { .. }
-            | Self::RebuildOutputNotARegularFile { .. } => ExitCode::RuntimeError,
+            | Self::RebuildOutputNotARegularFile { .. }
+            | Self::RebuildRegisteredPathUnusable { .. } => ExitCode::RuntimeError,
         }
     }
 
@@ -236,6 +252,9 @@ impl CliError {
                  written and it was not opened (inspect it; replace or remove it only deliberately, \
                  then run again)"
             ),
+            Self::PublishFromRecordConflict { .. } | Self::RebuildRegisteredPathUnusable { .. } => {
+                self.to_string()
+            }
         };
         let header_safe = redact_authorization_header(&message);
         match redact_url_userinfo(&header_safe) {
@@ -262,7 +281,10 @@ impl CliError {
             | Self::RecentEntriesMigrationPending { .. }
             | Self::RecentEntriesMigrationDrift { .. } => "recent-entries",
             Self::ReplayArtifactNotFound { .. } => "replay",
-            Self::PublishRecordNotFound { .. } | Self::PublishConflict { .. } => "publish",
+            Self::PublishRecordNotFound { .. }
+            | Self::PublishConflict { .. }
+            | Self::PublishFromRecordConflict { .. } => "publish",
+            Self::RebuildRegisteredPathUnusable { .. } => "rebuild-report",
             _ => "unknown",
         }
     }
