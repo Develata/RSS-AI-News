@@ -1717,6 +1717,35 @@ async fn publish_from_record_refuses_an_unknown_record_or_an_unconfigured_catego
     assert_eq!(fs::read(&local_path).unwrap(), report);
 }
 
+/// R21-1: a refused `--from-record` runs no maintenance: a crash left a
+/// committed report in its temp file and an old report at P, the commit
+/// older than a lease, which any publish's maintenance would rename into
+/// place. `--from-record <unknown> --force` is refused and leaves both, and
+/// the mark, as they were.
+#[tokio::test]
+async fn publish_from_record_refused_runs_no_maintenance() {
+    let crashed = crashed_rename(true).await;
+    let cli = from_record_cli(
+        &crashed.cli.config_dir,
+        crashed.publish_record_id + 1000,
+        true,
+    );
+
+    let error = publish::run(&cli, publish_args(&cli))
+        .await
+        .expect_err("refused");
+
+    assert_eq!(error.error_kind(), "publish_record_not_found", "{error}");
+    assert_eq!(fs::read(&crashed.local_path).unwrap(), b"old report");
+    assert_eq!(fs::read(&crashed.temp_file).unwrap(), crashed.committed);
+    assert!(
+        pending_rename_of(&crashed.db_path, crashed.publish_record_id)
+            .await
+            .is_some(),
+        "mark kept"
+    );
+}
+
 /// R21-1: `--from-record` with `--category` or `--date` is refused (exit 2)
 /// before the configuration is loaded (there is none here). clap refuses
 /// `--date` too; the top-level `--category` only the command sees.
@@ -1781,8 +1810,9 @@ async fn rebuild_report_to_the_registered_path_writes_exactly_there() {
     assert_eq!(names, vec![registered.file_name().unwrap().to_os_string()]);
 }
 
-/// R21-2: `--to-registered-path` for a record that registered no path, or a
-/// path with a control character (registered before T2), is refused (exit 1,
+/// R21-2: `--to-registered-path` for a record that registered no path (or an
+/// empty one), or a path with a control character (registered before T2), is
+/// refused (exit 1,
 /// stop and hand off, the path escaped) and writes nothing; a symbolic link
 /// at the registered path is refused as for `--output`, its target
 /// unchanged.
@@ -1794,14 +1824,13 @@ async fn rebuild_report_to_the_registered_path_refuses_what_it_cannot_write() {
     let tab = case.temp.path().join("a\tb.md");
     let tab_shown = format!("{:?}", tab.to_str().unwrap());
 
+    let no_path = format!(
+        "rebuild-report --to-registered-path: publish record {id} has no registered report \
+         path; nothing was written (stop and hand off)"
+    );
     for (local_path, message) in [
-        (
-            None,
-            format!(
-                "rebuild-report --to-registered-path: publish record {id} has no registered \
-                 report path; nothing was written (stop and hand off)"
-            ),
-        ),
+        (None, no_path.clone()),
+        (Some(""), no_path.clone()),
         (
             Some(tab.to_str().unwrap()),
             format!(
