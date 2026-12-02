@@ -196,7 +196,8 @@ docker run --rm --env-file .env \
    容器里运行：登记的相对路径按进程的工作目录解析，服务的容器以 `/app` 为工作目录；它说 `nothing was written (stop and hand off)`——
    没有登记路径，或路径含控制字符——时停下交接；原子写入；Linux 上 P 有访问 ACL 时只在属主、属组都与新写的临时文件相同时保留它，否则拒绝、不替换，R13-1；比较的是临时文件的数字
    uid、gid，不是固定的 10001:10001，setgid 目录里它的 gid 是目录的，DR-R14-2；P 不是
-   普通文件时它拒绝、什么都不写，停下检查，DR-R11-3、DR-R12-3）；
+   普通文件时它拒绝、什么都不写（`rebuild-report --to-registered-path <P>: it is a …, not a regular file; nothing was
+   written and it was not opened …`），停下交接，DR-R11-3、DR-R12-3、DR-R21-3）；
    `publish_local_rename_pending` 说 `now resolves to the directory …`（路径上的链接在提交之后改指过），或暂存目录 `cannot be
    resolved` 时，停下：不要改指链接（链接常被同一分类同一年的多份日报共用，改回去会遮住只在当前目标里的报告），不要重建，不要手工
    清标记；按清单回滚第 3 步的停下清单记下，等人决定（DR-R13-1）；说明是临时文件 `is <种类>, not a regular file`，或 `has <n>

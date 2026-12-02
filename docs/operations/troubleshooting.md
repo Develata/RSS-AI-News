@@ -173,7 +173,8 @@ WHERE target_kind = 'article' AND target_id = ?;
 `<ID>`，路径、分类、日期都由查询从这条记录里取，不手输。这些查询的结果总有 `<ID>` 这条记录本身的一行（锚行）：一行都没有，说明
 `<ID>` 不对或连错了库，**停下**。操作员只看有没有行、某一列是否为空，**不从结果里抄任何值**进命令：补发用
 `rss-ai-news publish --from-record <ID>`（分类与日期由程序从这条记录取，同 `--category <它的键> publish --date <它的日期>`），重建
-报告用 `rss-ai-news rebuild-report --publish-id <ID> --to-registered-path`（写回这条记录登记的路径）。手工在路径上做的事（`ls`、
+报告用 `rss-ai-news rebuild-report --publish-id <ID> --to-registered-path`（写回这条记录登记的路径；输出根是相对路径——示例配置的
+`output`——时登记的路径也是相对的，按进程的工作目录解析，所以每一步都在服务的容器里运行，工作目录与服务一样是 `/app`）。手工在路径上做的事（`ls`、
 `getfacl`、`chown`、`setfacl`、`mkdir`）用下面的**取词查询**按 `<ID>` 生成的那个词，只粘贴它。SQL 在数据库的交互式会话里输入，
 不要写进 shell 命令行。
 
@@ -455,7 +456,7 @@ shell 单词，只复制粘贴它。先用同一个 `<ID>` 跑上面的控制字
         `rebuild-report --to-registered-path: publish record <ID> has no registered report path; nothing was written (stop and hand off)`，
         或登记的路径含控制字符（T2 之前登记的）时
         `rebuild-report --to-registered-path: the registered report path of publish record <ID>, "<转义后的路径>", contains a control character (registered before such paths were rejected); nothing was written (stop and hand off)`。改名标记在报告就位之前一直保留（同样除非被同一路径更新的提交取代）。P 不是普通文件（符号链接、FIFO、socket、设备、目录）时这条命令拒绝、什么都不写，
-        按回滚第 3 步的同一做法停下检查（DR-R11-3）。`publish_local_rename_pending` 的说明是 `now resolves to the directory …`（路径上
+        按回滚第 3 步的同一做法停下交接（DR-R11-3、DR-R21-3）。`publish_local_rename_pending` 的说明是 `now resolves to the directory …`（路径上
         的链接在提交之后改指过），或 `the directory <暂存> … was staged in cannot be resolved` 时，不要改指链接、不要重建、不要手工清
         标记：按回滚第 3 步的停下清单记下来，等人决定（DR-R13-1）。说明是 `the temp file <T> is <种类>, not a regular file; …` 时
         （Linux，R14-1：临时文件被换成了链接、FIFO 等），或 `the temp file <T> has <n> links, not 1 …` 且 `<n>` 大于 1 时（Linux，
@@ -689,9 +690,10 @@ shell 单词，只复制粘贴它。先用同一个 `<ID>` 跑上面的控制字
         读两次，不一致即拒绝；P 有 ACL 时只在 P 的属主与属组都和临时文件相同时复制它，否则拒绝，复制是最后一次权限修改；P 没有 ACL 时
         去掉临时文件从目录默认 ACL 继承来的 ACL，再设 P 的权限位，R13-1），改名替换 P（改名之后才放开锁），再 fsync 目录（只在 Unix 上，包括容器内；原生 Windows 不 fsync 目录，DR-R12-3）。P 已存在却
         不是普通文件（符号链接、FIFO、socket、设备、目录）时它拒绝，exit 1（JSON `errors[]` 的 kind `rebuild_output_not_a_regular_file`，
-        消息 `rebuild-report --output <P>: it is a <symlink|FIFO|…>, not a regular file; nothing was written and it was not opened …`），
-        什么都不写，也不打开 P：这时**停下**，查看 P 是什么、为什么在那里；不要手工删除或替换它，确需这样做，先把原因和做法写进
-        handoff，再重建（DR-R11-3）。P 的目录不存在时它同样 exit 1，消息为 `publish: local IO failure: …`（JSON `errors[]` 的 kind
+        消息 `rebuild-report --to-registered-path <P>: it is a <symlink|FIFO|socket|device|directory>, not a regular file; nothing was written and it was not opened (inspect it; replace or remove it only deliberately, then run again)`；
+        `--output` 的同一拒绝把参数名换成 `--output`），什么都不写，也不打开 P：这时**停下**交接（DR-R11-3、DR-R21-3）。消息括号里
+        的 "inspect it; replace or remove it…" 是程序的说明，不是手册的步骤：不要替换或删除 P（P 是链接时同上面第 8 步的链接一条，
+        停下交接），把查询结果与消息写进 handoff。P 的目录不存在时它同样 exit 1，消息为 `publish: local IO failure: …`（JSON `errors[]` 的 kind
         `runtime`，DR-R12-3）。Linux 上权限这一步不成时同样 exit 1、kind `runtime`，P 不被替换、保留它的 ACL，临时文件**尽力**删除（删除
         本身失败时只记一条 warning 日志 `failed to remove publish temp file`，字段 `temp` 是临时文件的路径，按它人工处理）：拒绝是
         `publish: local IO failure: cannot keep the access ACL of <P>: <原因>; <P> keeps its ACL and is left as it is`（原因见下面
@@ -708,7 +710,8 @@ shell 单词，只复制粘贴它。先用同一个 `<ID>` 跑上面的控制字
 
         **G2 人工出口**（ADR 0012 §3 B2；**只用于**上面重建后仍是 `report_missing` 的情形——目录问题不走 G2，见下面 `failed` 的
         停下清单，Develata J2），**按这个顺序**：
-        1. 用上面的 `rebuild-report --publish-id <ID> --to-registered-path` 重建 P，不要用别的方式写 P。它原子写入，文件数据已 fsync；目录的 fsync 只在 Unix（包括容器内）上做——原生 Windows
+        1. 用上面的 `rebuild-report --publish-id <ID> --to-registered-path` 重建 P（同上，在服务的容器里运行：登记的相对路径按
+           工作目录 `/app` 解析），不要用别的方式写 P。它原子写入，文件数据已 fsync；目录的 fsync 只在 Unix（包括容器内）上做——原生 Windows
            上持久性只覆盖文件的数据，不覆盖改名后的目录项（DR-R12-3）；
         2. 确认重建的报告就是这条记录的快照（`rebuild-report` 按记录的快照渲染，文章相同），写进 handoff；
         3. 在升级后的库上手工清掉这一条的标记，**必须恰好影响 1 行**。先用 `<ID>` 跑本清单开头的控制字符查询，再在数据库的交互式
