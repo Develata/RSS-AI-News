@@ -184,21 +184,11 @@ impl CommandSummary for PublishCommandSummary {
 }
 
 pub async fn run(cli: &Cli, args: &PublishOneArgs) -> Result<PublishCommandSummary, CliError> {
+    from_record_conflict(cli, args)?;
     let PublishOneArgs {
         shared: args,
         from_record,
     } = args;
-    // R21-1: the record supplies the category and the date; a given one is
-    // refused before anything is loaded (clap refuses `--date` as well, but
-    // cannot see the top-level `--category`).
-    if from_record.is_some() {
-        if cli.category.is_some() {
-            return Err(CliError::PublishFromRecordConflict { flag: "--category" });
-        }
-        if args.date.is_some() {
-            return Err(CliError::PublishFromRecordConflict { flag: "--date" });
-        }
-    }
     let loaded = config::load_skip_env_checks(&cli.config_dir, None, cli.to_cli_overrides())?;
     config::validate::run_command_checks(
         &loaded,
@@ -382,6 +372,24 @@ pub async fn run(cli: &Cli, args: &PublishOneArgs) -> Result<PublishCommandSumma
             args.force,
         )
     })
+}
+
+/// R21-1: the record supplies the category and the date, so a given one is
+/// refused. `check_invocation` calls this before anything with a side effect
+/// (R22-2: the log file's directory included); `run` calls it again for
+/// callers that skip `check_invocation`. clap refuses `--date` as well, but
+/// cannot see the top-level `--category`.
+pub(crate) fn from_record_conflict(cli: &Cli, args: &PublishOneArgs) -> Result<(), CliError> {
+    if args.from_record.is_none() {
+        return Ok(());
+    }
+    if cli.category.is_some() {
+        return Err(CliError::PublishFromRecordConflict { flag: "--category" });
+    }
+    if args.shared.date.is_some() {
+        return Err(CliError::PublishFromRecordConflict { flag: "--date" });
+    }
+    Ok(())
 }
 
 /// Where the category and the date of a `publish` come from.

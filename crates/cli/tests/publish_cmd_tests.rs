@@ -1780,6 +1780,35 @@ async fn publish_from_record_refuses_a_given_category_or_date() {
     assert!(!absent.exists());
 }
 
+/// R22-2: `--category` with `publish --from-record` is refused before
+/// logging starts: with `--log-file <dir>/x.log` the directory is not
+/// created, and the exit code is 2. The configuration directory does not
+/// exist either, so nothing else ran.
+#[tokio::test]
+async fn publish_from_record_conflict_is_refused_before_the_log_file() {
+    let temp = TempDir::new().expect("temp dir");
+    let logs = temp.path().join("logs");
+    let log_file = logs.join("x.log");
+    let cli = Cli::try_parse_from([
+        "rss-ai-news",
+        "--config-dir",
+        temp.path().join("absent").to_str().unwrap(),
+        "--log-file",
+        log_file.to_str().unwrap(),
+        "--category",
+        "ai",
+        "publish",
+        "--from-record",
+        "1",
+    ])
+    .expect("parse");
+
+    let exit = rss_ai_news_cli::run_with(cli).await;
+
+    assert_eq!(exit, ExitCode::UserError);
+    assert!(!logs.exists(), "the log directory was created");
+}
+
 /// R21-2 (W1, Y3): `rebuild-report --publish-id <ID> --to-registered-path`
 /// writes the report at exactly the path the record registered, read from
 /// the record: one holding `"`, `'`, `$`, `\`, spaces and `é` gets the

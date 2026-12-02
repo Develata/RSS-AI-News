@@ -31,6 +31,9 @@ pub fn check_invocation(cli: &Cli) -> Result<(), CliError> {
             command: cli.command.name(),
         });
     }
+    if let Command::Publish(args) = &cli.command {
+        publish::from_record_conflict(cli, args)?;
+    }
     Ok(())
 }
 
