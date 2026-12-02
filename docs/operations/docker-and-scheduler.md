@@ -114,6 +114,10 @@ entrypoint 拼一行 `<RSS_CRON_SCHEDULE> /usr/local/bin/rss-ai-news --config-di
 - 只读命令（`doctor`、`recent-entries`、`replay`、`rebuild-report`、`reindex --dry-run`）不 migrate；遇到 pending migration 时
   `doctor` 跳过 deep scan，其余报错退出。
 
+PostgreSQL 的库必须是 UTF-8 编码（`SELECT pg_encoding_to_char(encoding) FROM pg_database WHERE datname = current_database();`
+显示 `UTF8`）：迁移 0001 里有 EUC_JP 这类编码存不下的字符，在这样的库上第一次迁移就失败（PostgreSQL 16 实测：`character with
+byte sequence 0xe8 0xaf 0x91 in encoding "UTF8" has no equivalent in encoding "EUC_JP"`，DR-R21-1）。
+
 推荐做法：首次启动前与**每次升级镜像前**，用一次性 runtime 容器显式跑 `migrate run`（必要时再跑 `migrate check`），
 让 schema 变更只在一处、带可见输出地发生，而不是混在某个 cron job 的日志里；`migrate run` 在仍有活动 reindex job 时
 会拒绝执行（写命令遇到待应用迁移时同样拒绝，见上）。
@@ -171,7 +175,8 @@ docker run --rm --env-file .env \
 4. **停止并排空所有写者**。`docker compose -f docker-compose.scheduler.yml stop`（或 `down`），确认 scheduler 容器已退出、
    `docker ps` 里没有其它 `rss-ai-news` 容器仍在跑 job；同时停掉宿主 cron / systemd timer，以及任何手工 writer
    （手工 `run`、`backfill`、`reindex`、`decision-run` 等）。
-5. **只跑一次显式迁移**：先按 [./troubleshooting.md](./troubleshooting.md) §升级 / 回滚清单 备份数据库并用 `migrate check`
+5. **只跑一次显式迁移**：先按 [./troubleshooting.md](./troubleshooting.md) §升级 / 回滚清单 备份数据库（备份的是服务实际用的库：
+   先按清单开头核对，SQLite 看服务按自己的规则打印的库文件、宿主上 `stat` 比对一致，PostgreSQL 用服务拿到的 URL，DR-R21-1）并用 `migrate check`
    预检（回滚只能靠这份备份，CLI 没有 down 迁移）；再用上面的 compose 一次性 `migrate run`，之后 `migrate check` 应 exit 0。
    各步逐条执行，任一步失败即停。若仍报活动 reindex job，
    写者已停、新二进制又不能续跑它，只能用新二进制 `reindex --abort <id>` 中止后再 `migrate run`。
@@ -181,13 +186,13 @@ docker run --rm --env-file .env \
    `--found <ID>` / `--absent <ID>`。确认只在所有写者停着时做（第 4 步），每条确认之前重新列一次、在新列表上判断；写者运行时取的
    列表只供观察（DR-R10-3；跨机器墙钟回拨的残留见第 8 步）。`--found` 要求该路径在固定的 HEAD 上是普通文件，有候选的记录还要求文件是候选或候选出现在
    该路径的历史中，且只确认记录的路径；已知落地提交 H 不在最近的历史里时用 `--found <ID> --commit <H>`；记录了路径却没有候选的行
-   `--found` 一律被拒绝；legacy 记录的报告在另一仓库或分支时用 `--found <ID> --target '<owner/repo:branch>' --path '<P>' [--commit <SHA>]`
+   `--found` 一律被拒绝；legacy 记录的报告在另一仓库或分支时用 `--found <ID> --target '<owner/repo:branch>' --path '<P>' [--commit <SHA>]`〔R21-W1：路径由操作员给出，无按 `<ID>` 的命令，待定〕
    （`--target` 只用于 legacy 行，需 `--found` 与 `--path`）。`unknown` 证据项不是"不在"；"changed after its evidence was gathered"
    的拒绝要重新列出。限流等待中的 `publish` exit 1 不发送：之后对同一天再跑（同一个 active 键）才会发送那条记录，换了日期的运行
-   不碰它，`--force` 记录连同一天的普通重跑也命中不了（DR-R10-4）。D 过去之后手工 `--category '<K>' publish --date <D>` 之前，先用这条记录的
+   不碰它，`--force` 记录连同一天的普通重跑也命中不了（DR-R10-4）。D 过去之后手工 `--category '<K>' publish --date <D>`〔R21-W1：分类、日期改为按 `<ID>` 取〕 之前，先用这条记录的
    id 跑第 8 步的同日查询：`o.id` 里除它本身外还有已发布或未决的记录（例如同一天 `--found` 确认的 `--force` 记录）就不要发布，按
    `--force` 记录的已知限制人工处理，写进 handoff（DR-R11-1）；`publish_local_file_missing` 按消息里的
-   `rebuild-report --publish-id <ID> --output '<P>'` 补救（R20-3：消息里的路径已经是单引号词，照抄；消息是 `no command: … stop and
+   `rebuild-report --publish-id <ID> --output '<P>'`〔R21-W1：重建改为只按 `<ID>`〕 补救（R20-3：消息里的路径已经是单引号词，照抄；消息是 `no command: … stop and
    hand off` 时停下交接；原子写入；Linux 上 P 有访问 ACL 时只在属主、属组都与新写的临时文件相同时保留它，否则拒绝、不替换，R13-1；比较的是临时文件的数字
    uid、gid，不是固定的 10001:10001，setgid 目录里它的 gid 是目录的，DR-R14-2；P 不是
    普通文件时它拒绝、什么都不写，停下检查，DR-R11-3、DR-R12-3）；
@@ -198,19 +203,21 @@ docker run --rm --env-file .env \
    its name` / `changed size while it was checked` 时（R18-1、R19-1：内容与名字不符、名字里没有 blob id，或核对期间长度变了），同样停下，不要动临时文件、它的别的名字和它指向的文件，不清标记；
    说明是 `cannot read the temp file <T> to check what it holds` 时排除原因后重跑；说明是
    `the temp file <T> was removed after it was opened (it has no other name); nothing was renamed` 时（R17-2，链接数为 0）临时文件是在打开之后被另一个服务进程删掉的，没有别的名字：重跑并以新结果为准；说明是 `the report path <P> is a
-   symbolic link; replace or remove it by hand` 时（R15-4），有意识地手工替换或删除这个链接、写进 handoff 再重跑；发布时报告路径
+   symbolic link; replace or remove it by hand` 时（R15-4），停下交接：手册不给替换或删除这个链接的命令，接手的人有意识地处理、
+   写进 handoff 后再重跑（DR-R21-1）；发布时报告路径
    的最后一级就是符号链接，记录以 `invalid_path` 失败、什么都不提交：动这个链接之前，先按 troubleshooting 本地报告一节用被拒记录的
    id 跑一次占用查询（`local_path` 相同、`local_stored_at` 不为空的其他记录，不分分类、日期与状态；路径由查询从这条记录的
    `last_error` 取出，不手输；在数据库的交互式会话里输入，DR-R19-1、DR-R20-1），锚行不在、消息对不上或查到别的记录就停下交接，
-   不动链接、不 `--force`（DR-R16-1）；只查到锚行再处理链接，按第 8 步的同日守卫补发；说明是 `the access ACL
+   不动链接、不 `--force`（DR-R16-1）；只查到锚行也停下交接（替换链接的命令手册不给，DR-R21-1），链接处理好之后按第 8 步的
+   同日守卫补发〔R21-W1：分类、日期改为按 `<ID>` 取〕；说明是 `the access ACL
    of <P> changed while it was read` 时，等没人在改 P 时重跑；模板渲染出空段、`.`、`..` 的路径发送时报 `invalid_path`，记录转为 `failed`，
    改正模板后按第 8 步的同日守卫补发（细节见第 8 步）。
    自动核对从不释放文章，未确认的记录
    （failed-unknown，以及带标记、lease 已过期的 `stored_local`）会一直占住其文章，与之重叠的快照也停在发送前等待；
    `--absent` 让它们成为终态。优先处理文章仍在窗口内或与待发快照重叠的记录。对今天（或接近窗口下沿的昨天）的记录 `--absent` 后，
-   先按第 8 步的查询确认这个分类、这一天没有已发布、已确认找到或仍未决的记录，才立即
-   `rss-ai-news --config-dir /app/configs --category '<K>' publish --date <D> --force` 补发（按此刻的 `candidate_window_hours` 选稿）；
-   `<ID>` 是 `--absent` 的那条记录，有别的记录时不要 `--force`（会覆盖当天已发布的报告），释放的文章留给之后的日报，并按第 8 步比较文章 id 集合（DR-R9-6；按文章 id
+   以 `--absent` 那条记录的 id 作 `<ID>` 跑第 8 步的同日守卫：一行都没有就停下；只有锚行、`o.id` 为空，才立即
+   `rss-ai-news --config-dir /app/configs --category '<K>' publish --date <D> --force`〔R21-W1：分类、日期改为按 `<ID>` 取〕 补发（按此刻的 `candidate_window_hours` 选稿）；
+   有 `o.id` 不为空的行（别的已发布、已确认找到或仍未决的记录）时不要 `--force`（会覆盖当天已发布的报告），释放的文章留给之后的日报，并按第 8 步比较文章 id 集合（DR-R9-6；按文章 id
    关联，不按记录 id 的先后）。两种情况下，以及当天任何 `--found` 确认过的记录，第 7 步启动之前按第 8 步查这一天的 active 键记录：
    没有终态（`published_local` / `published_remote` / `failed`）记录时，这个分类的普通发布（scheduler、宿主 cron、手工 `publish` /
    `publish-all` / `run`）一直停到这一天在 `target_timezone` 里过去，否则普通发布会新建记录、覆盖确认过或补发的报告（DR-R10-2）。
