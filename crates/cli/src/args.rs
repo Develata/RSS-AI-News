@@ -411,7 +411,7 @@ pub struct RebuildReportArgs {
     /// 写入该文件；省略时 Markdown 输出到 stdout
     #[arg(long)]
     pub output: Option<PathBuf>,
-    /// 写回该发布记录登记的报告路径（原子替换）；需 --publish-id，不能与 --output 同用
+    /// 写回该发布记录登记的报告路径（原子替换）；需 --publish-id，不能与 --output 或 --date 同用
     #[arg(
         long = "to-registered-path",
         requires = "publish_id",

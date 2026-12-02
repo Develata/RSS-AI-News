@@ -681,12 +681,14 @@ R21（第 16 轮；W1，Develata 2026-12-02 的决定：分类键、日期与路
   summary 带 `from_record`，pretty 输出多一行 `  Record:   from publish record <ID>: category "<键>", date "<日期>"`（Rust 字符串转义）。
 - R21-2（Y3：从保存的 JSON 复制 hint 会把 `\"` 留成真的反斜杠，重建写到另一个文件）：`rebuild-report --publish-id <ID>
   --to-registered-path` 写到记录登记的 `local_path`（从数据库读出，不经显示），与 `--output <P>` 同一套原子替换与拒绝（P 处是链接等
-  非普通文件时，消息仍写作 `rebuild-report --output <P>: …`）；省略 `--output` 的含义不变（stdout）。在渲染之前拒绝、什么都不写
+  非普通文件时，消息写作 `rebuild-report --to-registered-path <P>: …`：`RebuildOutputNotARegularFile` 带上运维给的 flag，kind 不变）；省略 `--output` 的含义不变（stdout）。在渲染之前拒绝、什么都不写
   （exit 1，kind `rebuild_registered_path_unusable`）：`rebuild-report --to-registered-path: publish record <ID> has no registered
   report path; nothing was written (stop and hand off)`；`rebuild-report --to-registered-path: the registered report path of publish
   record <ID>, "<转义的路径>", contains a control character (registered before such paths were rejected); nothing was written (stop
-  and hand off)`。需要 `--publish-id`，与 `--output`、`--date` 冲突，不接受 `--dry-run`。相对的登记路径按当前工作目录解析，与服务
-  相同。
+  and hand off)`。需要 `--publish-id`，与 `--output`、`--date` 冲突，不接受 `--dry-run`。登记的 `local_path` 是配置的
+  `local_output_dir` 原样接上相对路径，不转成绝对路径；配置为相对路径时，`rebuild-report` 必须在服务的工作目录（服务容器，`WORKDIR
+  /app`）里运行。测试另有 `rebuild_report_to_a_registered_symlink_is_refused_naming_the_flag`（登记路径是链接：消息写
+  `--to-registered-path`，什么都不写）。
 - R21-3（Y3、Z5、Z8）：`report_missing` 的 hint 与 `publish_local_file_missing` 事件里的命令只有记录 id：`rss-ai-news rebuild-report
   --publish-id <id> --to-registered-path`。R20-3 的 `no command: …` 分支删去，因为 R21-2 的命令自己拒绝含控制字符的路径并让运维停下；
   事件里这样的路径仍以转义形式出现。`publish-audit` 不能按记录 id 限定列表，settle 的列表命令改为 `rss-ai-news --category='<key>'

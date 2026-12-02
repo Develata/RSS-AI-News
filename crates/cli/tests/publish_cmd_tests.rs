@@ -1812,10 +1812,7 @@ async fn rebuild_report_to_the_registered_path_writes_exactly_there() {
 
 /// R21-2: `--to-registered-path` for a record that registered no path (or an
 /// empty one), or a path with a control character (registered before T2), is
-/// refused (exit 1,
-/// stop and hand off, the path escaped) and writes nothing; a symbolic link
-/// at the registered path is refused as for `--output`, its target
-/// unchanged.
+/// refused (exit 1, stop and hand off, the path escaped) and writes nothing.
 #[cfg(unix)]
 #[tokio::test]
 async fn rebuild_report_to_the_registered_path_refuses_what_it_cannot_write() {
@@ -1852,19 +1849,48 @@ async fn rebuild_report_to_the_registered_path_refuses_what_it_cannot_write() {
         assert_eq!(error.display_user(), message);
         assert!(!tab.exists());
     }
+}
 
-    let q = case.temp.path().join("q.md");
+/// R21-2 follow-up: a symbolic link at the registered path is refused as for
+/// `--output` (exit 1, `rebuild_output_not_a_regular_file`), and the message
+/// names the flag the operator gave, `--to-registered-path`. Nothing is
+/// written: the link and its target are unchanged and no other file appears.
+#[cfg(unix)]
+#[tokio::test]
+async fn rebuild_report_to_a_registered_symlink_is_refused_naming_the_flag() {
+    let case = rebuildable().await;
+    let dir = case.temp.path().join("registered");
+    fs::create_dir(&dir).unwrap();
+    let q = dir.join("q.md");
     fs::write(&q, b"q stays").unwrap();
-    let p = case.temp.path().join("p.md");
+    let p = dir.join("p.md");
     std::os::unix::fs::symlink(&q, &p).unwrap();
     set_local_path(&case, Some(p.to_str().unwrap())).await;
     let (cli, args) = registered_cli(&case);
 
     let error = rebuild_report::run(&cli, &args).await.expect_err("refused");
 
-    assert_eq!(error.error_kind(), "rebuild_output_not_a_regular_file");
+    assert_eq!(
+        (error.error_kind(), error.exit_code()),
+        ("rebuild_output_not_a_regular_file", ExitCode::RuntimeError)
+    );
+    assert_eq!(
+        error.display_user(),
+        format!(
+            "rebuild-report --to-registered-path {}: it is a symlink, not a regular file; \
+             nothing was written and it was not opened (inspect it; replace or remove it only \
+             deliberately, then run again)",
+            p.display()
+        )
+    );
     assert_eq!(fs::read(&q).unwrap(), b"q stays");
     assert!(fs::symlink_metadata(&p).unwrap().file_type().is_symlink());
+    let mut names: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["p.md", "q.md"]);
 }
 
 /// R11-5: a published local record, and the `rebuild-report --publish-id
@@ -2037,6 +2063,12 @@ async fn rebuild_report_refuses_an_output_that_is_a_symlink() {
     let error = refused.expect_err("refused");
     assert_eq!(error.exit_code(), ExitCode::RuntimeError, "{error}");
     assert!(error.display_user().contains("symlink"), "{error}");
+    assert!(
+        error
+            .display_user()
+            .starts_with(&format!("rebuild-report --output {}: ", p.display())),
+        "{error}"
+    );
     assert_eq!(fs::read(&q).unwrap(), b"q stays");
     assert!(fs::symlink_metadata(&p).unwrap().file_type().is_symlink());
 }

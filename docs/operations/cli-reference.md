@@ -9,7 +9,7 @@
 | flag | 默认 | 作用 |
 |---|---|---|
 | `-c, --config-dir <PATH>` | `configs` | `app.toml` + `categories/*.toml` 所在目录 |
-| `--db-path <PATH>` | `app.toml [database].sqlite_path` | 覆盖 SQLite DB 路径（PG 用 `DATABASE_URL` env） |
+| `--db-path <PATH>` | `app.toml [database].sqlite_path` | 覆盖 SQLite DB 路径；但 `DATABASE_URL`（环境变量，否则 `.env`）非空时以它为准，SQLite 也一样，`--db-path` 不起作用（PG 只用 `DATABASE_URL`） |
 | `--log-level <STR>` | `info` | tracing 过滤器（`RUST_LOG` 可二次覆盖） |
 | `--log-format <pretty\|json>` | `pretty` | tracing 输出格式 |
 | `--log-file <PATH>` | `""` | 非空 → 同时写 stderr + 日轮转文件 |
@@ -218,10 +218,12 @@ migration 0011 从 v0.10.4 遗留数据隔离的记录（"legacy"，没有记录
 - `--publish-id <I64>` **或** `--date <YYYY-MM-DD>`：互斥
 - `--output <PATH>`：写入文件；省略时（且没有 `--to-registered-path`）pretty 模式 stdout 只输出 Markdown 正文，JSON 模式放入 `summary.markdown`
 - `--to-registered-path`（R21-2，W1：路径不经人手）：写到该发布记录登记的报告路径（`local_path`，从数据库读出，不经显示、复制），
-  与 `--output <PATH>` 走同一套原子替换和下面的所有拒绝（包括那里的消息，其中仍写作 `rebuild-report --output <PATH>: …`，
-  `<PATH>` 即登记的路径）；summary 的 `output_path` 是写入的路径。需要 `--publish-id`，不能与 `--output` 或 `--date` 同用（clap
-  拒绝，exit 2）；会写文件，所以不接受 `--dry-run`（exit 2）。登记的路径是相对路径时（`local_output_dir` 配成相对路径），按当前
-  工作目录解析，与服务解析它的方式相同：在服务的工作目录（容器里即镜像的工作目录）中运行。在渲染之前拒绝、什么都不写（exit 1，
+  与 `--output <PATH>` 走同一套原子替换和下面的所有拒绝（那里的消息写作 `rebuild-report --to-registered-path <登记的路径>: …`）；
+  summary 的 `output_path` 是写入的路径。需要 `--publish-id`，不能与 `--output` 或 `--date` 同用（clap 拒绝，exit 2）；会写文件，
+  所以不接受 `--dry-run`（exit 2）。登记的 `local_path` 是配置的 `publish.local_output_dir` 原样（不转成绝对路径，也不规范化）接上
+  渲染出的相对路径；`local_output_dir` 是相对路径时（`app.toml.example` 的 `output` 即是），登记的就是相对路径，由每个进程按
+  自己的当前工作目录解析。所以这时 `rebuild-report` 必须在服务的工作目录里运行，也就是在服务容器里（Dockerfile `WORKDIR /app`）；
+  在别的目录运行会写到另一个文件。在渲染之前拒绝、什么都不写（exit 1，
   kind `rebuild_registered_path_unusable`）：
   - 记录没有登记路径：`rebuild-report --to-registered-path: publish record <ID> has no registered report path; nothing was written
     (stop and hand off)`；
@@ -251,7 +253,7 @@ migration 0011 从 v0.10.4 遗留数据隔离的记录（"legacy"，没有记录
   - `<PATH>` 的**内容**从不为读或写而打开；会读取它的元数据（`lstat`；Linux 上还有它的访问 ACL）。末级链接在写入之前就被拒绝
     （见下一条），提交时 `<PATH>` 变成链接也拒绝（R15-4）
   - `<PATH>` 已存在而不是普通文件（symlink、FIFO、socket、设备、目录）→ 拒绝，exit 1，什么都不写，也不打开它；JSON `errors[]` 的
-    kind 为 `rebuild_output_not_a_regular_file`，消息 `rebuild-report --output <PATH>: it is a <symlink|FIFO|socket|device|directory>,
+    kind 为 `rebuild_output_not_a_regular_file`，消息 `rebuild-report <--output|--to-registered-path> <PATH>: it is a <symlink|FIFO|socket|device|directory>,
     not a regular file; nothing was written and it was not opened (inspect it; replace or remove it only deliberately, then run
     again)`
 
