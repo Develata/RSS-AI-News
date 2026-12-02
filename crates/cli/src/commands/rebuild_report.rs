@@ -118,11 +118,15 @@ pub async fn run(
         .await?
         .len();
     let markdown_bytes = u32::try_from(report.markdown_content.len()).unwrap_or(u32::MAX);
-    let (output_path, markdown) = match registered.or_else(|| args.output.clone()) {
-        Some(path) => {
+    let output = match registered {
+        Some(path) => Some((path, "--to-registered-path")),
+        None => args.output.clone().map(|path| (path, "--output")),
+    };
+    let (output_path, markdown) = match output {
+        Some((path, flag)) => {
             // R11-5: atomic and durable, never through a link or into a
             // FIFO: a path that exists must be a regular file.
-            refuse_non_regular_output(&path)?;
+            refuse_non_regular_output(&path, flag)?;
             rss_ai_news_publish::replace_file_atomically(&path, report.markdown_content.as_bytes())
                 .await
                 .map_err(RuntimeError::from)?;
@@ -162,8 +166,9 @@ fn registered_path(
 
 /// R11-5: `--output` names a regular file or nothing: anything else that
 /// exists there (a symlink, a FIFO, a socket, a device, a directory) is
-/// refused from its `symlink_metadata` alone, without opening it.
-fn refuse_non_regular_output(path: &std::path::Path) -> Result<(), CliError> {
+/// refused from its `symlink_metadata` alone, without opening it. The same
+/// holds for the registered path (R21-2); `flag` names where it came from.
+fn refuse_non_regular_output(path: &std::path::Path, flag: &'static str) -> Result<(), CliError> {
     let file_type = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata.file_type(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -173,6 +178,7 @@ fn refuse_non_regular_output(path: &std::path::Path) -> Result<(), CliError> {
         return Ok(());
     }
     Err(CliError::RebuildOutputNotARegularFile {
+        flag,
         path: path.display().to_string(),
         kind: special_file_kind(&file_type),
     })

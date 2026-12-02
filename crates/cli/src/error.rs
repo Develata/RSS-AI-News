@@ -117,8 +117,14 @@ pub enum CliError {
     PublishConflict { state: String },
     /// R11-5: `rebuild-report --output <path>` where the path exists and is
     /// not a regular file; nothing was written, the path was never opened.
-    #[error("rebuild-report --output {path}: a {kind}, not a regular file")]
-    RebuildOutputNotARegularFile { path: String, kind: &'static str },
+    /// `flag` is the one the path came from (`--output`, or
+    /// `--to-registered-path` since R21-2).
+    #[error("rebuild-report {flag} {path}: a {kind}, not a regular file")]
+    RebuildOutputNotARegularFile {
+        flag: &'static str,
+        path: String,
+        kind: &'static str,
+    },
     /// R21-1: `publish --from-record` with `--category` or `--date`, which
     /// the record supplies. Refused before the configuration is loaded.
     #[error(
@@ -247,8 +253,8 @@ impl CliError {
             Self::PublishConflict { state } => {
                 format!("publish record is in conflicting state: {state}")
             }
-            Self::RebuildOutputNotARegularFile { path, kind } => format!(
-                "rebuild-report --output {path}: it is a {kind}, not a regular file; nothing was \
+            Self::RebuildOutputNotARegularFile { flag, path, kind } => format!(
+                "rebuild-report {flag} {path}: it is a {kind}, not a regular file; nothing was \
                  written and it was not opened (inspect it; replace or remove it only deliberately, \
                  then run again)"
             ),
