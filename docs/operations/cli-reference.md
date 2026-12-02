@@ -15,7 +15,7 @@
 | `--log-file <PATH>` | `""` | 非空 → 同时写 stderr + 日轮转文件 |
 | `--metrics-bind <HOST:PORT>` | `""` | 非空 → 启动 Prometheus `/metrics` HTTP 端点 |
 | `-o, --output-format <pretty\|json>` | `pretty` | 子命令 summary 输出格式 |
-| `-n, --dry-run` | `false` | `reindex` 实装预演；只读命令（validate-config / recent-entries / replay / 无 `--output` 的 rebuild-report）不写业务数据、不调用 feed / AI / GitHub（仍会读取配置的数据库，包括远端 PostgreSQL），视为无操作；其余命令（含会发真实探测请求的 doctor、会以可写连接打开库的 migrate check）以参数错误拒绝（exit 2），且在创建日志文件、启动 metrics 之前拒绝。被接受时，显式给出的 `--log-file` / `--metrics-bind` 照常生效 |
+| `-n, --dry-run` | `false` | `reindex` 实装预演；只读命令（validate-config / recent-entries / replay / 既无 `--output` 也无 `--to-registered-path` 的 rebuild-report）不写业务数据、不调用 feed / AI / GitHub（仍会读取配置的数据库，包括远端 PostgreSQL），视为无操作；其余命令（含会发真实探测请求的 doctor、会以可写连接打开库的 migrate check）以参数错误拒绝（exit 2），且在创建日志文件、启动 metrics 之前拒绝。被接受时，显式给出的 `--log-file` / `--metrics-bind` 照常生效 |
 | `-C, --category <KEY>` | `None` | 仅处理该分类（多分类场景隔离） |
 | `--timezone <IANA>` | `app.toml [publish].target_timezone` | 覆盖发布时区（须为 IANA 时区库中存在的名称；决定 publish / publish-all 的默认报告日期） |
 
@@ -40,7 +40,7 @@
 | `replay --kind=<K> {--id\|--key} <V>` | 只读重做（feed/html/ai） | [../acceptance-cases/commands/replay.md](../acceptance-cases/commands/replay.md) |
 | `backfill --target=<T> [flags]` | 重做窗内业务（extract / ai） | [../acceptance-cases/commands/backfill.md](../acceptance-cases/commands/backfill.md) |
 | `reindex {--target=<T>\|--abort=<JOB_ID>} [--dry-run]` | 版本化规则升级 | [../acceptance-cases/commands/reindex.md](../acceptance-cases/commands/reindex.md) |
-| `rebuild-report {--publish-id <ID>\|--date <D>}` | 按 snapshot 重新渲染历史报告 | [../acceptance-cases/commands/rebuild-report.md](../acceptance-cases/commands/rebuild-report.md) |
+| `rebuild-report {--publish-id <ID> [--to-registered-path]\|--date <D>}` | 按 snapshot 重新渲染历史报告 | [../acceptance-cases/commands/rebuild-report.md](../acceptance-cases/commands/rebuild-report.md) |
 | `recent-entries [flags]` | 只读导出近期候选条目与订阅源健康度（供下游使用） | [../acceptance-cases/commands/recent-entries.md](../acceptance-cases/commands/recent-entries.md) |
 
 > 注：没有独立的 `extract` 子命令 —— 抓正文与抓 feed 合并在 `ingest` / `run` 中；离线重做走
@@ -72,6 +72,22 @@
 - `--date <YYYY-MM-DD>`：指定 report 日期；省略时取本次运行时刻在有效目标时区（`--timezone`，否则 `[publish].target_timezone`）下的当天日期，而非 UTC 日期（例：`Asia/Shanghai` 下 2026-11-21 00:30 运行 → `2026-11-21`）
 - `--local-only`：跳过远端 publish
 - `--force`：强制重做（即使已有 publish_record）
+- `--from-record <ID>`（只有 `publish`；R21-1，W1：分类与日期不经人手）：分类与报告日期取自发布记录 `<ID>`，等同
+  `--category <其分类> publish --date <其日期>`，可与 `--force`、`--local-only` 同用。记录只提供这两个值；这次运行用哪条记录，
+  与那条等价命令相同（不带 `--force` 时是当前生效的 render 版本那一条，可能不是 `<ID>` 本身；带 `--force` 时新建一条）。
+  summary 里 `from_record` 为 `<ID>`，pretty 输出多一行 `  Record:   from publish record <ID>: category "<键>", date "<日期>"`
+  （键与日期按 Rust 字符串转义写法显示，不会出现原始控制字符）。拒绝的情形：
+  - 同时给了全局 `--category` 或 `--date` → exit 2，在读取配置之前，`publish --from-record takes the category and the date from
+    the record; remove --category; nothing was run`（或 `remove --date`），kind `publish_from_record_conflict`（`--date` 还会先被
+    clap 以参数冲突拒绝）；`publish-all` 没有这个 flag；
+  - 记录不存在 → exit 1，`publish record not found: id:<ID>`；
+  - 加载的配置里没有与记录的分类键逐字节相同的分类（不会退到唯一的那个分类；含控制字符或 NUL 的旧键配置里不可能有，T2）
+    → exit 1，`config: publish record <ID> has category "<转义后的键>", which the loaded configuration does not hold; nothing was
+    published (stop and hand off)`；
+  - 记录的日期不是 `YYYY-MM-DD` → exit 1，`config: invalid date "<转义后的值>"; expected YYYY-MM-DD`。
+
+  这些拒绝都在 maintenance 与 `--force` 的 render 版本登记之前，不新增记录、规则版本或事件，也不写报告；与等价命令一样，
+  此前已经以可写方式打开数据库（需要时执行迁移、登记配置版本）
 
 ### `publish-audit`
 报告是否已在远端未知的**未决写入**——failed-unknown（`failed` 且 `last_error_kind = remote_write_unverified`），以及带该标记、lease 已
@@ -125,8 +141,8 @@ migration 0011 从 v0.10.4 遗留数据隔离的记录（"legacy"，没有记录
   - `within_lease`：提交不到一个 lease，未处理（等一个 lease 后重跑）；
   - `not_taken`：一次至多处理 500 条，本次未轮到（重跑）；
   - `report_missing`：临时文件已不在、P 上不是提交的内容（或不是普通文件），附 `hint: rss-ai-news rebuild-report --publish-id <id>
-    --output '<P>'`（重建后重跑；R20-3：P 写成一个 POSIX shell 单词——单引号括起，其中的 `'` 写成 `'\''`——可以原样复制执行；
-    P 含控制字符（T2 之前登记的）时不给命令，hint 为 `no command: the report path of publish record <id> contains a control character (registered before such paths were rejected); stop and hand off`）；
+    --to-registered-path`（重建后重跑；R21-3：命令里只有记录 id、没有路径，`rebuild-report` 从记录读出登记的 P，见下文
+    `rebuild-report`；P 含控制字符（T2 之前登记的）时这条命令拒绝、什么都不写，消息让运维停下交接）；
   - `failed`：改名、核对或清标记失败，附错误。其中：记录的 P 现在解析到的目录不是报告暂存时的目录（途中的链接改指向了别处，
     或从另一个工作目录运行；R11-1）→ `not completed: invalid path: the report path <P> now resolves to the directory <当前目录>,
     not <暂存目录> where its report was staged (a link on the way was changed, or the working directory <cwd> is not the one it was
@@ -157,7 +173,7 @@ migration 0011 从 v0.10.4 遗留数据隔离的记录（"legacy"，没有记录
     "支持的威胁模型"）；标记保留，什么都没改名
 - pretty 输出：`Publish maintenance done: no pending local renames left.`，或 `Publish maintenance done: <n> pending local rename(s)
   left:` 之后每条一行 `  record <id> <P> (<reason>): <说明>`，`report_missing` 另有一行 `    hint: rss-ai-news rebuild-report
-  --publish-id <id> --output '<P>'`（或上面那句停下交接）；没有 `local_path` 的记录 `<P>` 显示为 `(no local_path)`。JSON：`summary.pending_renames_left[]`
+  --publish-id <id> --to-registered-path`；没有 `local_path` 的记录 `<P>` 显示为 `(no local_path)`。JSON：`summary.pending_renames_left[]`
   （`publish_record_id`、`local_path`（可为 null）、`temp_path`、`reason`、`detail`、`hint`），每条另有一个 `errors[]` 项（kind
   `publish_local_rename_pending`）
 
@@ -200,7 +216,18 @@ migration 0011 从 v0.10.4 遗留数据隔离的记录（"legacy"，没有记录
 
 ### `rebuild-report`
 - `--publish-id <I64>` **或** `--date <YYYY-MM-DD>`：互斥
-- `--output <PATH>`：写入文件；省略时 pretty 模式 stdout 只输出 Markdown 正文，JSON 模式放入 `summary.markdown`
+- `--output <PATH>`：写入文件；省略时（且没有 `--to-registered-path`）pretty 模式 stdout 只输出 Markdown 正文，JSON 模式放入 `summary.markdown`
+- `--to-registered-path`（R21-2，W1：路径不经人手）：写到该发布记录登记的报告路径（`local_path`，从数据库读出，不经显示、复制），
+  与 `--output <PATH>` 走同一套原子替换和下面的所有拒绝（包括那里的消息，其中仍写作 `rebuild-report --output <PATH>: …`，
+  `<PATH>` 即登记的路径）；summary 的 `output_path` 是写入的路径。需要 `--publish-id`，不能与 `--output` 或 `--date` 同用（clap
+  拒绝，exit 2）；会写文件，所以不接受 `--dry-run`（exit 2）。登记的路径是相对路径时（`local_output_dir` 配成相对路径），按当前
+  工作目录解析，与服务解析它的方式相同：在服务的工作目录（容器里即镜像的工作目录）中运行。在渲染之前拒绝、什么都不写（exit 1，
+  kind `rebuild_registered_path_unusable`）：
+  - 记录没有登记路径：`rebuild-report --to-registered-path: publish record <ID> has no registered report path; nothing was written
+    (stop and hand off)`；
+  - 登记的路径含控制字符（T2 之前登记的）：`rebuild-report --to-registered-path: the registered report path of publish record <ID>,
+    "<转义后的路径>", contains a control character (registered before such paths were rejected); nothing was written (stop and hand
+    off)`
   - 原子、持久地写入（R11-5，与发布写本地报告同一套步骤）：在同一目录建新的临时文件（`create_new`，Unix 上 0600）、写入并 fsync，
     再设最终权限（被替换文件的权限，否则该目录默认的创建权限）。Linux 上这一步经临时文件的一个描述符、按固定顺序完成（R13-1 /
     R14-1 / R15 / R17 / R18）：临时文件必须是只有一个名字的普通文件，以只读方式打开（R17-1 撤回了 R16 的读写打开），取它的 `flock`

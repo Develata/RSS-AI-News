@@ -30,7 +30,9 @@
   不给命令）、S2（二进制在改名之前核对 T 的 blob id，**只对 X4 撤回 P2**）、S3（第 14 轮的条件文字加一句：留下不受支持状态的
   runbook 步骤，按它对受支持的本地树做了什么来审；它对不受支持的源的影响仍在模型之外）；2026-12-01 R20：T1（决定能否删除、替换或
   强制的安全查询不用运维手打的值：取值来自数据库、以运维输入的整数记录 id 为键，做不到即停下交接；PostgreSQL URL 是服务自己的
-  `DATABASE_URL`，原样使用）、T2（配置校验拒绝报告路径模板里的控制字符））
+  `DATABASE_URL`，原样使用）、T2（配置校验拒绝报告路径模板里的控制字符）；2026-12-02 R21：W1（只按 id 的 CLI 入口：分类键、日期与
+  路径从不从显示复制进命令，`publish --from-record <ID>` 与 `rebuild-report --publish-id <ID> --to-registered-path`，runbook 只用
+  这两个入口与整数 id））
 - 来源：RSS-AI-News 审计报告 2026-11-21（main `f420d95`），§2 P1 第 5、6、7 项与 §2 表格"多报告重试会重复建 commit"；
   Codex 盲审与对抗核查均判 BLOCKER / SHOULD_FIX，复核后机制全部成立
 
@@ -376,7 +378,8 @@ R5-6 写回规则、R5-7 原子登记与 R5-9 发送前复核（演变过程见 
 报告改名失败。之后每次运行的 maintenance（`run_publish_maintenance`）处理提交已超过一个发布 lease 的待改名记录：临时文件仍在 → 改名
 就位（就是那次提交的内容，不需重渲染）；已有更晚提交的记录登记了同一路径（`superseded`，按提交顺序，R9 Q7）→ 丢弃临时文件、不覆盖
 更新的报告；临时文件已不在 → 目标文件的 git blob id 等于临时文件名里的 id（先前的改名已完成）才 fsync 目录、清标记；否则保留标记、
-报告 `publish_local_file_missing`（R9 Q5）；配置未变时，`rebuild-report --publish-id <id> --output <P>` 写回的就是提交的字节，下一次
+报告 `publish_local_file_missing`（R9 Q5）；配置未变时，`rebuild-report --publish-id <id> --to-registered-path`（R21-2；此前为
+`--output <P>`）写回的就是提交的字节，下一次
 maintenance 随之清标记（`a_missing_report_rebuilt_in_place_clears_its_pending_rename`）。每次至多取 500
 条，单条失败不中断其余（R9 Q8：此前每次 20 条，20 条永久失败会饿死第 21 条）；超过时以一个 `publish_local_rename_pending` 事件报告
 未处理的条数（`not_processed`）。maintenance 在每个阶段入口运行，`publish` / `publish-all` 还在 init 与终态短路之前先运行一次（R9 Q6，
@@ -391,8 +394,8 @@ R10-2（第 5 轮审查 BLOCKER 4）：只有"不存在"（`NotFound`）才算�
 R10-3（F2）：`rss-ai-news publish-maintenance` 只运行这一套 maintenance（回收过期 lease、终结耗尽的记录、完成待改名的本地报告，与阶段
 入口同一套改名、最终权限、fsync 与内容核对），只接受全局 flag，以写入方式打开存储、只处理本地文件；之后列出**所有**仍有
 `local_pending_rename` 的记录（不论多久之前提交），有任何一条即 exit 1，每条带原因：`within_lease`（提交不到一个发布 lease，未处理）、
-`not_taken`（超出一次 500 条）、`report_missing`（附 `rebuild-report --publish-id <id> --output '<P>'`，R20-3 起 P 为一个 shell
-单词）、`failed`（附错误）。回滚
+`not_taken`（超出一次 500 条）、`report_missing`（附 `rebuild-report --publish-id <id> --to-registered-path`，R21-3 起只有记录
+id、没有路径；R20-3 时为 `--output '<P>'`）、`failed`（附错误）。回滚
 （runbook 由实现者 B 维护）先停掉所有写入者、等满一个 lease，再运行它，exit 0 之后才导出；导出在仍有待改名记录时失败关闭，由导出
 自己计算 `superseded` 与生成 `rollback-files.sh` 的做法撤销（F2）。
 R11-1（第 6 轮两份报告的 BLOCKER 1）：改名的目标是临时文件所在目录里 `local_path` 的文件名——暂存时该目录已规范化，而 `local_path`
@@ -636,7 +639,7 @@ R20（第 15 轮；U1、U2 与 V2–V6 在 runbook，由实现者 B 按 T1 处�
   报告路径模板（`publish.template.path_template` 与分类的 `publish_override.path_template`，经 `validate_path_template`，与 `\`、
   `..` 的检查同一个函数）、分类 key（代入 `{category_key}`；`validate_category_key_path_safety` 原先只拒 `/`、`\` 与
   `.`/`..`/绝对路径，现在也拒控制字符：`category key "<key>" must not contain control characters …`）、输出根
-  `publish.local_output_dir`（只来自 app.toml，没有环境变量或命令行覆盖；登记的路径以它开头）。日期占位符只渲染数字。可打印的
+  `publish.local_output_dir`（只来自 app.toml，没有环境变量或命令行覆盖；登记的路径以它开头）。日期占位符只渲染数字与 ASCII 连字符（`{date}` 为 `YYYY-MM-DD`，其余只有数字）。可打印的
   非 ASCII（例如 `L'équipe`）照常允许。于是新登记的路径不会再含控制字符；T2 之前登记的含控制字符的路径见残留。
 - R20-2：cli-reference 写明四种内容拒绝都在第一次 `fchmod` 之前（V1），消息 3 涵盖 Linux 以外核对句柄打不开、读不到长度与读取
   出错（V2）。
@@ -646,7 +649,8 @@ R20（第 15 轮；U1、U2 与 V2–V6 在 runbook，由实现者 B 按 T1 处�
   settle 事件里的 `rss-ai-news --category '<key>' publish-audit`。P 含控制字符（T2 之前登记的）时不给命令、不原样打印控制字符：
   hint 为 `no command: the report path of publish record <id> contains a control character (registered before such paths were rejected); stop and hand off`，事件里的路径以转义形式出现。测试：`a_shell_word_is_read_back_as_itself`（`/bin/sh` 把每个单词原样
   打印回来）、`the_rebuild_hint_quotes_the_path`、`the_rebuild_hint_gives_no_command_for_a_path_with_a_control_character`（后两者在
-  65aeb0c 失败），`publish_cmd_tests` 的 hint 断言随之更新。
+  65aeb0c 失败），`publish_cmd_tests` 的 hint 断言随之更新。R21-3 取代了这里的 hint 形式与 `no command` 分支，后两个测试合为
+  `the_rebuild_hint_names_only_the_record`。
 
 测试（`crates/config`）：`path_templates_with_control_characters_are_rejected`（app 模板中的 tab、换行、回车各自被拒，诊断原文
 相同；分类覆盖模板中的同样被拒）、`category_keys_and_the_output_root_with_control_characters_are_rejected`、
@@ -663,12 +667,56 @@ R20（第 15 轮；U1、U2 与 V2–V6 在 runbook，由实现者 B 按 T1 处�
 `DATABASE_URL` 原样复制连到 `rss blue`、碰不到 `rss%20blue`；含百分号编码口令与 `?sslmode=disable` 的恢复库 URL 推导逐字节正确；
 非 UTF-8 终端会静默删掉 `é`，由闸门拦下。以往全部证明（E3 两方言、64 MiB 正确 T、NFS 失败关闭、X1、两方言回滚 e2e、`--force`、
 SQL 变异 32/32）在 R20 镜像上重跑通过；Linux 容器中整个工作区测试 1709 通过、0 失败。
+R21（第 16 轮；W1，Develata 2026-12-02 的决定：分类键、日期与路径从不从显示复制进命令。Y2、Y4、Z1–Z4 在 runbook，由实现者 B 处理）：
+- R21-1（Y1：sqlite3 交互模式把数字样的文本 `123` 显示为 `'123'`，而 `'123'` 正是另一个合法的键；PostgreSQL 的对齐输出补尾随空格）：
+  `publish --from-record <ID>` 从发布记录 `<ID>` 取分类与报告日期，等同 `--category <其键> publish --date <其日期>`，`--force`、
+  `--local-only` 照常。记录只提供这两个值，用哪条记录由等价命令决定：不带 `--force` 是当前 active render 版本的那一条（可能不是
+  `<ID>`），带 `--force` 新建一条；它不是 R1-P-S5 所说的定向续跑入口。键与加载的配置逐字节比较，从不退到唯一配置的分类。拒绝（都在
+  maintenance 与 `--force` 的 render trace 之前，不新增记录、规则版本或事件；与等价命令一样，此前已可写打开数据库）：记录不存在 →
+  `publish record not found: id:<ID>`；配置里没有该键（含控制字符或 NUL 的旧键在配置里不可能有，T2）→ `config: publish record <ID>
+  has category "<转义的键>", which the loaded configuration does not hold; nothing was published (stop and hand off)`；日期不是
+  `YYYY-MM-DD` → `config: invalid date "<转义的值>"; expected YYYY-MM-DD`；以上 exit 1。同时给全局 `--category` 或 `--date` →
+  exit 2，读配置之前：`publish --from-record takes the category and the date from the record; remove --category; nothing was run`
+  （或 `remove --date`）。`publish-all` 没有这个 flag（`publish` 的参数 `PublishOneArgs` 展开共享的 `PublishArgs`，再加这一个）。
+  summary 带 `from_record`，pretty 输出多一行 `  Record:   from publish record <ID>: category "<键>", date "<日期>"`（Rust 字符串转义）。
+- R21-2（Y3：从保存的 JSON 复制 hint 会把 `\"` 留成真的反斜杠，重建写到另一个文件）：`rebuild-report --publish-id <ID>
+  --to-registered-path` 写到记录登记的 `local_path`（从数据库读出，不经显示），与 `--output <P>` 同一套原子替换与拒绝（P 处是链接等
+  非普通文件时，消息仍写作 `rebuild-report --output <P>: …`）；省略 `--output` 的含义不变（stdout）。在渲染之前拒绝、什么都不写
+  （exit 1，kind `rebuild_registered_path_unusable`）：`rebuild-report --to-registered-path: publish record <ID> has no registered
+  report path; nothing was written (stop and hand off)`；`rebuild-report --to-registered-path: the registered report path of publish
+  record <ID>, "<转义的路径>", contains a control character (registered before such paths were rejected); nothing was written (stop
+  and hand off)`。需要 `--publish-id`，与 `--output`、`--date` 冲突，不接受 `--dry-run`。相对的登记路径按当前工作目录解析，与服务
+  相同。
+- R21-3（Y3、Z5、Z8）：`report_missing` 的 hint 与 `publish_local_file_missing` 事件里的命令只有记录 id：`rss-ai-news rebuild-report
+  --publish-id <id> --to-registered-path`。R20-3 的 `no command: …` 分支删去，因为 R21-2 的命令自己拒绝含控制字符的路径并让运维停下；
+  事件里这样的路径仍以转义形式出现。`publish-audit` 不能按记录 id 限定列表，settle 的列表命令改为 `rss-ai-news --category='<key>'
+  publish-audit`（`shell_word`，一个单词；键以 `-` 开头也作为值读入）；含控制字符的键（配置拒绝）给不带 `--category` 的
+  `rss-ai-news publish-audit`，不印出值。二进制里其余可复制的命令只带整数 id（`publish-audit --found <id>` / `--absent <id>`、
+  `reindex --abort <id>`）或占位符（`--commit <SHA>`）。
+- 测试（`crates/cli/tests/publish_cmd_tests.rs`）：`publish_from_record_publishes_the_records_own_category_and_date`（键 `123` 与
+  `'123'`、同一日期：`--from-record <123 的记录> --force` 只新建一条 `123` 记录，`'123'` 的记录与目录不变，输出转义地给出所用的
+  键与日期；不带 `--force` 的 `--from-record <'123' 的记录>` 就是那条记录）、`publish_from_record_refuses_an_unknown_record_or_an_unconfigured_category`
+  （只配置 `ai`；未知 id、`math`、`ai` 后跟 NUL、带换行的日期都被拒，三张表的行数与报告不变）、
+  `publish_from_record_refuses_a_given_category_or_date`、`rebuild_report_to_the_registered_path_writes_exactly_there`（含 `"`、`'`、
+  `$`、`\`、空格与 `é` 的登记路径得到提交的字节，目录里没有别的文件）、`rebuild_report_to_the_registered_path_refuses_what_it_cannot_write`
+  （无路径、含 Tab 的路径、链接）、`publish_maintenance_exits_1_while_a_report_is_not_in_place`（hint 原样解析执行，P 得到提交的字节，
+  下一次 maintenance 清标记）；`args_parsing_parses_the_id_only_flags`（clap 层的冲突、`publish-all` 不认 `--from-record`、`--dry-run`、
+  `--category=-x'y`）；`the_rebuild_hint_names_only_the_record`、`a_shell_word_is_read_back_as_itself`（每个单词 `$# = 1`，含空串）、
+  `the_audit_command_reads_back_as_three_words`（`/bin/sh` 读回整条命令）、`upgraded_legacy_record_holds_its_articles_until_an_operator_confirms`
+  （settle 理由全文）、`a_missing_report_with_a_control_character_in_its_path_is_shown_escaped`（P 含 Tab 时事件消息全文：路径转义、
+  命令只有 id）。11b706a 上：新 flag 的测试编译不过（flag 不存在）；`the_rebuild_hint_names_only_the_record` 与 settle 理由
+  全文的断言失败（Linux 容器，11b706a 的树加上这两处测试）。变异 19/19 被杀（macOS：hint 改回 `--output`、退到唯一的分类、忽略引号
+  或在 NUL 处截断的键比较、去掉 `--category` / `--date` 冲突（命令内与 clap）、不查日期、不报 `from_record`、Record 行不转义、不拒含
+  控制字符的登记路径、忽略 `--to-registered-path`、接受 `--dry-run`、去掉 `requires`、settle 的 `--category <词>` 两个词、控制字符
+  回退印出值、无路径也给 hint、事件里路径不转义）。
+- 实施者 B 的证明：〔待协调者填入：R21 镜像上 Y1–Y4 的证明与以往证明的重跑〕。
 J2（2026-11-27，仅文档；回滚 runbook 由实现者 B 维护）：撤回 I2 对目录情形的扩大，G2 的手工出口收回到 `report_missing`。R11-1 的
 "now resolves to the directory …"与"the directory <暂存目录> the report of <P> was staged in cannot be resolved"在回滚第 3 步都是
 停止：不改指链接、不重建、不清标记，回滚等人工处理。"the directory <P 所在目录> of the report path <P> cannot be resolved"按消息里的
 OS 错误处理：`No such file or directory` → 重建该目录后重跑；其它错误 → 排除原因后重跑；重跑出现 R11-1 的不一致时停止。
 I2（G2 的范围扩大，仅文档；目录情形已由 J2 撤回）：运维从不改指向链接，链接当前的目标为准。R11-1 拒绝的记录（"now resolves to the directory …"）与
-`report_missing` 一样走 G2 的手工出口：经当前链接 `rebuild-report --output <P>` → 核对快照 → 守卫式 UPDATE 恰好影响 1 行 → 重跑
+`report_missing` 一样走 G2 的手工出口：经当前链接 `rebuild-report --output <P>`（R21 起 `rebuild-report --publish-id <id>
+--to-registered-path`）→ 核对快照 → 守卫式 UPDATE 恰好影响 1 行 → 重跑
 maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的其它报告（第 7 轮 dry run BLOCKER；回滚步骤由实现者 B 维护）。
 **与决定的差异（待 Develata 签认）**：D2 写的是"下一次运行从快照重新生成缺失或过期的文件"。实现改为把提交时已持久的临时文件
 改名就位：它就是该记录提交时的那次渲染（重渲染需要分类显示名与标题，maintenance 拿不到；配置若已改，重渲染的字节也不同），提交
@@ -683,7 +731,8 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
 路径模板，再定向续跑**：
 1. 读出 `SELECT id, category_key, report_date, render_version, state, last_error_kind, unverified_write_path FROM publish_records
    WHERE id = <id>`。
-2. 恢复原配置后运行 `rss-ai-news --category <category_key> publish --date <report_date>`。定时运行只处理当天的日期，更早日期的
+2. 恢复原配置后运行 `rss-ai-news publish --from-record <id>`（R21-1，W1：分类与日期取自该记录，不从第 1 步的输出复制；等同
+   `--category <category_key> publish --date <report_date>`）。定时运行只处理当天的日期，更早日期的
    暂停记录不会自行续跑。
 3. 核对输出里的 `publish_record_id` 等于 `<id>`。幂等键含 render version：active render 版本变了时 init 会建一条新记录，原记录
    不被续跑，新记录也选不到原记录持有的文章；此时恢复原 render 版本再跑，或按下面的步骤终结原记录。
@@ -745,7 +794,7 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
 在此之内，同一临时文件的并发提交由 `flock` 串行——**只在 Linux 上**（其它 Unix 与 Windows 不取锁），且只约束同样取锁的本服务
 进程；途中目录被换成越界链接等检查—使用竞态按 plan/04 §4.1 的"已接受风险"处理。
 
-**残留（2026-11-25，R9 之后仍未处理；2026-11-26 R10、R11、R12 与 2026-11-27 R13、R14、R15、2026-11-28 R16、2026-11-29 R17、2026-11-30 R18 与 2026-12-01 R20 增补，每条待 Develata 的 D3 签认；D3：本版本引入的问题与承诺修复而未修复的问题
+**残留（2026-11-25，R9 之后仍未处理；2026-11-26 R10、R11、R12 与 2026-11-27 R13、R14、R15、2026-11-28 R16、2026-11-29 R17、2026-11-30 R18、2026-12-01 R20 增补与 2026-12-02 R21 更新，每条待 Develata 的 D3 签认；D3：本版本引入的问题与承诺修复而未修复的问题
 之外，v0.10.4 既有的问题一并列于此）**：
 - **"P 不存在"与改名之间的窗口**（R16，OUT_OF_MODEL（M1），b94d676 起即如此，待 Develata 的 D3 签认）：判断 P 不存在之后、改名之前
   在 P 处建的链接会被改名替换。
@@ -766,7 +815,9 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
   属组、权限与访问 / 默认 ACL；runbook 由实现者 B 维护）。
 - **T2 之前登记的含控制字符的路径**（R20 / T2，PRE_EXISTING，待 Develata 的 D3 签认）：R20-1 只阻止新登记；升级之前登记的
   `local_path` 或 `local_pending_rename` 里若有控制字符（例如 tab），这些记录一律停下交接——runbook 以只读、只按记录 id 的查询列出
-  它们（`char(9)` / `chr(9)` 等，不手打路径），在任何会输入或触碰该路径的步骤之前（runbook 由实现者 B 维护）。
+  它们（`char(9)` / `chr(9)` 等，不手打路径），在任何会输入或触碰该路径的步骤之前（runbook 由实现者 B 维护）。R21 起二进制也拒绝：
+  `rebuild-report --to-registered-path` 对这样的路径停下交接（R21-2），hint 不再印出路径（R21-3），`publish --from-record` 不接受配置里
+  没有的键（R21-1）。
 - **step 3 的遗留 `.exit` 与并发编号**（R17 / P3，PRE_EXISTING，低，待 Develata 的 D3 签认）：step-3 的编号只看 `.json`，遗留的
   `.exit` 会被覆盖；两个同时运行的 shell 可能取到同一编号。
 - **去掉属主读位的 umask**（R15 / L1 第 10 轮 (4)，L2 支持模型之外，待 Develata 的 D3 签认）：umask 去掉属主的读位（例如 `0477`）时，
@@ -854,7 +905,8 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
   找到。
 - **D2 的临时文件**：提交之前崩溃留下的临时文件（含报告内容、0600 隐藏文件）不自动清理；提交之后的临时文件由 maintenance 改名或丢弃。
 - **D2 的外部删除**：临时文件被外部删除、目标路径上不是提交的内容时，保留待改名标记并在每个阶段入口的 maintenance 报告
-  `publish_local_file_missing`，需运维 `rebuild-report --publish-id <id> --output <P>`（R9 Q5）；maintenance 不自动重新生成。渲染相关的
+  `publish_local_file_missing`，需运维 `rebuild-report --publish-id <id> --to-registered-path`（R9 Q5；R21-2 之前为
+  `--output <P>`）；maintenance 不自动重新生成。渲染相关的
   配置（显示名、模板）若在提交之后改过，重建的字节与临时文件名里的 blob id 不同，标记与事件会一直保留，直到同一路径上更晚的存储
   使其 `superseded`（丢弃、清标记）；运维接受时可以手工清空该行的 `local_pending_rename`。
 - **规范的远端路径只在发送时检查**（R9 Q2）：`join_path` 拒绝含空段或 `.` 段的最终路径（`render_relative_path` 不做规范化，空段与
@@ -936,7 +988,7 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
 - 迁移 0008 改变 `publish_max_attempts` 的含义：同一配置值下可用的总尝试次数变多（最多 4 × N）。
 - **已知限制（未在本 ADR 解决）**：各阶段都按本次运行 `init` 返回的 `publish_record_id` 领取，没有任何入口会自动续跑或
   终结一份停在中间阶段、且 lease 已清、阶段预算未耗尽的**更早日期**的记录。归属规则下这样的记录会一直持有其文章，
-  使它们进不了之后的报告，直到运维对该日期重跑 `publish --date <那天>`（续跑或失败后释放）或人工把记录置为 `failed`。
+  使它们进不了之后的报告，直到运维对该日期重跑 `publish --date <那天>`（R21-1 起 `publish --from-record <该记录的 id>`；续跑或失败后释放）或人工把记录置为 `failed`。
   此前同样的记录也不会被续跑，但文章仍可能被重复选入；现在改为"不重复、但需要人工收尾"。
 - **已知限制：`--force` 记录无法定向续跑（R1-P-S5，2026-11-22 记录，暂不新增 CLI 入口）**。force 记录的 render version
   是一次性的 `pending` trace 行。若它在 freeze 之后、预算未耗尽时停住（例如远端短暂失败），普通 `publish --date <那天>`
@@ -980,8 +1032,9 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
      第 3 步的 state 必须是第 1 步读到的那一个（四个非终态之一），不要改回 `state IN (…)`：那样会接受核对之后才到达的状态。
      同时清空 `unverified_write_path` / `unverified_write_blob_shas` / `unverified_write_authorized_at`：`operator_failed` 的行不再
      占用目的地，也不应留下候选或授权时刻（R6 的不变量）。
-  4. 再按需重新 `publish --date <那天> --force`。
-  按记录 ID（或原 render version）定向续跑的入口（如 `publish --record <id>`，沿用原目标与快照）列为后续行动。R8 P4（Develata
+  4. 再按需重新 `publish --from-record <id> --force`（R21-1：分类与日期取自该记录；此前写作 `publish --date <那天> --force`）。
+  按记录 ID（或原 render version）定向续跑的入口（如 `publish --record <id>`，沿用原目标与快照）列为后续行动；R21-1 的
+  `--from-record` 只取记录的分类与日期，不是这个入口。R8 P4（Develata
   批准为只读）：带恢复标记、lease 已过期的 `stored_local` force 记录（例如远端成功、回执写入失败，审查 #5）不必走上面的手写步骤——settle
   只读找到即推进为 `published_remote`，否则 `publish-audit --found` / `--absent` 确认；它从不被重新发送（恢复判定为缺失之后接着发送可能
   覆盖别人的文件）。上面的步骤只用于不带恢复标记的中间态 force 记录。
