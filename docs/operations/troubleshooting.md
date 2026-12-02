@@ -178,6 +178,19 @@ WHERE target_kind = 'article' AND target_id = ?;
 `getfacl`、`chown`、`setfacl`、`mkdir`）用下面的**取词查询**按 `<ID>` 生成的那个词，只粘贴它。SQL 在数据库的交互式会话里输入，
 不要写进 shell 命令行。
 
+这两条命令的回答（DR-R21-4，消息照原文引用）。`publish --from-record <ID>` 的 pretty 输出里有一行
+`  Record:   from publish record <ID>: category "<键>", date "<日期>"`（JSON 输出里是 `from_record`），说明它从这条记录取了哪个
+分类、哪一天：只用来核对，不抄。它在打开库、迁移之后先找这条记录，拒绝时什么都不发布，也不跑维护步骤：
+`publish record not found: id:<ID>`（exit 1）是 `<ID>` 不对或连错了库，**停下**；
+`config: publish record <ID> has category "<转义后的键>", which the loaded configuration does not hold; nothing was published (stop and hand off)`
+（exit 1，例如键里有 NUL 的旧记录）与 `config: invalid date "<转义后的值>"; expected YYYY-MM-DD`（exit 1）都**停下**交接。
+命令里多写了 `--category` 或 `--date` 时它在读配置之前就退出（exit 2，什么都没跑）：
+`publish --from-record takes the category and the date from the record; remove --category; nothing was run`（或 `remove --date`），
+`--date` 通常是 clap 的 `error: the argument '--from-record <ID>' cannot be used with '--date <DATE>'`：照手册的形式重打，不加这两个
+参数。`rebuild-report --publish-id <ID> --to-registered-path` 拒绝时同样什么都不写：没有登记路径、登记的路径含控制字符（两条消息
+见下面第 8 步 `publish_local_file_missing` 一条），或这条记录的分类不在当前配置里（`config: category "<键>" not found`，exit 1），
+都**停下**交接；P 不是普通文件时的拒绝见回滚第 3 步 `report_missing` 一条。
+
 会话、备份与恢复都只对**服务实际用的那个库**做，先核对它（DR-R21-1）。在 compose 目录里运行
 `docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T --entrypoint /bin/sh rss-ai-news-scheduler -c 'printf "%s\n" "$DATABASE_URL"'`，
 显示出来的那一行是服务拿到的 `DATABASE_URL`（宿主 shell 里 `export` 过的 `DATABASE_URL` 优先于 `.env`，所以不要直接抄 `.env`）：
@@ -396,7 +409,9 @@ shell 单词，只复制粘贴它。先用同一个 `<ID>` 跑上面的控制字
    与它们重叠的、升级前已冻结的新快照也会停在发送前等待。自动核对（settle）只在 GitHub 上找到报告时确认记录，从不释放文章：
    其余结果未知的记录——failed-unknown，以及带标记、lease 已过期的 `stored_local`，不论新旧——都由 `publish-audit` 列出，只能由
    运维用 `--found` / `--absent` 处理（R8 D1）。**分两次调用**（DR-R8-5）：
-   1. 先只列表：用同一服务跑 `rss-ai-news --config-dir /app/configs publish-audit`。列表**只读**打开数据库：不迁移、不轮换配置，
+   1. 先只列表：用同一服务跑 `rss-ai-news --config-dir /app/configs publish-audit`（settle 把记录交给运维时，消息里给的列表命令是
+      `rss-ai-news --category='<键>' publish-audit`，键含控制字符时是 `rss-ai-news publish-audit`；这里不带分类列出全部，不用从
+      消息里抄键，DR-R21-4）。列表**只读**打开数据库：不迁移、不轮换配置，
       迁移未全部应用时直接失败（exit 1，`migration failed: 4 migration(s) pending: [8, 9, 10, 11]`），什么都不写——所以它必须在第 7 步
       `migrate run` 和其后 `migrate check` exit 0 **之后**跑。每次调用只读一次 HEAD，所有证据固定在该提交上；每条记录列出 id、分类、
       状态、报告日期、`last_error`、记录的路径与候选（或 `none (legacy)`），证据按项列出，每项标明目的地、路径与提交：当前渲染路径与
@@ -438,7 +453,7 @@ shell 单词，只复制粘贴它。先用同一个 `<ID>` 跑上面的控制字
         被留下的记录，DR-R21-2），或 D 在
         `target_timezone` 里仍是今天时的 scheduler 运行——它们用同一个 active 键。换了日期的运行（例如第二天的 scheduler）为那一天新建
         记录，不碰这一条，它的快照仍占着其中的文章，第二天的日报选不到它们。D 过去之后要发送它只能手工
-        `rss-ai-news --config-dir /app/configs publish --from-record <ID>`（DR-R21-2），而且**先跑下面的同日查询**（`<ID>` 是这条被留下的 active 键记录，DR-R11-1、DR-R20-1）：
+        `rss-ai-news --config-dir /app/configs publish --from-record <ID>`（DR-R21-2；它拒绝时**停下**，消息见本清单开头的填值约定，DR-R21-4），而且**先跑下面的同日查询**（`<ID>` 是这条被留下的 active 键记录，DR-R11-1、DR-R20-1）：
         `o.id` 里除它本身以外没有别的已发布或未决记录，才可以手工发布。有别的记录（例如同一天另一条已由 `--found` 确认的 `--force`
         记录，写的是同一路径 P）就**不要发布**：这次发布会把那份已确认的报告替换成这条记录的快照，而目的地占用检查只拦其他分类的
         记录。参照下面 `--force` 记录的已知限制人工处理（先核实远端回执，再决定这条记录的去留），写进 handoff。`--force`
@@ -455,7 +470,8 @@ shell 单词，只复制粘贴它。先用同一个 `<ID>` 跑上面的控制字
         登记的路径是相对路径时按进程的工作目录解析，服务的容器以 `/app` 为工作目录，同服务一样）。它拒绝、什么都不写时**停下**交接：
         `rebuild-report --to-registered-path: publish record <ID> has no registered report path; nothing was written (stop and hand off)`，
         或登记的路径含控制字符（T2 之前登记的）时
-        `rebuild-report --to-registered-path: the registered report path of publish record <ID>, "<转义后的路径>", contains a control character (registered before such paths were rejected); nothing was written (stop and hand off)`。改名标记在报告就位之前一直保留（同样除非被同一路径更新的提交取代）。P 不是普通文件（符号链接、FIFO、socket、设备、目录）时这条命令拒绝、什么都不写，
+        `rebuild-report --to-registered-path: the registered report path of publish record <ID>, "<转义后的路径>", contains a control character (registered before such paths were rejected); nothing was written (stop and hand off)`，
+        或这条记录的分类不在当前配置里时 `config: category "<键>" not found`（DR-R21-4）。改名标记在报告就位之前一直保留（同样除非被同一路径更新的提交取代）。P 不是普通文件（符号链接、FIFO、socket、设备、目录）时这条命令拒绝、什么都不写，
         按回滚第 3 步的同一做法停下交接（DR-R11-3、DR-R21-3）。`publish_local_rename_pending` 的说明是 `now resolves to the directory …`（路径上
         的链接在提交之后改指过），或 `the directory <暂存> … was staged in cannot be resolved` 时，不要改指链接、不要重建、不要手工清
         标记：按回滚第 3 步的停下清单记下来，等人决定（DR-R13-1）。说明是 `the temp file <T> is <种类>, not a regular file; …` 时
@@ -529,7 +545,7 @@ shell 单词，只复制粘贴它。先用同一个 `<ID>` 跑上面的控制字
      那份：被 `--found` 确认的文章已是已发布，不会再入选，于是从当天的报告里消失（dry run #3，证明里实测复现）。被释放的文章留给
      之后的日报；若它们会在那之前掉出窗口，临时调大 `candidate_window_hours`，那次运行之后按下面的比较核对它们确实入报。
    - 只有一行、`o.id` 为空：**确认后立即补发**：`rss-ai-news --config-dir /app/configs publish --from-record <ID> --force`（`<ID>` 就是
-     锚行那条；分类与日期由程序从它取，DR-R21-2）。释放的记录若正是
+     锚行那条；分类与日期由程序从它取，DR-R21-2；它拒绝时什么都不发布，**停下**，消息见本清单开头的填值约定，DR-R21-4）。释放的记录若正是
      D 的 active 键记录，这个键已是终态（`failed`），普通 `publish` 只报 conflict；`--force` 新建一条 render 记录，并按此刻的窗口选稿，
      被释放的文章才不会在等下一份日报时掉出窗口。窗口是从运行时刻往前
      `candidate_window_hours`（默认 48）小时：更早的文章不会被选中，确有需要时临时调大 `candidate_window_hours` 再补发。
@@ -683,7 +699,7 @@ shell 单词，只复制粘贴它。先用同一个 `<ID>` 跑上面的控制字
         `rss-ai-news rebuild-report --publish-id <ID> --to-registered-path`：只含记录 id，不含路径，什么都不用从 JSON 里抄（DR-R21-2）。
         在服务的容器里运行它——登记的路径是相对路径时按进程的工作目录解析，服务的容器以 `/app` 为工作目录，同服务一样：
         `docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T --entrypoint /usr/local/bin/rss-ai-news rss-ai-news-scheduler --config-dir /app/configs rebuild-report --publish-id <ID> --to-registered-path`，
-        再运行 `publish-maintenance`。它拒绝、什么都不写时（没有登记路径，或登记的路径含控制字符；两条消息见上面第 8 步的
+        再运行 `publish-maintenance`。它拒绝、什么都不写时（没有登记路径、登记的路径含控制字符，或分类不在当前配置里；三条消息见上面第 8 步的
         `publish_local_file_missing` 一条）**停下**交接。`--to-registered-path` 与 `--output` 一样原子写入（R11-5）：在 P 的目录里新建一个临时文件（0600）写入并 fsync，按发布
         的同一规则给最终权限（沿用被替换文件的权限，没有旧文件时取该目录的默认创建权限；Linux 上经临时文件的一个描述符、按固定顺序
         做，R14-1、R15：先核对临时文件是普通文件、只有一个链接，给它加锁、设为 0600，**然后**才看 P、探测默认创建权限；P 的访问 ACL
