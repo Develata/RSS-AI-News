@@ -141,8 +141,8 @@ pub enum Command {
     Ingest(IngestArgs),
     /// 对待分析文章做 AI 摘要、打分与筛选
     AiRun(AiRunArgs),
-    /// 生成并发布单个分类的日报（需 --category 或仅有一个分类）
-    Publish(PublishArgs),
+    /// 生成并发布单个分类的日报（需 --category、--from-record 或仅有一个分类）
+    Publish(PublishOneArgs),
     /// 生成并发布所有分类的日报；远端发布合并为一次 commit
     PublishAll(PublishArgs),
     /// 列出结果未知（failed-unknown）的发布记录及远端只读证据；--found / --absent 由运维确认其结果
@@ -207,7 +207,7 @@ impl Command {
             Self::Reindex(_) | Self::ValidateConfig | Self::RecentEntries(_) | Self::Replay(_) => {
                 true
             }
-            Self::RebuildReport(args) => args.output.is_none(),
+            Self::RebuildReport(args) => args.output.is_none() && !args.to_registered_path,
             Self::Doctor(_)
             | Self::Migrate(_)
             | Self::Ingest(_)
@@ -271,6 +271,17 @@ pub struct PublishArgs {
     /// 为同一天再生成一份新的发布批次（旧记录保留）
     #[arg(long)]
     pub force: bool,
+}
+
+/// `publish`: the flags it shares with `publish-all`, and `--from-record`
+/// (R21-1, W1), which names one category and so only `publish` takes.
+#[derive(Args, Debug, Clone, Default)]
+pub struct PublishOneArgs {
+    #[command(flatten)]
+    pub shared: PublishArgs,
+    /// 分类与报告日期取自发布记录 <ID>，等同 --category <其分类> publish --date <其日期>；不能与 --category 或 --date 同用
+    #[arg(long = "from-record", value_name = "ID", conflicts_with = "date")]
+    pub from_record: Option<i64>,
 }
 
 /// `publish-audit` (R7 L3 / R8, ADR 0012 §3). Without a flag it lists the
@@ -400,6 +411,13 @@ pub struct RebuildReportArgs {
     /// 写入该文件；省略时 Markdown 输出到 stdout
     #[arg(long)]
     pub output: Option<PathBuf>,
+    /// 写回该发布记录登记的报告路径（原子替换）；需 --publish-id，不能与 --output 同用
+    #[arg(
+        long = "to-registered-path",
+        requires = "publish_id",
+        conflicts_with_all = ["output", "date"]
+    )]
+    pub to_registered_path: bool,
 }
 
 #[derive(Args, Debug, Clone)]

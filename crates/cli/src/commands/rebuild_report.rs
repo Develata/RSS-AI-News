@@ -87,13 +87,19 @@ pub async fn run(
                 idempotency_key: key,
             })?
     };
+    // R21-2: checked before anything is rendered.
+    let registered = if args.to_registered_path {
+        Some(registered_path(&record)?)
+    } else {
+        None
+    };
 
     let category = categories
         .iter()
         .find(|cat| cat.category.key == record.category_key)
         .ok_or_else(|| {
             CliError::Runtime(RuntimeError::Config(format!(
-                "category {} not found",
+                "category {:?} not found",
                 record.category_key
             )))
         })?;
@@ -112,7 +118,7 @@ pub async fn run(
         .await?
         .len();
     let markdown_bytes = u32::try_from(report.markdown_content.len()).unwrap_or(u32::MAX);
-    let (output_path, markdown) = match args.output.clone() {
+    let (output_path, markdown) = match registered.or_else(|| args.output.clone()) {
         Some(path) => {
             // R11-5: atomic and durable, never through a link or into a
             // FIFO: a path that exists must be a regular file.
@@ -133,6 +139,25 @@ pub async fn run(
         items: u32::try_from(items).unwrap_or(u32::MAX),
         markdown,
     })
+}
+
+/// R21-2 (W1): the report path publish record `record` registered, for
+/// `--to-registered-path`, so no path is copied by a human. Refused (nothing
+/// written; stop and hand off) when it registered none, or when the path
+/// holds a control character (registered before T2); shown escaped.
+fn registered_path(
+    record: &rss_ai_news_storage::PublishRecord,
+) -> Result<std::path::PathBuf, CliError> {
+    let id = record.id;
+    let reason = match record.local_path.as_deref() {
+        None | Some("") => format!("publish record {id} has no registered report path"),
+        Some(path) if path.chars().any(char::is_control) => format!(
+            "the registered report path of publish record {id}, {path:?}, contains a control \
+             character (registered before such paths were rejected)"
+        ),
+        Some(path) => return Ok(std::path::PathBuf::from(path)),
+    };
+    Err(CliError::RebuildRegisteredPathUnusable { reason })
 }
 
 /// R11-5: `--output` names a regular file or nothing: anything else that

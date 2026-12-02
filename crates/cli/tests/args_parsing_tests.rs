@@ -73,9 +73,10 @@ async fn args_parsing_parses_publish_with_local_only_and_force() {
     .expect("parse");
     match cli.command {
         Command::Publish(args) => {
-            assert_eq!(args.date.as_deref(), Some("2026-04-30"));
-            assert!(args.local_only);
-            assert!(args.force);
+            assert_eq!(args.shared.date.as_deref(), Some("2026-04-30"));
+            assert!(args.shared.local_only);
+            assert!(args.shared.force);
+            assert_eq!(args.from_record, None);
         }
         other => panic!("unexpected command: {other:?}"),
     }
@@ -628,6 +629,98 @@ fn processing_batch_sizes_have_explicit_bounds() {
             assert!(Cli::try_parse_from(["rss-ai-news", command, flag, size]).is_ok());
         }
     }
+}
+
+/// R21-1 / R21-2 (W1): the ID-only flags. `publish --from-record <ID>`
+/// parses, refuses `--date` and is unknown to `publish-all`;
+/// `rebuild-report --to-registered-path` needs `--publish-id`, refuses
+/// `--output` and does not take `--dry-run` (it writes). The top-level
+/// `--category` is beyond clap's conflicts (`publish` refuses it itself).
+/// R21-3 (Z5): `--category=<v>` takes a value with a leading `-`, which
+/// `--category <v>` does not.
+#[tokio::test]
+async fn args_parsing_parses_the_id_only_flags() {
+    let cli = Cli::try_parse_from(["rss-ai-news", "publish", "--from-record", "12", "--force"])
+        .expect("parse");
+    match cli.command {
+        Command::Publish(args) => {
+            assert_eq!(args.from_record, Some(12));
+            assert_eq!(args.shared.date, None);
+            assert!(args.shared.force);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+    let error = Cli::try_parse_from([
+        "rss-ai-news",
+        "publish",
+        "--from-record",
+        "12",
+        "--date",
+        "2026-05-18",
+    ])
+    .expect_err("conflict");
+    assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{error}");
+    let error = Cli::try_parse_from(["rss-ai-news", "publish-all", "--from-record", "12"])
+        .expect_err("unknown to publish-all");
+    assert_eq!(error.kind(), ErrorKind::UnknownArgument, "{error}");
+
+    let cli = Cli::try_parse_from([
+        "rss-ai-news",
+        "rebuild-report",
+        "--publish-id",
+        "12",
+        "--to-registered-path",
+    ])
+    .expect("parse");
+    match &cli.command {
+        Command::RebuildReport(args) => {
+            assert_eq!(
+                (
+                    args.publish_id,
+                    args.to_registered_path,
+                    args.output.as_deref()
+                ),
+                (Some(12), true, None)
+            );
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+    assert!(!cli.command.accepts_dry_run());
+    for argv in [
+        vec![
+            "rss-ai-news",
+            "rebuild-report",
+            "--publish-id",
+            "12",
+            "--to-registered-path",
+            "--output",
+            "p.md",
+        ],
+        vec!["rss-ai-news", "rebuild-report", "--to-registered-path"],
+        vec![
+            "rss-ai-news",
+            "--category",
+            "ai",
+            "rebuild-report",
+            "--date",
+            "2026-05-18",
+            "--to-registered-path",
+        ],
+    ] {
+        let error = Cli::try_parse_from(&argv).expect_err("rejected");
+        assert!(
+            matches!(
+                error.kind(),
+                ErrorKind::ArgumentConflict | ErrorKind::MissingRequiredArgument
+            ),
+            "{argv:?}: {error}"
+        );
+    }
+
+    let cli =
+        Cli::try_parse_from(["rss-ai-news", "--category=-x'y", "publish-audit"]).expect("parse");
+    assert_eq!(cli.category.as_deref(), Some("-x'y"));
+    assert!(Cli::try_parse_from(["rss-ai-news", "--category", "-x'y", "publish-audit"]).is_err());
 }
 
 /// R7 L3: `publish-audit` lists without a flag; `--found` and `--absent`
