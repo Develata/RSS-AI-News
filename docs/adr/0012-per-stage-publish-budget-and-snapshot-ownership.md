@@ -712,7 +712,17 @@ R21（第 16 轮；W1，Develata 2026-12-02 的决定：分类键、日期与路
   或在 NUL 处截断的键比较、去掉 `--category` / `--date` 冲突（命令内与 clap）、不查日期、不报 `from_record`、Record 行不转义、不拒含
   控制字符的登记路径、忽略 `--to-registered-path`、接受 `--dry-run`、去掉 `requires`、settle 的 `--category <词>` 两个词、控制字符
   回退印出值、无路径也给 hint、事件里路径不转义）。
-- 实施者 B 的证明：〔待协调者填入：R21 镜像上 Y1–Y4 的证明与以往证明的重跑〕。
+- 实施者 B 的证明（DR-R21-1..4，R21 镜像由 8718b14 构建；到 7c45af6 只改了两份 runbook 的正文，二进制相同）：
+  Y1：sqlite3 3.54.1 的默认输出把键 `123` 显示成 `'123'`；`publish --from-record <123 的记录> --force` 只新建一条键为
+  `31 32 33` 的记录，`'123'` 的记录与报告字节、旧的 `123` 记录前后不变。Y2：键为 `123\0old` 的旧记录被闸门拦下，`--from-record`
+  以"不在配置中"的消息拒绝，不跑 maintenance。Y3：从保存的 JSON 原样复制 hint，在服务容器（`/app`）里运行，按登记的字节（含
+  `"`、`'`、`$`、`\`、`é`）写回，不写别的文件；对照：在 `/` 下运行解析到别处。Tab 路径、无路径、空路径按原文拒绝。Y4：含
+  `?dbname=` 的恢复 URL 在 `pg_restore` 之前被 `current_database()` 检查拦下。runbook 引用的消息由脚本从文档取出、与二进制的
+  真实输出逐条对照（settle 列表提示只对照源码，由 `the_audit_command_reads_back_as_three_words` 覆盖；`remove --date` 由 clap
+  先报，`from_record` 的 JSON 键未实际产生）。按 id 生成的 shell 单词（`$5`、反引号、`\`、`'`、`"`、空格、`é`、开头的 `-`）
+  经 `/bin/sh` 读回自身。以往全部证明在 R21 镜像上重跑通过（含 NFS 失败关闭、S1、ACL、SQLite 与 PostgreSQL 的 e2e、SQL 变异
+  32/32）；第一轮的失败都在证明脚本的定位器（跟不上 R21 改写的文字），修正后重跑通过，失败的日志保留。Linux 容器的工作区测试在
+  7c45af6 上 1719 通过、0 失败；`timeout_kills_descendants` 需要容器里有 procps（`ps`、`kill`），缺少时在两个 SHA 上都失败。
 J2（2026-11-27，仅文档；回滚 runbook 由实现者 B 维护）：撤回 I2 对目录情形的扩大，G2 的手工出口收回到 `report_missing`。R11-1 的
 "now resolves to the directory …"与"the directory <暂存目录> the report of <P> was staged in cannot be resolved"在回滚第 3 步都是
 停止：不改指链接、不重建、不清标记，回滚等人工处理。"the directory <P 所在目录> of the report path <P> cannot be resolved"按消息里的
