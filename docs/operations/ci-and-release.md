@@ -402,6 +402,8 @@ docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
 #     清单第 8 步的同日守卫（锚行查询，DR-R20-1；只看有没有行、o.id 是否为空，不从结果里抄值）。一行都没有：<ID> 不对或
 #     连错了库，停下。只有锚行、o.id 为空：确认后立即补发，分类与日期由程序从这条记录取（DR-R21-2）：
 #     ... rss-ai-news-scheduler --config-dir /app/configs publish --from-record <ID> --force
+#     它被拒（exit 非 0：记录不存在、分类不在当前配置里、日期不对，或多写了 --category / --date）就停下，不改用
+#     --category / --date 重打；消息原文见 troubleshooting.md §升级 / 回滚清单的"这两条命令的回答"
 #     有 o.id 不为空的行（这一天已有已发布、已确认找到或仍未决的记录）：不要 --force（会覆盖当天已发布的报告），释放的
 #     文章留给之后的日报（必要时调大 candidate_window_hours）。两种情况都按第 8 步比较文章 id 集合（DR-R9-6；按文章 id
 #     关联，不按记录 id 先后）。两种情况下，以及当天任何 --found 确认过的记录：第 7 步之前用这条记录（--absent 或 --found

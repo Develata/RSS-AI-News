@@ -1166,7 +1166,9 @@ async fn settle_found_and_absent_are_guarded_by_failed_unknown() {
              lease_expires_at = ?, last_error_kind = 'remote_write_unverified', \
              unverified_write_path = 'p.md', unverified_write_blob_shas = 'a1' WHERE id = ?",
         )
-        .bind(now() - Duration::seconds(1))
+        // Expired relative to `at`, the instant the guards are asked at
+        // below, not to the wall clock: `at` was taken well before this.
+        .bind(at - Duration::seconds(1))
         .bind(id)
         .execute(&pool)
         .await
