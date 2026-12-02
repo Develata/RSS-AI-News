@@ -77,7 +77,7 @@
   与那条等价命令相同（不带 `--force` 时是当前生效的 render 版本那一条，可能不是 `<ID>` 本身；带 `--force` 时新建一条）。
   summary 里 `from_record` 为 `<ID>`，pretty 输出多一行 `  Record:   from publish record <ID>: category "<键>", date "<日期>"`
   （键与日期按 Rust 字符串转义写法显示，不会出现原始控制字符）。拒绝的情形：
-  - 同时给了全局 `--category` 或 `--date` → exit 2，在读取配置之前，`publish --from-record takes the category and the date from
+  - 同时给了全局 `--category` 或 `--date` → exit 2，在建日志文件（及其目录）、启动 metrics、读取配置之前（R22-2），`publish --from-record takes the category and the date from
     the record; remove --category; nothing was run`（或 `remove --date`），kind `publish_from_record_conflict`（`--date` 还会先被
     clap 以参数冲突拒绝）；`publish-all` 没有这个 flag；
   - 记录不存在 → exit 1，`publish record not found: id:<ID>`；
@@ -86,8 +86,11 @@
     published (stop and hand off)`；
   - 记录的日期不是 `YYYY-MM-DD` → exit 1，`config: invalid date "<转义后的值>"; expected YYYY-MM-DD`。
 
-  这些拒绝都在 maintenance 与 `--force` 的 render 版本登记之前，不新增记录、规则版本或事件，也不写报告；与等价命令一样，
-  此前已经以可写方式打开数据库（需要时执行迁移、登记配置版本）
+  后三种拒绝都在以可写方式打开数据库之后：与任何写命令一样，这一步可能执行迁移、登记当前配置版本（所以从配置里删掉了的分类，
+  被拒时也会先登记新配置；等价的 `--category <已删的分类>` 命令在打开数据库之前就退出，这一点不同）。它们都在 maintenance 与
+  `--force` 的 render 版本登记之前：不新增发布记录、render 版本或事件，也不写报告。"不跑 maintenance"只对这些拒绝成立：id
+  有效、其分类与日期遇到已有的 `failed` 记录时，先跑 maintenance，再给出原有的 `publish record is in conflicting state: failed`
+  （kind `publish_conflict`，exit 1）
 
 ### `publish-audit`
 报告是否已在远端未知的**未决写入**——failed-unknown（`failed` 且 `last_error_kind = remote_write_unverified`），以及带该标记、lease 已
