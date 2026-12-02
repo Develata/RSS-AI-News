@@ -881,11 +881,11 @@ shell 命令里填的值（`<P>`、`<T>`、`<目录>`、`<K>` 与 URL）写在�
 4. 把备份恢复到**新的空库或空目录**，校验后再切换；不要覆盖升级后的库，它留作对照：
    - PostgreSQL。`<恢复库 URL>` 由你写出（DR-R21-1）：与 `<升级后的库 URL>` 同一台服务器、同一用户与连接参数，库名
      `rss_ai_news_restored` 写在路径里；不要从服务的 URL 机械替换得出——查询串里的 `dbname=` 会盖过路径里的库名，`pg_restore` 就会
-     连进升级后的库。第二行用将要传给 `pg_restore` 的同一个 URL 核对它连到的库：必须 exit 0（不打印任何东西）；不是就**停下**，
-     不运行 `pg_restore`：
+     连进升级后的库。第二行用将要传给 `pg_restore` 的同一个 URL 核对它连到的库：没有输出（exit 0）才继续；打印 `STOP`（exit 1）
+     就**停下**，不运行 `pg_restore`（一条一条输入时也看得见；写成脚本时 `set -e` 在这一行停下）：
      ```sh
      createdb --maintenance-db='<升级后的库 URL>' -T template0 -E UTF8 rss_ai_news_restored
-     test "$(psql '<恢复库 URL>' -X -At -c 'SELECT current_database()')" = rss_ai_news_restored
+     test "$(psql '<恢复库 URL>' -X -At -c 'SELECT current_database()')" = rss_ai_news_restored || { echo 'STOP: this URL does not reach rss_ai_news_restored; do not run pg_restore' >&2; false; }
      pg_restore --exit-on-error --single-transaction --dbname '<恢复库 URL>' rss-ai-news-pre-<version>.dump
      psql '<恢复库 URL>' -c "SELECT version, success FROM _sqlx_migrations ORDER BY version"   # 只有 1–7，全为 t
      psql '<恢复库 URL>' -c "SELECT to_regclass('ai_fresh_share_state')"                       # 空：0009 的表不在
@@ -911,15 +911,15 @@ shell 命令里填的值（`<P>`、`<T>`、`<目录>`、`<K>` 与 URL）写在�
      一次写事务
    - 再确认恢复出的库还能重新升级：复制一份，用**升级后**的镜像对副本跑 `migrate run`（应 exit 0），然后删掉副本，恢复出的库本身
      仍是 1–7。服务的 `DATABASE_URL` 非空时优先于 `--db-path`，所以对副本运行时把它显式设成副本（PostgreSQL）或空（SQLite）：
-     不这样做，`migrate run` 打开的是服务的库，副本根本没被检查（DR-R21-1）。每一行都必须 exit 0，不是就停下。PostgreSQL
+     不这样做，`migrate run` 打开的是服务的库，副本根本没被检查（DR-R21-1）。每一行都必须 exit 0；核对行打印 `STOP` 就停下。PostgreSQL
      （`<副本 URL>` 同样由你写出，库名 `rss_ai_news_reupgrade_check`，见上面 `<恢复库 URL>`）：
      ```sh
      createdb --maintenance-db='<升级后的库 URL>' -T rss_ai_news_restored rss_ai_news_reupgrade_check
-     test "$(psql '<副本 URL>' -X -At -c 'SELECT current_database()')" = rss_ai_news_reupgrade_check
+     test "$(psql '<副本 URL>' -X -At -c 'SELECT current_database()')" = rss_ai_news_reupgrade_check || { echo 'STOP: this URL does not reach rss_ai_news_reupgrade_check' >&2; false; }
      docker compose -f docker-compose.scheduler.yml run --rm --no-deps -e DATABASE_URL='<副本 URL>' \
        --entrypoint /usr/local/bin/rss-ai-news rss-ai-news-scheduler --config-dir /app/configs migrate run
-     test "$(psql '<副本 URL>' -X -At -c 'SELECT max(version) FROM _sqlx_migrations')" = 11
-     test "$(psql '<恢复库 URL>' -X -At -c 'SELECT max(version) FROM _sqlx_migrations')" = 7
+     test "$(psql '<副本 URL>' -X -At -c 'SELECT max(version) FROM _sqlx_migrations')" = 11 || { echo 'STOP: the copy is not at 11' >&2; false; }
+     test "$(psql '<恢复库 URL>' -X -At -c 'SELECT max(version) FROM _sqlx_migrations')" = 7 || { echo 'STOP: the restored database is not at 7' >&2; false; }
      dropdb --maintenance-db='<升级后的库 URL>' rss_ai_news_reupgrade_check
      ```
      SQLite 用 `cp -a data-restored data-reupgrade-check`（`-a` 保留目录的属主、权限和 ACL；root 的 `cp -R` 会得到 root 的 0755 目录，
@@ -929,8 +929,8 @@ shell 命令里填的值（`<P>`、`<T>`、`<目录>`、`<K>` 与 URL）写在�
        -v "$PWD/data-reupgrade-check:/app/data-reupgrade-check" \
        --entrypoint /usr/local/bin/rss-ai-news rss-ai-news-scheduler --config-dir /app/configs \
        --db-path /app/data-reupgrade-check/rss-ai-news.db migrate run
-     test "$(sqlite3 -readonly data-reupgrade-check/rss-ai-news.db 'SELECT max(version) FROM _sqlx_migrations')" = 11
-     test "$(sqlite3 -readonly data-restored/rss-ai-news.db 'SELECT max(version) FROM _sqlx_migrations')" = 7
+     test "$(sqlite3 -readonly data-reupgrade-check/rss-ai-news.db 'SELECT max(version) FROM _sqlx_migrations')" = 11 || { echo 'STOP: the copy is not at 11' >&2; false; }
+     test "$(sqlite3 -readonly data-restored/rss-ai-news.db 'SELECT max(version) FROM _sqlx_migrations')" = 7 || { echo 'STOP: the restored database is not at 7' >&2; false; }
      rm -r data-reupgrade-check
      ```
 5. 把 `.env` / compose 改回旧版本，`docker compose -f docker-compose.scheduler.yml config --images` 确认显示的是旧镜像。
@@ -958,8 +958,7 @@ shell 命令里填的值（`<P>`、`<T>`、`<目录>`、`<K>` 与 URL）写在�
    标记脚本，同样在
    子 shell 里进入 `rollback-export/`（`rollback-data.sql` 在那里；`../data` 此时是第 6 步换上的恢复目录）：
    - SQLite：`(cd rollback-export && sqlite3 -bail ../data/rss-ai-news.db < rollback-mark.sqlite.sql)`
-   - PostgreSQL：先 `test "$(psql '<恢复库 URL>' -X -At -c 'SELECT current_database()')" = rss_ai_news_restored`（必须 exit 0，
-     DR-R21-1），再 `(cd rollback-export && psql '<恢复库 URL>' -X -v ON_ERROR_STOP=1 -f rollback-mark.pg.sql)`
+   - PostgreSQL：先 `test "$(psql '<恢复库 URL>' -X -At -c 'SELECT current_database()')" = rss_ai_news_restored || { echo 'STOP: this URL does not reach rss_ai_news_restored' >&2; false; }`（没有输出、exit 0 才继续；打印 `STOP` 就停下，DR-R21-1），再 `(cd rollback-export && psql '<恢复库 URL>' -X -v ON_ERROR_STOP=1 -f rollback-mark.pg.sql)`
 
    脚本在一个事务里：
    - 先把导出的文章**一次性**解析成恢复库里的文章 id：同一 id 且同一 `content_hash`，或同一 `canonical_link`（升级后被 reindex
