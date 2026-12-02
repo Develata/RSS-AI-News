@@ -697,15 +697,16 @@ R21（第 16 轮；W1，Develata 2026-12-02 的决定：分类键、日期与路
   `'123'`、同一日期：`--from-record <123 的记录> --force` 只新建一条 `123` 记录，`'123'` 的记录与目录不变，输出转义地给出所用的
   键与日期；不带 `--force` 的 `--from-record <'123' 的记录>` 就是那条记录）、`publish_from_record_refuses_an_unknown_record_or_an_unconfigured_category`
   （只配置 `ai`；未知 id、`math`、`ai` 后跟 NUL、带换行的日期都被拒，三张表的行数与报告不变）、
+  `publish_from_record_refused_runs_no_maintenance`（被拒时崩溃留下的待改名不被 maintenance 改名）、
   `publish_from_record_refuses_a_given_category_or_date`、`rebuild_report_to_the_registered_path_writes_exactly_there`（含 `"`、`'`、
   `$`、`\`、空格与 `é` 的登记路径得到提交的字节，目录里没有别的文件）、`rebuild_report_to_the_registered_path_refuses_what_it_cannot_write`
-  （无路径、含 Tab 的路径、链接）、`publish_maintenance_exits_1_while_a_report_is_not_in_place`（hint 原样解析执行，P 得到提交的字节，
+  （无路径、空路径、含 Tab 的路径、链接）、`publish_maintenance_exits_1_while_a_report_is_not_in_place`（hint 原样解析执行，P 得到提交的字节，
   下一次 maintenance 清标记）；`args_parsing_parses_the_id_only_flags`（clap 层的冲突、`publish-all` 不认 `--from-record`、`--dry-run`、
   `--category=-x'y`）；`the_rebuild_hint_names_only_the_record`、`a_shell_word_is_read_back_as_itself`（每个单词 `$# = 1`，含空串）、
   `the_audit_command_reads_back_as_three_words`（`/bin/sh` 读回整条命令）、`upgraded_legacy_record_holds_its_articles_until_an_operator_confirms`
   （settle 理由全文）、`a_missing_report_with_a_control_character_in_its_path_is_shown_escaped`（P 含 Tab 时事件消息全文：路径转义、
   命令只有 id）。11b706a 上：新 flag 的测试编译不过（flag 不存在）；`the_rebuild_hint_names_only_the_record` 与 settle 理由
-  全文的断言失败（Linux 容器，11b706a 的树加上这两处测试）。变异 19/19 被杀（macOS：hint 改回 `--output`、退到唯一的分类、忽略引号
+  全文的断言失败（Linux 容器，11b706a 的树加上这两处测试）。变异 21/21 被杀（macOS：hint 改回 `--output`、在查记录之前跑 maintenance、空的登记路径照写、退到唯一的分类、忽略引号
   或在 NUL 处截断的键比较、去掉 `--category` / `--date` 冲突（命令内与 clap）、不查日期、不报 `from_record`、Record 行不转义、不拒含
   控制字符的登记路径、忽略 `--to-registered-path`、接受 `--dry-run`、去掉 `requires`、settle 的 `--category <词>` 两个词、控制字符
   回退印出值、无路径也给 hint、事件里路径不转义）。
