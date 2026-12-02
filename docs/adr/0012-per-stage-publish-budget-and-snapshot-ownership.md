@@ -653,7 +653,16 @@ R20（第 15 轮；U1、U2 与 V2–V6 在 runbook，由实现者 B 按 T1 处�
 `printable_non_ascii_in_report_paths_is_accepted`；前两者在 1dcae76 失败（没有诊断），第三个是守卫。随仓库发布的两套示例配置
 （`app.toml.example` + `categories/ai.toml.example`，`app.daily-math.toml.example` + `categories/daily-math.toml.example`）用 R20 的
 二进制跑 `validate-config` 都是 exit 0（前者需要 `OPENAI_*` 与 `RSSHUB_BASE_URL` 设了值，否则只在 env 阶段报缺少）。实施者 B 的
-证明（DR-R20-3/4）：〔协调者合并时补〕。
+证明（DR-R20-3/4，R20 镜像，33107ab；其后到 f2c512e 只改文档）：T2——路径模板、分类键、输出根各含一个真实 Tab 时，`validate-config`
+（pretty 与 JSON）与升级第 6 步的 `migrate check` 都 exit 78、给出诊断原文；1dcae76 对同样的配置 exit 0、无诊断（R20-4 之后分类键诊断的来源
+`categories/<键>.toml` 里的控制字符也按转义写法显示）。R20-3——路径模板含 `$5` 与 `'` 时，两条真实 `report_missing` 记录的 hint 形如
+`--output 'output/CAT/q$5'\''x/20261111.md'`；一条原样粘进镜像里的 `/bin/sh`，一条在真实终端（pty）里逐键输入，各自在登记路径上
+重建出名字所记的字节，下一次 maintenance 清掉标记；用 SQL 造的 T2 之前的旧记录（路径含 Tab）：hint 与 `publish_local_file_missing`
+事件都是 `no command: … stop and hand off`，不含原始 Tab。T1——占用、同日守卫（含 `ci-and-release.md` 第 6a 步）、目录清单与 G2
+在真实终端里逐键输入 sqlite3 与 psql，对含 `$5`、反引号、`\`、`'`、空格与 `é` 的路径都查到正确的行，未知 id 没有锚行；服务的
+`DATABASE_URL` 原样复制连到 `rss blue`、碰不到 `rss%20blue`；含百分号编码口令与 `?sslmode=disable` 的恢复库 URL 推导逐字节正确；
+非 UTF-8 终端会静默删掉 `é`，由闸门拦下。以往全部证明（E3 两方言、64 MiB 正确 T、NFS 失败关闭、X1、两方言回滚 e2e、`--force`、
+SQL 变异 32/32）在 R20 镜像上重跑通过；Linux 容器中整个工作区测试 1709 通过、0 失败。
 J2（2026-11-27，仅文档；回滚 runbook 由实现者 B 维护）：撤回 I2 对目录情形的扩大，G2 的手工出口收回到 `report_missing`。R11-1 的
 "now resolves to the directory …"与"the directory <暂存目录> the report of <P> was staged in cannot be resolved"在回滚第 3 步都是
 停止：不改指链接、不重建、不清标记，回滚等人工处理。"the directory <P 所在目录> of the report path <P> cannot be resolved"按消息里的

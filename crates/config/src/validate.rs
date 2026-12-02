@@ -804,6 +804,41 @@ mod tests {
         );
     }
 
+    /// R20-4: a category key with a control character is reported without
+    /// printing one: the diagnostic's source is `categories/<key>.toml` with
+    /// the key escaped, and every field and message is free of control
+    /// characters too (here also an unknown placeholder name holding one).
+    /// The `\n` between the lines of the rendered report is the only one.
+    #[test]
+    fn diagnostics_never_print_a_control_character() {
+        let mut category = category("c\tat", "https://example.test/feed");
+        category.publish_override = Some(PublishOverride {
+            max_items_per_report: None,
+            min_importance_score: None,
+            include_unscored: None,
+            path_template: Some("custom/{a\tb}/{YYYYMMDD}.md".to_string()),
+        });
+
+        let error = run_structural_checks(&app(false), &[category], &EnvConfig::default())
+            .expect_err("a key with a tab is rejected");
+
+        let shown = error.to_string();
+        assert!(
+            !shown.chars().any(|ch| ch != '\n' && ch.is_control()),
+            "{shown:?}"
+        );
+        let ConfigError::ValidationFailed { report } = error else {
+            panic!("{error:?}");
+        };
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.source_file == "categories/c\\tat.toml"),
+            "{report:?}"
+        );
+    }
+
     /// R20-1 (T2): printable non-ASCII is not a control character: a path
     /// template, category key and output root with `L'équipe` pass.
     #[test]
