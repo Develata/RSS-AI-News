@@ -186,15 +186,16 @@ docker run --rm --env-file .env \
    `--found <ID>` / `--absent <ID>`。确认只在所有写者停着时做（第 4 步），每条确认之前重新列一次、在新列表上判断；写者运行时取的
    列表只供观察（DR-R10-3；跨机器墙钟回拨的残留见第 8 步）。`--found` 要求该路径在固定的 HEAD 上是普通文件，有候选的记录还要求文件是候选或候选出现在
    该路径的历史中，且只确认记录的路径；已知落地提交 H 不在最近的历史里时用 `--found <ID> --commit <H>`；记录了路径却没有候选的行
-   `--found` 一律被拒绝；legacy 记录的报告在另一仓库或分支时用 `--found <ID> --target '<owner/repo:branch>' --path '<P>' [--commit <SHA>]`（操作员自己给的证据，写在单引号里，DR-R21-2）
+   `--found` 一律被拒绝；legacy 记录的报告在另一仓库或分支时用 `--found <ID> --target='<owner/repo:branch>' --path='<P>' [--commit <SHA>]`（操作员自己给的证据，写在单引号里，DR-R21-2；`=` 连写，以 `-` 开头的路径也不会被当成选项，DR-R22-2）
    （`--target` 只用于 legacy 行，需 `--found` 与 `--path`）。`unknown` 证据项不是"不在"；"changed after its evidence was gathered"
    的拒绝要重新列出。限流等待中的 `publish` exit 1 不发送：之后对同一天再跑（同一个 active 键）才会发送那条记录，换了日期的运行
    不碰它，`--force` 记录连同一天的普通重跑也命中不了（DR-R10-4）。D 过去之后手工 `rss-ai-news --config-dir /app/configs publish --from-record <ID>`（分类与日期由程序从这条记录取，DR-R21-2；输出的
    `  Record:   from publish record <ID>: category "<键>", date "<日期>"` 一行只用来核对；它拒绝时——`publish record not found: id:<ID>`、
    `config: publish record <ID> has category "<转义后的键>", which the loaded configuration does not hold; nothing was published (stop and hand off)`、
    `config: invalid date "<转义后的值>"; expected YYYY-MM-DD`——什么都不发布，停下交接，DR-R21-4）之前，先用这条记录的
-   id 跑第 8 步的同日查询：`o.id` 里除它本身外还有已发布或未决的记录（例如同一天 `--found` 确认的 `--force` 记录）就不要发布，按
-   `--force` 记录的已知限制人工处理，写进 handoff（DR-R11-1）；`publish_local_file_missing` 按消息里的
+   id 跑第 8 步的同日查询：`o.id` 里除它本身外还有已发布或未决的记录（例如同一天 `--found` 确认的 `--force` 记录）就不要发布，停下交接、写进
+   handoff（DR-R11-1）；停在中间状态、没有恢复标记的 `--force` 记录也停下交接，不照 ADR 0012 的已知限制自己核对（那一步要抄
+   `local_path`，DR-R22-2）；`publish_local_file_missing` 按消息里的
    `rss-ai-news rebuild-report --publish-id <ID> --to-registered-path` 补救（只含记录 id，写回这条记录登记的路径，DR-R21-2；在服务的
    容器里运行：登记的相对路径按进程的工作目录解析，服务的容器以 `/app` 为工作目录；它说 `nothing was written (stop and hand off)`——
    没有登记路径，或路径含控制字符——或 `config: category "<键>" not found`（分类不在当前配置里，DR-R21-4）时停下交接；原子写入；Linux 上 P 有访问 ACL 时只在属主、属组都与新写的临时文件相同时保留它，否则拒绝、不替换，R13-1；比较的是临时文件的数字

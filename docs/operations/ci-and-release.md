@@ -392,7 +392,8 @@ docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
 #    --absent <ID>，每条一次调用；写者运行时的列表只供观察（DR-R10-3）。--found 要求普通文件、有候选时文件属于候选
 #    （或候选在该路径的历史中）且只确认记录的路径；已知落地提交 H 不在最近历史里时 --found <ID> --commit <H>；记录了
 #    路径却没有候选的行 --found 一律被拒绝；legacy 报告在另一仓库或分支时
-#    --found <ID> --target '<owner/repo:branch>' --path '<P>' [--commit <40 位 SHA>]（操作员自己给的证据，值写在单引号里，' 写成 '\''，DR-R21-2）。
+#    --found <ID> --target='<owner/repo:branch>' --path='<P>' [--commit <40 位 SHA>]（操作员自己给的证据，值写在单引号里，' 写成 '\''，
+#    与选项名用 = 连写，以 - 开头的路径也不会被当成选项，DR-R21-2、DR-R22-2）。
 #    unknown 证据项不是"不在"；
 #    "changed after its evidence was gathered" 要重新列出。优先处理文章仍在窗口内或与待发快照重叠的记录
 docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
