@@ -204,6 +204,70 @@ async fn a_database_without_a_regular_file_is_refused() {
     }
 }
 
+/// R23 (DB2, AC1): a database file with a second name (a hard link) is
+/// refused (exit 1, `database_identity_refused`, the message as specified):
+/// SQLite's `-wal` and `-shm` follow the name it opened, so the inode does
+/// not identify what a client of the other name sees. The database is in
+/// rollback-journal mode, so nothing at all is created. Once the second name
+/// is gone the same file reports its token.
+#[tokio::test]
+async fn a_hard_linked_database_is_refused_until_it_has_one_name() {
+    let temp = TempDir::new().expect("temp dir");
+    let db = temp.path().join("live.db");
+    let options = SqliteConnectOptions::new()
+        .filename(&db)
+        .create_if_missing(true);
+    let mut connection = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .expect("create");
+    sqlx::query("CREATE TABLE t (x TEXT)")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+    let other = temp.path().join("rss-ai-news.db");
+    fs::hard_link(&db, &other).unwrap();
+    write_config(temp.path(), db.to_str().unwrap(), "");
+    let listing = || {
+        let mut names: Vec<_> = fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = listing();
+
+    let error = database_identity::run(&identity_cli(temp.path()))
+        .await
+        .expect_err("refused");
+
+    assert_eq!(
+        (error.error_kind(), error.exit_code()),
+        ("database_identity_refused", ExitCode::RuntimeError)
+    );
+    let message = error.display_user();
+    let expected = |path: &Path| {
+        format!(
+            "database-identity: the SQLite database {:?} has 2 names (hard links); SQLite's -wal \
+             and -shm follow the name it is opened by, so it cannot be identified by its inode",
+            path.to_str().unwrap()
+        )
+    };
+    let canonical = fs::canonicalize(&db).unwrap();
+    assert!(
+        message == expected(&db) || message == expected(&canonical),
+        "{message}"
+    );
+    assert_eq!(listing(), before, "nothing created");
+
+    fs::remove_file(&other).unwrap();
+    let summary = database_identity::run(&identity_cli(temp.path()))
+        .await
+        .expect("one name: reported");
+    assert_eq!(summary.token, sqlite_token(&db, "UTF-8"));
+}
+
 /// R22 (X1): a database with pending migrations (an older schema) is
 /// reported; its migration history and its file are byte-for-byte unchanged.
 #[tokio::test]

@@ -67,8 +67,10 @@ fn refused(reason: String) -> CliError {
 
 /// `sqlite|<st_dev>|<st_ino>|<encoding>` for the `main` file SQLite reports
 /// (`std::fs::metadata`, so the numbers equal GNU `stat -c '%d'` / `'%i'`).
-/// Refused for an in-memory database and for a file that is not a regular
-/// one.
+/// Refused for an in-memory database, for a file that is not a regular one,
+/// and (R23, DB2) for a file with more than one name: SQLite's `-wal` and
+/// `-shm` follow the name it opened, so another name of the same inode can
+/// miss committed rows.
 fn sqlite_identity(file: &str, encoding: String) -> Result<DatabaseIdentitySummary, CliError> {
     if file.is_empty() {
         return Err(refused(
@@ -85,7 +87,13 @@ fn sqlite_identity(file: &str, encoding: String) -> Result<DatabaseIdentitySumma
             "the SQLite database {file:?} is not a regular file"
         )));
     }
-    let (dev, ino) = file_id(&metadata)?;
+    let (dev, ino, names) = file_id(&metadata)?;
+    if names != 1 {
+        return Err(refused(format!(
+            "the SQLite database {file:?} has {names} names (hard links); SQLite's -wal and -shm \
+             follow the name it is opened by, so it cannot be identified by its inode"
+        )));
+    }
     Ok(DatabaseIdentitySummary {
         token: format!("sqlite|{dev}|{ino}|{encoding}"),
         driver: "sqlite",
@@ -98,14 +106,15 @@ fn sqlite_identity(file: &str, encoding: String) -> Result<DatabaseIdentitySumma
     })
 }
 
+/// `(st_dev, st_ino, st_nlink)`.
 #[cfg(unix)]
-fn file_id(metadata: &std::fs::Metadata) -> Result<(u64, u64), CliError> {
+fn file_id(metadata: &std::fs::Metadata) -> Result<(u64, u64, u64), CliError> {
     use std::os::unix::fs::MetadataExt;
-    Ok((metadata.dev(), metadata.ino()))
+    Ok((metadata.dev(), metadata.ino(), metadata.nlink()))
 }
 
 #[cfg(not(unix))]
-fn file_id(_metadata: &std::fs::Metadata) -> Result<(u64, u64), CliError> {
+fn file_id(_metadata: &std::fs::Metadata) -> Result<(u64, u64, u64), CliError> {
     Err(refused(
         "a SQLite file's st_dev and st_ino exist on Unix only".to_string(),
     ))
