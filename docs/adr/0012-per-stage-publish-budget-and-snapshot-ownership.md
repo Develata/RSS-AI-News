@@ -717,7 +717,10 @@ R21（第 16 轮；W1，Develata 2026-12-02 的决定：分类键、日期与路
   回退印出值、无路径也给 hint、事件里路径不转义）。
 - 实施者 B 的证明（DR-R21-1..4，R21 镜像由 8718b14 构建；到 7c45af6 只改了两份 runbook 的正文，二进制相同）：
   Y1：二进制的行为由 `publish_from_record_publishes_the_records_own_category_and_date` 证明（键 `123` 与 `'123'`、同一日期：
-  `--from-record <123 的记录> --force` 只新建一条 `123` 记录，`'123'` 的记录与目录不变）；〔待协调者填入：Y1 按手册允许分支的重跑〕。Y2：键为 `123\0old` 的旧记录被闸门拦下，`--from-record`
+  `--from-record <123 的记录> --force` 只新建一条 `123` 记录，`'123'` 的记录与目录不变）；运维路径按手册允许的分支重跑（DR-R22-2，y123 51/0）：`123` 的锚点是一条已确认不存在的记录（状态与
+  `--absent` 留下的相同，由 SQL 设定），`'123'` 同日有一条已发布记录；真实终端里同日守卫对锚点只有一行、`o.id` 为空（sqlite3 3.54
+  显示为 `NULL`）；照印出的 `publish --from-record <ID> --force` 补发后，active 键核对、文章比对和之后的报告核对都按手册通过（之后的
+  报告核对当场执行，没有等那一天过去），磁盘上只新写了 `123` 的报告，`'123'` 的报告字节和两条旧记录都不变。Y2：键为 `123\0old` 的旧记录被闸门拦下，`--from-record`
   以"不在配置中"的消息拒绝，不跑 maintenance。Y3：从保存的 JSON 原样复制 hint，在服务容器（`/app`）里运行，按登记的字节（含
   `"`、`'`、`$`、`\`、`é`）写回，不写别的文件；对照：在 `/` 下运行解析到别处。Tab 路径、无路径、空路径按原文拒绝。Y4：含
   `?dbname=` 的恢复 URL 在 `pg_restore` 之前被 `current_database()` 检查拦下。runbook 引用的消息由脚本从文档取出、与二进制的
@@ -752,7 +755,29 @@ R22（第 17 轮；Develata 2026-12-03 的决定 X1–X3）：
   database_identity_pg_tests.rs`，ignored 通道）：`the_postgres_token_is_the_identity_sql_and_names_the_database`（只读连接上的标记
   等于直接执行同一 SQL 的结果，前缀是库名的 hex 与库的 oid，`rule_versions` 与 `_sqlx_migrations` 行数不变；同一服务器上另一个库
   的标记不同）。新命令的测试在 6e9435c 上编译不过（命令不存在）。变异（cargo-mutants 27.1.0，两个新文件，macOS）：13 个被杀、0 个漏掉、6 个编译不过（`Default::default()` 替换），只在非 Unix 上编译的 `file_id` 的 4 个不计；cargo-mutants 不改 SQL 常量，手工把 `POSTGRES_IDENTITY_SQL` 里的 hex 编码去掉，PostgreSQL 测试失败。
-- 实施者 B 的证明：〔待协调者填入：R22 镜像上 AA1–AA3 与 UTF-16 标记停下的证明，以往证明的重跑〕。
+- 实施者 B 的证明（DR-R22-1..7，R22 镜像由 1dc43e6 构建；到 99294d2 只改了 runbook 的正文，二进制相同）：
+  - AA1（12/0）：配置能过 `validate-config`，`report_template` 里含 `[database]` 与 `sqlite_path = "data/archive.db"` 两行，两个库
+    文件都在；ebd5f9e 的 Perl 探针选中 archive.db（对照），标记指向 `data/rss-ai-news.db`；手册的核对行在 `<库>` 写 archive.db 时
+    STOP、写 rss-ai-news.db 时通过；两个库的字节不变；v0.10.4 的库（版本 1–7）照常报告、迁移历史不变；`DATABASE_URL` 指向不存在的
+    文件时命令失败、不建文件、核对行 STOP；非空 `DATABASE_URL` 优先，设成空值时回落到 `sqlite_path`；UTF-16le 库的标记设备号与
+    inode 都对，核对行照样 STOP。
+  - AA2（8/0，PostgreSQL 16）：`//news`（SQLx 打开 `news`，libpq 打开 `/news`）与宿主上指向另一集群的 `db`（库名与 oid 相同、启动
+    时刻不同）都 STOP，`set -e` 停在 `pg_dump` 之前，没有 dump；两边一致时 `pg_dump` 写出 `news` 库；两边都连不上时 STOP（对照：
+    裸的 `test "$(…)" = "$(…)"` 放行两个空输出，所以手册要求两边都执行成功、PostgreSQL 的标记非空）。核对行里的 SQL 与
+    `POSTGRES_IDENTITY_SQL` 逐字节相同。
+  - AA3（10/0）：挂载 `./daily:/app/output`、宿主上另有陈旧的 `./output/AI/p.md`：服务容器里的 `ls`、`stat`、`mkdir` 作用于服务的
+    文件，陈旧文件的字节、属主、权限不变，`./output` 下没有新建任何东西；旧的 `P_HOST` 词指向陈旧文件（对照）；手册里没有
+    `--user 0` 与 `/usr/bin/chown`。
+  - DR-R22-7（协调者判为阻断：看 ACL 改成停下之后，R13-1 一支仍让运维决定 chown，而 chown 会改变谁能读 P）：这一支与 T 的不可改
+    标志都改为看一眼写进 handoff、停下交接；acl_disposition 7/0（以停下结尾、不印出 chown / `setfacl` / `getfacl` / `--user 0`，
+    停下后 maintenance 照旧拒绝，P 的 ACL、属主与字节不变）、rollback_evidence 9/0。
+  - z4e22（7/0）以核对行重跑 Z4 的五个场景（`DATABASE_URL` 优先、空值回落、`?mode=rwc` 被当成文件名而 STOP 且不建文件、服务读
+    `/app/.env`、重升级块）。
+  - 以往证明在 99294d2 上重跑通过（y123 51/0、NUL 闸门 21/0、PostgreSQL 词会话的编码 8/0、重升级副本 6/0、SQLite 与 PostgreSQL
+    的回滚 e2e 106/0 与 103/0、SQL 变异 32/32 等）；第一轮的失败都在证明脚本的定位器（核对行里的 `psql '<URL>' -X -At` 先被匹配），
+    只改定位器后重跑通过，失败的日志保留。
+  - 未覆盖：宿主一侧的 `stat`、`psql`、`pg_dump` 在 Linux 容器里模拟，不是真实宿主；核对行没有在 e2e 回滚证明里执行。Linux 容器的
+    工作区测试在 1dc43e6 上 1730 通过、0 失败。
 J2（2026-11-27，仅文档；回滚 runbook 由实现者 B 维护）：撤回 I2 对目录情形的扩大，G2 的手工出口收回到 `report_missing`。R11-1 的
 "now resolves to the directory …"与"the directory <暂存目录> the report of <P> was staged in cannot be resolved"在回滚第 3 步都是
 停止：不改指链接、不重建、不清标记，回滚等人工处理。"the directory <P 所在目录> of the report path <P> cannot be resolved"按消息里的
@@ -837,7 +862,7 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
 在此之内，同一临时文件的并发提交由 `flock` 串行——**只在 Linux 上**（其它 Unix 与 Windows 不取锁），且只约束同样取锁的本服务
 进程；途中目录被换成越界链接等检查—使用竞态按 plan/04 §4.1 的"已接受风险"处理。
 
-**残留（2026-11-25，R9 之后仍未处理；2026-11-26 R10、R11、R12 与 2026-11-27 R13、R14、R15、2026-11-28 R16、2026-11-29 R17、2026-11-30 R18、2026-12-01 R20 增补与 2026-12-02 R21 更新，每条待 Develata 的 D3 签认；D3：本版本引入的问题与承诺修复而未修复的问题
+**残留（2026-11-25，R9 之后仍未处理；2026-11-26 R10、R11、R12 与 2026-11-27 R13、R14、R15、2026-11-28 R16、2026-11-29 R17、2026-11-30 R18、2026-12-01 R20 增补、2026-12-02 R21 更新与 2026-12-03 R22 增补，每条待 Develata 的 D3 签认；D3：本版本引入的问题与承诺修复而未修复的问题
 之外，v0.10.4 既有的问题一并列于此）**：
 - **"P 不存在"与改名之间的窗口**（R16，OUT_OF_MODEL（M1），b94d676 起即如此，待 Develata 的 D3 签认）：判断 P 不存在之后、改名之前
   在 P 处建的链接会被改名替换。
@@ -861,6 +886,18 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
   它们（`char(9)` / `chr(9)` 等，不手打路径），在任何会输入或触碰该路径的步骤之前（runbook 由实现者 B 维护）。R21 起二进制也拒绝：
   `rebuild-report --to-registered-path` 对这样的路径停下交接（R21-2），hint 不再印出路径（R21-3），`publish --from-record` 不接受配置里
   没有的键（R21-1）。
+- **ACL 不能保留与 T 的不可改标志只由交接处理**（R22 / X2，DR-R22-7，待 Develata 的 D3 签认）：这两种拒绝，runbook 只在服务容器里
+  看 T 的权限与 P 的数字属主、属组，写进 handoff，然后停下交接，不给 `chown`、`setfacl` 或清标志的命令：看 ACL 要 `getfacl`（服务镜像
+  里没有），清标志要宿主路径与 `CAP_LINUX_IMMUTABLE`，不看 ACL 就改 P 的属主可能让别人读到原来读不到的报告。处置由接手的人在宿主上
+  做。
+- **身份核对的范围**（R22 / X1，待 Develata 的 D3 签认；以下都是失败关闭）：
+  - 只在 v0.11 镜像下用：回滚第 5 步换回 v0.10.4（没有 `database-identity`）之后不再核对，恢复出的库由第 4 步的库名核对与第 6 步
+    固定的 `data/` 切换保证。
+  - SQLite 比较宿主上的 `stat` 与服务容器里的 `st_dev` / `st_ino`，要求宿主看到的就是服务挂载的那个文件（Linux 宿主上的绑定挂载或
+    本地具名卷）；其它挂载上两边可能不同，结果是停下。宿主一侧只在 Linux 容器里模拟过。
+  - PostgreSQL 两边相等只在 16 上测过；标记里的启动时刻是 `extract(epoch …)::text`，其它版本或会话设置下两边的文本若不同，结果是
+    停下。只能经 compose 网络访问的库，宿主上的 psql 到不了，核对行停下；把回滚说明里 `docker run -it` 的临时容器当作 psql 放进
+    `$(…)`，没有 TTY 也会失败而停下。
 - **step 3 的遗留 `.exit` 与并发编号**（R17 / P3，PRE_EXISTING，低，待 Develata 的 D3 签认）：step-3 的编号只看 `.json`，遗留的
   `.exit` 会被覆盖；两个同时运行的 shell 可能取到同一编号。
 - **去掉属主读位的 umask**（R15 / L1 第 10 轮 (4)，L2 支持模型之外，待 Develata 的 D3 签认）：umask 去掉属主的读位（例如 `0477`）时，
