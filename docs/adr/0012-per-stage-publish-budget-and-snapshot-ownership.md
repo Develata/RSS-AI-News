@@ -726,6 +726,33 @@ R21（第 16 轮；W1，Develata 2026-12-02 的决定：分类键、日期与路
   经 `/bin/sh` 读回自身。以往全部证明在 R21 镜像上重跑通过（含 NFS 失败关闭、S1、ACL、SQLite 与 PostgreSQL 的 e2e、SQL 变异
   32/32）；第一轮的失败都在证明脚本的定位器（跟不上 R21 改写的文字），修正后重跑通过，失败的日志保留。Linux 容器的工作区测试在
   7c45af6 上 1719 通过、0 失败；`timeout_kills_descendants` 需要容器里有 procps（`ps`、`kill`），缺少时在两个 SHA 上都失败。
+R22（第 17 轮；Develata 2026-12-03 的决定 X1–X3）：
+- X1（AA1、AA2、AB2）：只读命令 `rss-ai-news database-identity` 报告服务会打开的数据库。配置、`DATABASE_URL`（非空时优先）与
+  `--db-path` 与其它命令同样解析（`resolve_storage_url`）；以只读方式打开，不迁移、不登记配置版本、不写，不新建 SQLite 文件，也不
+  检查迁移状态，所以任何 schema 版本都能报告；接受 `--dry-run`。pretty 输出恰好一行 ASCII，日志在 stderr。SQLite 为
+  `sqlite|<st_dev>|<st_ino>|<encoding>`：文件是所开连接上 `PRAGMA database_list` 的 `main` 行，`st_dev` / `st_ino` 取自它的
+  `std::fs::metadata`（十进制，与 GNU `stat -c '%d'` / `'%i'` 相同），`<encoding>` 是 `PRAGMA encoding` 原文；内存库或不是普通
+  文件时拒绝（exit 1，kind `database_identity_refused`）。PostgreSQL 为 `POSTGRES_IDENTITY_SQL` 的唯一值，原文执行：
+  `SELECT 'postgres|' || encode(convert_to(current_database(), 'UTF8'), 'hex') || '|' || d.oid::text || '|' || extract(epoch FROM pg_postmaster_start_time())::text FROM pg_database d WHERE d.datname = current_database()`；
+  库名写成 UTF-8 的 hex，与客户端编码、尾随换行无关，两个连接只有到达同一服务器实例上的同一个库时才相等。JSON 另带 `driver` 与
+  各自的字段（`path` / `dev` / `ino` / `encoding`，或 `database` / `oid` / `postmaster_start_epoch`）。它取代 runbook 从宿主推断
+  服务所用的文件或 URL：Perl 扫描 `app.toml` 会读到多行 `report_template` 里的 `[database]` / `sqlite_path`（AA1）；SQLx 0.9.1
+  去掉路径开头的所有 `/`（`//news`）、宿主 DNS 也可能到另一个集群（AA2）。runbook 在服务容器里取这个标记，与运维客户端看到的
+  比较，不同即停（runbook 由实现者 B 维护）。SQLite 的步骤只支持 UTF-8 库，标记里的编码保证这一点。
+- X2（宿主上的报告文件操作在服务容器里做，ACL 的查看与修改停下交接）与 X3（不阻断的发现只做删除或一行的修正，需要新步骤的进
+  §3 残留与发布说明）由实现者 B 与协调者执行。
+- 测试（`crates/cli/tests/database_identity_cmd_tests.rs`，Unix）：`the_sqlite_token_is_the_configured_files_identity`（标记等于所配
+  文件的元数据；pretty 只有这一行；JSON 字段）、`a_database_section_inside_a_template_does_not_move_the_identity`（AA1：多行
+  `report_template` 里有 `[database]` 与 `sqlite_path = "<archive>"`，两个文件都在，标记是真正所配的那个）、
+  `a_non_empty_database_url_wins_over_sqlite_path`、`an_empty_database_url_falls_back_to_sqlite_path`（子进程里设定
+  `DATABASE_URL`；设了但为空等于没设）、`a_missing_database_is_refused_and_not_created`（连 `-wal` / `-shm` 也不建）、
+  `a_database_without_a_regular_file_is_refused`（`:memory:`、`/dev/null`，消息原文）、`an_older_schema_is_reported_and_left_unchanged`
+  （有待执行迁移的库照常报告，库文件字节与迁移历史不变）、`a_utf16_database_reports_its_encoding`（`UTF-16le`）、
+  `database_identity_accepts_dry_run`；`a_postgres_token_is_parsed_or_refused`（单元测试）；PostgreSQL（`crates/storage/tests/
+  database_identity_pg_tests.rs`，ignored 通道）：`the_postgres_token_is_the_identity_sql_and_names_the_database`（只读连接上的标记
+  等于直接执行同一 SQL 的结果，前缀是库名的 hex 与库的 oid，`rule_versions` 与 `_sqlx_migrations` 行数不变；同一服务器上另一个库
+  的标记不同）。新命令的测试在 6e9435c 上编译不过（命令不存在）。变异（cargo-mutants 27.1.0，两个新文件，macOS）：13 个被杀、0 个漏掉、6 个编译不过（`Default::default()` 替换），只在非 Unix 上编译的 `file_id` 的 4 个不计；cargo-mutants 不改 SQL 常量，手工把 `POSTGRES_IDENTITY_SQL` 里的 hex 编码去掉，PostgreSQL 测试失败。
+- 实施者 B 的证明：〔待协调者填入：R22 镜像上 AA1–AA3 与 UTF-16 标记停下的证明，以往证明的重跑〕。
 J2（2026-11-27，仅文档；回滚 runbook 由实现者 B 维护）：撤回 I2 对目录情形的扩大，G2 的手工出口收回到 `report_missing`。R11-1 的
 "now resolves to the directory …"与"the directory <暂存目录> the report of <P> was staged in cannot be resolved"在回滚第 3 步都是
 停止：不改指链接、不重建、不清标记，回滚等人工处理。"the directory <P 所在目录> of the report path <P> cannot be resolved"按消息里的
