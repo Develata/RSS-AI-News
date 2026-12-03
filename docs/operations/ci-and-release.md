@@ -361,8 +361,9 @@ docker compose -f docker-compose.scheduler.yml pull
 #    `stop -t <秒>` 给足时间；`stop` 返回成功后再迁移
 docker compose -f docker-compose.scheduler.yml stop rss-ai-news-scheduler
 
-# 4. 备份数据库（回滚只能靠它；清单第 5 步）：备份服务实际用的库（先按清单开头核对，DR-R21-1）。SQLite 把核对过的库文件
-#    及 -wal/-shm 整组复制到单独目录，PostgreSQL 用 pg_dump 连服务拿到的 URL（不用宿主 shell 的 $DATABASE_URL）
+# 4. 备份数据库（回滚只能靠它；清单第 5 步）：备份服务实际用的库（先做清单开头的身份核对：database-identity 与宿主一侧
+#    比对，不一致或报错就停下，DR-R21-1、DR-R22-4）。SQLite 把核对过的库文件及 -wal/-shm 整组复制到单独目录，PostgreSQL 用
+#    pg_dump 连刚核对过的同一个服务 URL（不用宿主 shell 的 $DATABASE_URL）
 
 # 5. 预检，再用同一服务一次性 migrate；entrypoint 换成 CLI，版本与随后启动的 scheduler 相同。
 #    migrate check：exit 0 = 无待应用迁移，跳过 migrate run；migrate_check_pending 且待应用集合恰为本次的

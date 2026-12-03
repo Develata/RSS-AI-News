@@ -176,7 +176,7 @@ docker run --rm --env-file .env \
    `docker ps` 里没有其它 `rss-ai-news` 容器仍在跑 job；同时停掉宿主 cron / systemd timer，以及任何手工 writer
    （手工 `run`、`backfill`、`reindex`、`decision-run` 等）。
 5. **只跑一次显式迁移**：先按 [./troubleshooting.md](./troubleshooting.md) §升级 / 回滚清单 备份数据库（备份的是服务实际用的库：
-   先按清单开头核对，SQLite 看服务按自己的规则打印的库文件、宿主上 `stat` 比对一致，PostgreSQL 用服务拿到的 URL，DR-R21-1）并用 `migrate check`
+   先做清单开头的身份核对：服务用 `database-identity` 报告它打开的库，与宿主上 `stat` 看到的 `<库>`（SQLite）或 psql 经服务拿到的 URL 看到的库（PostgreSQL）比对，不一致或报错就停下，`pg_dump` 用同一个 URL，DR-R21-1、DR-R22-4）并用 `migrate check`
    预检（回滚只能靠这份备份，CLI 没有 down 迁移）；再用上面的 compose 一次性 `migrate run`，之后 `migrate check` 应 exit 0。
    各步逐条执行，任一步失败即停。若仍报活动 reindex job，
    写者已停、新二进制又不能续跑它，只能用新二进制 `reindex --abort <id>` 中止后再 `migrate run`。
