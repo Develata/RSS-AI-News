@@ -198,14 +198,20 @@ WHERE target_kind = 'article' AND target_id = ?;
 会话、备份与恢复都只对**服务实际用的那个库**做（DR-R21-1）。用 v0.11 的镜像时（升级各步，回滚第 1–3 步，以及回滚第 3 步里
 "从备份恢复、复制或迁移过输出目录之后"那次 maintenance 之前），由服务自己报告它打开的是哪个库（DR-R22-4）：
 `docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T --entrypoint /usr/local/bin/rss-ai-news rss-ai-news-scheduler --config-dir /app/configs database-identity`
-只读打开服务会打开的那个库（不迁移、不登记配置版本、不新建文件），输出一行**身份标记**：SQLite 是
+只读打开服务会打开的那个库（不迁移、不登记配置版本、不新建库文件；WAL 库上可能建出或留下 `-wal` / `-shm`，属主是服务的用户，与服务自己打开时一样，DB3），输出一行**身份标记**：SQLite 是
 `sqlite|<设备号>|<inode>|<编码>`，PostgreSQL 是 `postgres|<库名的十六进制>|<库的 oid>|<服务器的启动时刻>`。**身份核对**：每一次
 打开库的交互式会话、备份、全库闸门、取词查询与 G2 之前，以及信任 `<库>` 之前，在 compose 目录里运行下面对应的一行。没有输出
-（exit 0）才继续；打印 `STOP`（exit 1）就**停下**交接——任何一边报错、没有输出，也是 `STOP`：`database-identity` 自己拒绝
-或报错（exit 1，例如 `database-identity: the SQLite database "<路径>" is not a regular file`，库文件不在时是 sqlx 的
-`unable to open database file`，它不会新建文件）同样停下。回滚第 5 步换回旧镜像之后不再用它
+（exit 0）才继续；打印 `STOP`（exit 1）就**停下**交接——任何一边报错、没有输出，也是 `STOP`：`database-identity` 任何非零
+退出都停下（拒绝是 exit 1，例如 `database-identity: the SQLite database "<路径>" is not a regular file`，库文件不在时是 sqlx 的
+`unable to open database file`，它不会新建文件；配置读不了时是 exit 78，DR-R23-2）。受支持的数据库部署是 ADR 0012 §3 的条件 6：
+SQLite 用标准 compose 布局（compose 目录的 `./data` 是本地文件系统上的目录、绑定挂载到 `/app/data`，或本地具名卷挂在 `/app/data`），
+库文件只有一个名字（没有硬链接），所有写者都按服务的方式选库；PostgreSQL 的 URL 主机从服务容器和操作员的宿主都只到达同一台服务器，
+操作员的 `psql` / `pg_dump` 与服务用同一个角色和 `search_path`（DR-R23-2）。scheduler 的 `RSS_CRON_COMMAND` 或外挂 crontab 给某个
+任务加了自己的 `--db-path`，或为它设了 `DATABASE_URL` 时，**停下**交接：那个任务写的不一定是这里核对的库（DR-R23-2）。回滚第 5 步换回旧镜像之后不再用它
 （v0.10.4 没有这条命令）：那之后的库是恢复出的库，由第 4 步的库名核对和第 6 步固定的 `data/` 切换保证。
 - SQLite：`<库>` 是宿主上这个库文件的路径，由你写出（标准 compose 里是 `data/rss-ai-news.db`）；它由这一行把关，写错只会停下。
+  `<库>` 写库文件本身，不写指向它的链接（`stat` 不跟随链接，核对会停下，DR-R23-2）。服务的 `DATABASE_URL` 是带 `mode=rw` 或
+  `mode=rwc` 的 SQLite `file:` URI 时，只读打开被拒绝（`access mode not allowed`），核对停下：这种写法不受支持（DR-R23-2）。
   比对要求宿主上看到的就是服务挂载的那个文件（Linux 宿主上的绑定挂载或具名卷）。本手册的 SQLite 步骤只支持 UTF-8 编码的库：
   标记里的编码不是 `UTF-8` 时同样停下。
   ```sh
@@ -213,10 +219,16 @@ WHERE target_kind = 'article' AND target_id = ?;
   ```
   会话在 compose 目录里以 root 运行 `sqlite3 -readonly '<库>'`（只有 G2 的 UPDATE 不加 `-readonly`）。回滚部分的 SQLite 命令写的是
   `data/rss-ai-news.db`、`./data`：只有 `<库>` 写 `data/rss-ai-news.db` 时核对通过，回滚才适用；不是的话，回滚**停下**交接。
+  另外服务打开的必须就是容器里的 `/app/data/rss-ai-news.db`，不是经别的挂载到达的同一个文件；回滚之前在 compose 目录里运行这一行，
+  打印 `STOP` 就**停下**交接（DR-R23-2）：
+  ```sh
+  j=$(docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T --entrypoint /usr/local/bin/rss-ai-news rss-ai-news-scheduler --config-dir /app/configs --output-format json database-identity </dev/null) && printf '%s\n' "$j" | grep -qF '"path":"/app/data/rss-ai-news.db"' || { echo 'STOP: the service does not open /app/data/rss-ai-news.db; the rollback does not apply' >&2; false; }
+  ```
 - PostgreSQL：`<URL>`（即 `<升级后的库 URL>`）是服务拿到的 `DATABASE_URL`。在 compose 目录里运行
   `docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T --entrypoint /bin/sh rss-ai-news-scheduler -c 'printf "%s\n" "$DATABASE_URL"'`，
   显示的那一行原样复制，一个字符都不改：不做百分号编码，也不解码（宿主 shell 里 `export` 过的 `DATABASE_URL` 优先于 `.env`，所以
-  不要直接抄 `.env`）。用这个 `'<URL>'` 在服务器上算出同一个标记来比：
+  不要直接抄 `.env`）。它的查询串（`?` 之后）里有 `+` 时**停下**交接：psql（libpq）把 `+` 当作 `+`，服务（SQLx）把它读成空格，
+  两边连的可能不是同一个库（DR-R23-2）。用这个 `'<URL>'` 在服务器上算出同一个标记来比：
   ```sh
   s=$(docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T --entrypoint /usr/local/bin/rss-ai-news rss-ai-news-scheduler --config-dir /app/configs database-identity </dev/null) && h=$(psql '<URL>' -X -At -c "SELECT 'postgres|' || encode(convert_to(current_database(), 'UTF8'), 'hex') || '|' || d.oid::text || '|' || extract(epoch FROM pg_postmaster_start_time())::text FROM pg_database d WHERE d.datname = current_database()") && test -n "$s" && test "$s" = "$h" || { echo 'STOP: this URL does not reach the database the service opens' >&2; false; }
   ```
@@ -978,11 +990,11 @@ shell 单词，只复制粘贴它。先用同一个 `<ID>` 跑上面的控制字
      `rss_ai_news_restored` 写在路径里；不要从服务的 URL 机械替换得出——查询串里的 `dbname=` 会盖过路径里的库名，`pg_restore` 就会
      连进升级后的库。第二行用将要传给 `pg_restore` 的同一个 URL 核对它连到的库：库名在服务器上比较，shell 只接受查询成功、输出
      恰好是 `t`（不在 shell 里比库名：`$(…)` 会删掉结尾的换行，名为 `rss_ai_news_restored` 加一个换行的另一个库也会通过，
-     DR-R22-2）。没有输出（exit 0）才继续；打印 `STOP`（exit 1）就**停下**，不运行 `pg_restore`（一条一条输入时也看得见；写成
+     DR-R22-2；psql 自己的退出码也算：它非零退出就停下，DR-R23-2）。没有输出（exit 0）才继续；打印 `STOP`（exit 1）就**停下**，不运行 `pg_restore`（一条一条输入时也看得见；写成
      脚本时 `set -e` 在这一行停下）：
      ```sh
      createdb --maintenance-db='<升级后的库 URL>' -T template0 -E UTF8 rss_ai_news_restored
-     test "$(psql '<恢复库 URL>' -X -At -c "SELECT current_database() = 'rss_ai_news_restored'")" = t || { echo 'STOP: this URL does not reach rss_ai_news_restored; do not run pg_restore' >&2; false; }
+     ok=$(psql '<恢复库 URL>' -X -At -c "SELECT current_database() = 'rss_ai_news_restored'") && test "$ok" = t || { echo 'STOP: this URL does not reach rss_ai_news_restored; do not run pg_restore' >&2; false; }
      pg_restore --exit-on-error --single-transaction --dbname '<恢复库 URL>' rss-ai-news-pre-<version>.dump
      psql '<恢复库 URL>' -c "SELECT version, success FROM _sqlx_migrations ORDER BY version"   # 只有 1–7，全为 t
      psql '<恢复库 URL>' -c "SELECT to_regclass('ai_fresh_share_state')"                       # 空：0009 的表不在
@@ -1012,7 +1024,7 @@ shell 单词，只复制粘贴它。先用同一个 `<ID>` 跑上面的控制字
      （`<副本 URL>` 同样由你写出，库名 `rss_ai_news_reupgrade_check`，见上面 `<恢复库 URL>`；库名同样在服务器上比较，DR-R22-2）：
      ```sh
      createdb --maintenance-db='<升级后的库 URL>' -T rss_ai_news_restored rss_ai_news_reupgrade_check
-     test "$(psql '<副本 URL>' -X -At -c "SELECT current_database() = 'rss_ai_news_reupgrade_check'")" = t || { echo 'STOP: this URL does not reach rss_ai_news_reupgrade_check' >&2; false; }
+     ok=$(psql '<副本 URL>' -X -At -c "SELECT current_database() = 'rss_ai_news_reupgrade_check'") && test "$ok" = t || { echo 'STOP: this URL does not reach rss_ai_news_reupgrade_check' >&2; false; }
      docker compose -f docker-compose.scheduler.yml run --rm --no-deps -e DATABASE_URL='<副本 URL>' \
        --entrypoint /usr/local/bin/rss-ai-news rss-ai-news-scheduler --config-dir /app/configs migrate run
      test "$(psql '<副本 URL>' -X -At -c 'SELECT max(version) FROM _sqlx_migrations')" = 11 || { echo 'STOP: the copy is not at 11' >&2; false; }
@@ -1059,7 +1071,7 @@ shell 单词，只复制粘贴它。先用同一个 `<ID>` 跑上面的控制字
    标记脚本，同样在
    子 shell 里进入 `rollback-export/`（`rollback-data.sql` 在那里；`../data` 此时是第 6 步换上的恢复目录）：
    - SQLite：`(cd rollback-export && sqlite3 -bail ../data/rss-ai-news.db < rollback-mark.sqlite.sql)`
-   - PostgreSQL：先 `test "$(psql '<恢复库 URL>' -X -At -c "SELECT current_database() = 'rss_ai_news_restored'")" = t || { echo 'STOP: this URL does not reach rss_ai_news_restored' >&2; false; }`（没有输出、exit 0 才继续；打印 `STOP` 就停下；库名同样在服务器上比较，见第 4 步，DR-R21-1、DR-R22-2），再 `(cd rollback-export && psql '<恢复库 URL>' -X -v ON_ERROR_STOP=1 -f rollback-mark.pg.sql)`
+   - PostgreSQL：先 `ok=$(psql '<恢复库 URL>' -X -At -c "SELECT current_database() = 'rss_ai_news_restored'") && test "$ok" = t || { echo 'STOP: this URL does not reach rss_ai_news_restored' >&2; false; }`（没有输出、exit 0 才继续；打印 `STOP` 就停下；库名同样在服务器上比较，见第 4 步，DR-R21-1、DR-R22-2），再 `(cd rollback-export && psql '<恢复库 URL>' -X -v ON_ERROR_STOP=1 -f rollback-mark.pg.sql)`
 
    脚本在一个事务里：
    - 先把导出的文章**一次性**解析成恢复库里的文章 id：同一 id 且同一 `content_hash`，或同一 `canonical_link`（升级后被 reindex
