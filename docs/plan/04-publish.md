@@ -489,7 +489,9 @@ rss-ai-news --category <KEY> rebuild-report --date <YYYY-MM-DD> [--output <PATH>
 `--to-registered-path`（2026-12-02 R21-2，W1）写到记录登记的 `local_path`（从数据库读出，路径不经人手），与 `--output` 同一套原子
 替换与拒绝；记录没有登记路径或路径含控制字符（T2 之前登记的）时在渲染之前拒绝、什么都不写，消息让运维停下交接。需要
 `--publish-id`，与 `--output`、`--date` 冲突，不接受 `--dry-run`。`publish-maintenance` 的 `report_missing` hint 与
-`publish_local_file_missing` 事件给的就是这条只含记录 id 的命令（R21-3）。
+`publish_local_file_missing` 事件给的就是这条只含记录 id 的命令（R21-3）。它在服务的工作目录里运行，也就是服务容器里（`/app`）：
+登记的路径是配置的 `local_output_dir` 原样接上渲染出的相对路径，`local_output_dir` 为相对路径时登记的也是相对路径，按运行时的
+工作目录解析，在别处运行会写到另一个文件。
 
 读 `publish_records` + `publish_items` 冷列，重新走 `render_markdown` + `frontmatter_builder`；
 `--output` 写文件，省略时 pretty 模式 stdout 为同样的 Markdown 字节（不补末尾换行；JSON 模式放入

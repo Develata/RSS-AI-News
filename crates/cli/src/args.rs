@@ -408,7 +408,7 @@ pub struct RebuildReportArgs {
     /// 报告日期 YYYY-MM-DD（配合 --category）
     #[arg(long, conflicts_with = "publish_id")]
     pub date: Option<String>,
-    /// 写入该文件；省略时 Markdown 输出到 stdout
+    /// 写入该文件；省略时（且没有 --to-registered-path）Markdown 输出到 stdout
     #[arg(long)]
     pub output: Option<PathBuf>,
     /// 写回该发布记录登记的报告路径（原子替换）；需 --publish-id，不能与 --output 或 --date 同用

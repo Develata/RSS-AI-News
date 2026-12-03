@@ -671,12 +671,15 @@ R21（第 16 轮；W1，Develata 2026-12-02 的决定：分类键、日期与路
 - R21-1（Y1：sqlite3 交互模式把数字样的文本 `123` 显示为 `'123'`，而 `'123'` 正是另一个合法的键；PostgreSQL 的对齐输出补尾随空格）：
   `publish --from-record <ID>` 从发布记录 `<ID>` 取分类与报告日期，等同 `--category <其键> publish --date <其日期>`，`--force`、
   `--local-only` 照常。记录只提供这两个值，用哪条记录由等价命令决定：不带 `--force` 是当前 active render 版本的那一条（可能不是
-  `<ID>`），带 `--force` 新建一条；它不是 R1-P-S5 所说的定向续跑入口。键与加载的配置逐字节比较，从不退到唯一配置的分类。拒绝（都在
-  maintenance 与 `--force` 的 render trace 之前，不新增记录、规则版本或事件；与等价命令一样，此前已可写打开数据库）：记录不存在 →
+  `<ID>`），带 `--force` 新建一条；它不是 R1-P-S5 所说的定向续跑入口。键与加载的配置逐字节比较，从不退到唯一配置的分类。拒绝都在
+  可写打开数据库之后（与任何写命令一样，这一步可能执行迁移、登记当前配置版本；等价的 `--category <已删的分类>` 命令在打开之前就
+  退出，这里不同）、maintenance 与 `--force` 的 render trace 之前，不新增发布记录、render 版本或事件，也不写报告（R22-1 更正：此前
+  写作"不新增规则版本""与等价命令一样"）；"不跑 maintenance"只对这些拒绝成立，id 有效而其分类与日期遇到已有的 `failed` 记录时，
+  先跑 maintenance，再给出原有的 `PublishConflict`。记录不存在 →
   `publish record not found: id:<ID>`；配置里没有该键（含控制字符或 NUL 的旧键在配置里不可能有，T2）→ `config: publish record <ID>
   has category "<转义的键>", which the loaded configuration does not hold; nothing was published (stop and hand off)`；日期不是
   `YYYY-MM-DD` → `config: invalid date "<转义的值>"; expected YYYY-MM-DD`；以上 exit 1。同时给全局 `--category` 或 `--date` →
-  exit 2，读配置之前：`publish --from-record takes the category and the date from the record; remove --category; nothing was run`
+  exit 2，在 `check_invocation` 里、建日志文件与读配置之前（R22-2：此前在命令里，`--log-file` 已建出目录）：`publish --from-record takes the category and the date from the record; remove --category; nothing was run`
   （或 `remove --date`）。`publish-all` 没有这个 flag（`publish` 的参数 `PublishOneArgs` 展开共享的 `PublishArgs`，再加这一个）。
   summary 带 `from_record`，pretty 输出多一行 `  Record:   from publish record <ID>: category "<键>", date "<日期>"`（Rust 字符串转义）。
 - R21-2（Y3：从保存的 JSON 复制 hint 会把 `\"` 留成真的反斜杠，重建写到另一个文件）：`rebuild-report --publish-id <ID>
@@ -713,8 +716,8 @@ R21（第 16 轮；W1，Develata 2026-12-02 的决定：分类键、日期与路
   控制字符的登记路径、忽略 `--to-registered-path`、接受 `--dry-run`、去掉 `requires`、settle 的 `--category <词>` 两个词、控制字符
   回退印出值、无路径也给 hint、事件里路径不转义）。
 - 实施者 B 的证明（DR-R21-1..4，R21 镜像由 8718b14 构建；到 7c45af6 只改了两份 runbook 的正文，二进制相同）：
-  Y1：sqlite3 3.54.1 的默认输出把键 `123` 显示成 `'123'`；`publish --from-record <123 的记录> --force` 只新建一条键为
-  `31 32 33` 的记录，`'123'` 的记录与报告字节、旧的 `123` 记录前后不变。Y2：键为 `123\0old` 的旧记录被闸门拦下，`--from-record`
+  Y1：二进制的行为由 `publish_from_record_publishes_the_records_own_category_and_date` 证明（键 `123` 与 `'123'`、同一日期：
+  `--from-record <123 的记录> --force` 只新建一条 `123` 记录，`'123'` 的记录与目录不变）；〔待协调者填入：Y1 按手册允许分支的重跑〕。Y2：键为 `123\0old` 的旧记录被闸门拦下，`--from-record`
   以"不在配置中"的消息拒绝，不跑 maintenance。Y3：从保存的 JSON 原样复制 hint，在服务容器（`/app`）里运行，按登记的字节（含
   `"`、`'`、`$`、`\`、`é`）写回，不写别的文件；对照：在 `/` 下运行解析到别处。Tab 路径、无路径、空路径按原文拒绝。Y4：含
   `?dbname=` 的恢复 URL 在 `pg_restore` 之前被 `current_database()` 检查拦下。runbook 引用的消息由脚本从文档取出、与二进制的
@@ -1016,7 +1019,9 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
   2. **先核实远端回执**：`stored_local` 记录（尤其 `last_error_kind = remote_write_unverified` / `remote_timeout`）的远端写入
      可能已落地而回执未落库。在目标分支 HEAD 上比对报告路径的 blob 与本地文件（`git hash-object <local_path>`，GitHub
      `GET contents/<path>?ref=<branch>` 的 `sha`）。行上有 `unverified_write_path` / `unverified_write_blob_shas`（R5-2 / R6）时，
-     以它们为准：那是这些写入的确切路径与全部候选 blob，该路径处的 blob 属于该集合即已落地。**已存在则不要置 `failed`**：其文章已在远端发布，置 `failed` 会释放归属、
+     以它们为准：那是这些写入的确切路径与全部候选 blob，该路径处的 blob 属于该集合即已落地。**没有这两列时停下交接**（R22-5，W1）：
+     比对本地文件要把第 1 步输出里的 `local_path` 复制进 `git hash-object <local_path>`，这正是 W1 不允许的，所以不给这条命令
+     （runbook 由实现者 B 维护）。**已存在则不要置 `failed`**：其文章已在远端发布，置 `failed` 会释放归属、
      让它们重新入选；保留记录，等待定向续跑入口（见后续行动）。
   3. 只对确认未发布、且没有进程正在处理（无有效 lease）的记录，在事务中执行下面的守卫式 UPDATE。守卫在同一条语句里
      复核"仍是 force 记录、无有效 lease"，并且行的 `state`、`render_version`、`updated_at` **仍等于第 1 步读到的值**：
@@ -1050,7 +1055,8 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
   `--from-record` 只取记录的分类与日期，不是这个入口。R8 P4（Develata
   批准为只读）：带恢复标记、lease 已过期的 `stored_local` force 记录（例如远端成功、回执写入失败，审查 #5）不必走上面的手写步骤——settle
   只读找到即推进为 `published_remote`，否则 `publish-audit --found` / `--absent` 确认；它从不被重新发送（恢复判定为缺失之后接着发送可能
-  覆盖别人的文件）。上面的步骤只用于不带恢复标记的中间态 force 记录。
+  覆盖别人的文件）。上面的步骤只用于不带恢复标记的中间态 force 记录；其中第 2 步要比对本地文件的（`stored_local`、行上没有
+  `unverified_write_path` / `unverified_write_blob_shas`）停下交接，不复制 `local_path`（R22-5）。
 - **已知限制：旧版 `stored_local` 记录的本地字节（R1-P-S10，B8）**。`f420d95` 及更早版本渲染时用调用方时间生成本地文件，
   另一次采样写入 `rendered_at`；升级后远端阶段与 rebuild-report 从 `rendered_at` 重渲染，因此模板含 `{generated_at}` 时，
   升级前已 `stored_local` 的记录推到 GitHub 的字节可能与本地文件不同（相差的只是该时间戳），0008 也没有原时间可供恢复。

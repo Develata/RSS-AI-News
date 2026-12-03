@@ -43,7 +43,13 @@ fn spawn_metrics_server(raw_bind: &str) {
 }
 
 pub async fn run() -> ExitCode {
-    let cli = Cli::parse();
+    run_with(Cli::parse()).await
+}
+
+/// [`run`] for a parsed command line: the invocation checks, then logging and
+/// metrics, then the command. Public so that a test can drive the startup
+/// order with its own arguments (R22-2).
+pub async fn run_with(cli: Cli) -> ExitCode {
     let mut writer = OutputWriter::new(OutputFormat::from(cli.output_format));
     // The failure envelope names the command the user invoked; many errors
     // (config, storage, runtime) do not know it themselves.
