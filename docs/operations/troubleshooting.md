@@ -175,7 +175,7 @@ WHERE target_kind = 'article' AND target_id = ?;
 `rss-ai-news publish --from-record <ID>`（分类与日期由程序从这条记录取，同 `--category <它的键> publish --date <它的日期>`），重建
 报告用 `rss-ai-news rebuild-report --publish-id <ID> --to-registered-path`（写回这条记录登记的路径；输出根是相对路径——示例配置的
 `output`——时登记的路径也是相对的，按进程的工作目录解析，所以每一步都在服务的容器里运行，工作目录与服务一样是 `/app`）。手工在路径上做的事（`ls`、
-`stat`、`mkdir`、`chown`）也都在服务的容器里做，用下面的**取词查询**按 `<ID>` 生成的那个词（容器里看到的路径），只粘贴它；查看或
+`stat`、`mkdir`）也都在服务的容器里做，用下面的**取词查询**按 `<ID>` 生成的那个词（容器里看到的路径），只粘贴它；查看或
 修改 ACL（`getfacl`、`setfacl`）**停下**交接：服务镜像里没有这两个工具，宿主上也没有可用的路径（DR-R22-4）。SQL 在数据库的交互式
 会话里输入，不要写进 shell 命令行。
 
@@ -316,8 +316,8 @@ shell 单词，只复制粘贴它。先用同一个 `<ID>` 跑上面的控制字
 结果恰好一行，就是那个词：单引号括起，其中每个 `'` 写成 `'\''`，所以空格、`$`、反引号、`\`、`'`、`"` 都原样到达。一行都没有，
 或这一行以 `STOP` 开头：**停下**交接。用到这个词的命令都在服务的容器里运行，工作目录是 `/app`（相对路径与服务解析得一样），
 在它前面写 `--`，以 `-` 开头的路径也不会被当成选项（DR-R22-4）：
-`docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T [--user 0] --entrypoint /usr/bin/<工具> rss-ai-news-scheduler <参数> -- <词>`。
-`ls`、`stat`、`mkdir` 以服务的用户运行（不加 `--user`；`mkdir` 建出的目录归服务所有），`chown` 加 `--user 0`。因为权限看不了
+`docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T --entrypoint /usr/bin/<工具> rss-ai-news-scheduler <参数> -- <词>`。
+`ls`、`stat`、`mkdir` 以服务的用户运行（不加 `--user`；`mkdir` 建出的目录归服务所有）。因为权限看不了
 （`Permission denied`）就**停下**交接。
 - SQLite：
   ```sql
@@ -775,10 +775,8 @@ shell 单词，只复制粘贴它。先用同一个 `<ID>` 跑上面的控制字
           T 的 ACL 看不了，要看就**停下**交接（DR-R22-4）。再在服务里查看 P 的数字属主与属组：`docker compose -f
           docker-compose.scheduler.yml run --rm --no-deps -T --entrypoint /usr/bin/ls rss-ai-news-scheduler -ldn -- <词:P>`（`<词:名>` 是
           本清单开头的取词查询按 `<ID>` 生成的那个词，原样粘贴，DR-R21-2）。查看或去掉 P 的 ACL（`getfacl`、`setfacl -b`）**停下**交接：
-          服务镜像里没有这两个工具，宿主上也没有可用的路径（DR-R22-4）。然后**有意识地**决定怎么办——例如把 P 的属主与属组改成 T 的
-          uid 与 gid，在服务里以 root 运行：`docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T --user 0 --entrypoint
-          /usr/bin/chown rss-ai-news-scheduler <T 的 uid>:<T 的 gid> -- <词:P>`（这同样会改变谁能读它：ACL 的 `group::` 条目从此作用于
-          T 的组）——把决定和理由写进 handoff，再运行 `publish-maintenance`。
+          服务镜像里没有这两个工具，宿主上也没有可用的路径（DR-R22-4）。把看到的写进 handoff，然后**停下**交接，按下面的**停下清单**
+          记下——怎么处置 P 要先看 P 的 ACL，服务镜像里没有查看 ACL 的工具，宿主上也没有可用的路径（DR-R22-7）。
           **不要**手工清标记，也不要走 G2 人工出口（DR-R13-2）；
         - P 的访问 ACL 在读取期间变了（Linux，R15-3）：`not completed: local IO failure: the access ACL of <P> changed while it was
           read; nothing was renamed`。ACL 读了两次，两次不同：有人正在改 P 的 ACL 或权限。ADR 0012 支持的模型（Develata L2、M1）里，
@@ -827,9 +825,8 @@ shell 单词，只复制粘贴它。先用同一个 `<ID>` 跑上面的控制字
             `publish-maintenance`；排除之前先确认 T 当前的权限（同一服务里 `… -ldn -- <词:T>`；看 ACL 就停下交接，见上面一条），必要时把这一情况写进 handoff。
             T 以只读方式打开，所以挂载只读、T 不可改这类问题都在收紧时报出来，是 `cannot make the temp file <T> private (mode 600): …`
             （DR-R17-1）：
-            - `Operation not permitted (os error 1)`：T 的属主不是服务的 uid，或 T 带着不可改一类的标志（例如 `chattr +i`）。清掉任何
-              标志之前，先用同一服务里的 `… -ldn -- <词:T>` 确认它是普通文件、链接数 1、属主是服务的 uid（10001）；任何一条不符就**停下**交接（链接数
-              不是 1 时 T 还有别的名字，那可能是另一份报告，清它的标志会连那份一起改）。都符合时也**停下**交接：清标志要在宿主上写出 T 的路径，手册不给这样的命令（DR-R22-4）；
+            - `Operation not permitted (os error 1)`：T 的属主不是服务的 uid，或 T 带着不可改一类的标志（例如 `chattr +i`）。用同一服务里的
+              `… -ldn -- <词:T>` 看一眼写进 handoff，然后**停下**交接：不要清标志、不要改 T（DR-R22-7）；
             - `Read-only file system (os error 30)`：输出所在的挂载变成了只读。让**原来的**挂载恢复可写，再运行；不要换一个卷挂上去，
               那会遮住已经提交的报告；
           - `cannot lock the temp file <T>: <错误>; nothing was renamed`（R15-2），按 `<错误>`（Develata P1、S1；DR-R18-1、DR-R18-3）：
