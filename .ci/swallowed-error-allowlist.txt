@@ -14,7 +14,7 @@
 # 实务上扩展到三类 best-effort：error-reporting sink / 脱敏近似 / 测试 teardown。
 
 # ── 生产路径：error-reporting / 脱敏 best-effort ──
-crates/cli/src/lib.rs:78:进程退出前 emit_failure 写 stderr 失败无救赎，尽力 emit + 失败不阻断 exit（§3.3 sink 失败豁免）
+crates/cli/src/lib.rs:84:进程退出前 emit_failure 写 stderr 失败无救赎，尽力 emit + 失败不阻断 exit（§3.3 sink 失败豁免）
 crates/ai/src/client.rs:245:AI 错误JSON解析失败或结构未知时省略正文，保留分类与状态说明，原error-reporting豁免
 
 # ── 测试 harness：teardown / fire-and-forget ──
@@ -22,7 +22,7 @@ crates/config/src/loader.rs:461:测试 fixture Workspace::drop 清理 temp 目�
 crates/observability/tests/prometheus_http_test.rs:35:测试 spawn 的 hyper server 任务，退出 Err 不影响用例（端口探测已成功）；fire-and-forget
 crates/observability/tests/prometheus_http_test.rs:87:同上，第二处测试 server spawn 任务
 crates/observability/tests/tracing_init_file_appender_test.rs:39:测试代码：read_dir 失败时进入下一轮重试（最终断言由 deadline 兜底）
-crates/storage/tests/common/pg.rs:184:PG 测试容器 cleanup，pool close 超时/失败静默吞——容器停止兜底回收
-crates/storage/tests/common/pg.rs:194:PG 测试容器 cleanup，DROP SCHEMA 超时/失败静默吞——容器停止兜底回收
-crates/storage/tests/common/pg.rs:208:PgTestContext::drop 兜底 cleanup 探测 tokio runtime handle，无 handle 时跳过
-crates/storage/tests/common/pg.rs:216:detached 兜底 DROP SCHEMA 任务，runtime 关闭可能来不及完成，容器停止时整库回收
+crates/storage/tests/common/pg.rs:189:PG 测试容器 cleanup，pool close 超时/失败静默吞——容器停止兜底回收
+crates/storage/tests/common/pg.rs:199:PG 测试容器 cleanup，DROP SCHEMA 超时/失败静默吞——容器停止兜底回收
+crates/storage/tests/common/pg.rs:213:PgTestContext::drop 兜底 cleanup 探测 tokio runtime handle，无 handle 时跳过
+crates/storage/tests/common/pg.rs:221:detached 兜底 DROP SCHEMA 任务，runtime 关闭可能来不及完成，容器停止时整库回收

@@ -15,14 +15,14 @@
 | `--log-file <PATH>` | `""` | 非空 → 同时写 stderr + 日轮转文件 |
 | `--metrics-bind <HOST:PORT>` | `""` | 非空 → 启动 Prometheus `/metrics` HTTP 端点 |
 | `-o, --output-format <pretty\|json>` | `pretty` | 子命令 summary 输出格式 |
-| `-n, --dry-run` | `false` | `reindex` 实装预演；只读命令（validate-config / recent-entries / replay / 既无 `--output` 也无 `--to-registered-path` 的 rebuild-report）不写业务数据、不调用 feed / AI / GitHub（仍会读取配置的数据库，包括远端 PostgreSQL），视为无操作；其余命令（含会发真实探测请求的 doctor、会以可写连接打开库的 migrate check）以参数错误拒绝（exit 2），且在创建日志文件、启动 metrics 之前拒绝。被接受时，显式给出的 `--log-file` / `--metrics-bind` 照常生效 |
+| `-n, --dry-run` | `false` | `reindex` 实装预演；只读命令（validate-config / recent-entries / replay / database-identity / 既无 `--output` 也无 `--to-registered-path` 的 rebuild-report）不写业务数据、不调用 feed / AI / GitHub（仍会读取配置的数据库，包括远端 PostgreSQL），视为无操作；其余命令（含会发真实探测请求的 doctor、会以可写连接打开库的 migrate check）以参数错误拒绝（exit 2），且在创建日志文件、启动 metrics 之前拒绝。被接受时，显式给出的 `--log-file` / `--metrics-bind` 照常生效 |
 | `-C, --category <KEY>` | `None` | 仅处理该分类（多分类场景隔离） |
 | `--timezone <IANA>` | `app.toml [publish].target_timezone` | 覆盖发布时区（须为 IANA 时区库中存在的名称；决定 publish / publish-all 的默认报告日期） |
 
 > **`--max-batches`** 不是全局 flag。仅 `ingest` / `ai-run` / `run` 三个子命令本地暴露
 > （F7-1 修复，详见 args.rs 注释）。
 
-## 子命令一览（16 个）
+## 子命令一览（17 个）
 
 | 子命令 | 一句话 | 详见 |
 |---|---|---|
@@ -41,6 +41,7 @@
 | `backfill --target=<T> [flags]` | 重做窗内业务（extract / ai） | [../acceptance-cases/commands/backfill.md](../acceptance-cases/commands/backfill.md) |
 | `reindex {--target=<T>\|--abort=<JOB_ID>} [--dry-run]` | 版本化规则升级 | [../acceptance-cases/commands/reindex.md](../acceptance-cases/commands/reindex.md) |
 | `rebuild-report {--publish-id <ID> [--to-registered-path]\|--date <D>}` | 按 snapshot 重新渲染历史报告 | [../acceptance-cases/commands/rebuild-report.md](../acceptance-cases/commands/rebuild-report.md) |
+| `database-identity` | 只读报告服务会打开的数据库：一行身份标记（R22，X1） | 本页 `database-identity` 一节 |
 | `recent-entries [flags]` | 只读导出近期候选条目与订阅源健康度（供下游使用） | [../acceptance-cases/commands/recent-entries.md](../acceptance-cases/commands/recent-entries.md) |
 
 > 注：没有独立的 `extract` 子命令 —— 抓正文与抓 feed 合并在 `ingest` / `run` 中；离线重做走
@@ -262,6 +263,34 @@ migration 0011 从 v0.10.4 遗留数据隔离的记录（"legacy"，没有记录
 
 ### `migrate`
 - 子动作：`migrate run` / `migrate check`
+
+### `database-identity`
+- R22（X1，Develata 2026-12-03 的决定）：报告服务会打开的数据库，供 runbook 与运维客户端看到的那一个比较（不同即停）。没有子命令
+  自己的 flag，只用全局 flag；接受 `--dry-run`
+- 与其它命令同样解析配置、`DATABASE_URL`（环境变量，否则 `.env`；非空时优先，SQLite 也一样）与 `--db-path`，以只读方式打开：
+  不迁移、不登记配置版本、不写入，不新建 SQLite 文件，不检查迁移状态（任何 schema 版本都能报告：v0.10.4、当前、恢复的旧库）。
+  SQLite 是 WAL 库时，SQLite 可能建出或留下 `-wal` / `-shm` 协调文件，与其它只读命令相同；库文件本身不变
+- pretty（默认）：stdout 恰好一行 ASCII，即身份标记；日志在 stderr
+  - SQLite：`sqlite|<st_dev>|<st_ino>|<encoding>`。文件是所开连接上 `PRAGMA database_list` 的 `main` 行；`<st_dev>` / `<st_ino>`
+    取自该路径的 `std::fs::metadata`，十进制，与 GNU `stat -c '%d'` / `'%i'` 相同；`<encoding>` 是 `PRAGMA encoding` 原文
+    （`UTF-8`、`UTF-16le` 或 `UTF-16be`）。例：`sqlite|2049|1311753|UTF-8`
+  - PostgreSQL：下面这条 SQL 的唯一值，原文执行（代码里的常量 `POSTGRES_IDENTITY_SQL`；runbook 用 `psql -X -At -c` 执行同一段
+    文字）。库名按 UTF-8 编码后写成 hex，所以标记只有 ASCII，与客户端编码、尾随换行无关；两个连接只有到达同一服务器实例上的
+    同一个库时才相等。例：`postgres|6e657773|16384|1796277202.721407`
+
+    ```sql
+    SELECT 'postgres|' || encode(convert_to(current_database(), 'UTF8'), 'hex') || '|' || d.oid::text || '|' || extract(epoch FROM pg_postmaster_start_time())::text FROM pg_database d WHERE d.datname = current_database()
+    ```
+- JSON（`-o json`）：`summary` 带 `token`、`driver`（`sqlite` / `postgres`）；SQLite 另有 `path`（SQLite 报告的路径，JSON 转义）、
+  `dev`、`ino`、`encoding`；PostgreSQL 另有 `database`（库名，JSON 转义）、`oid`、`postmaster_start_epoch`
+- 拒绝（exit 1）：
+  - 内存库（`main` 没有文件）：`database-identity: the SQLite database has no file (in memory); there is no file to identify`
+  - `main` 不是普通文件：`database-identity: the SQLite database "<转义的路径>" is not a regular file`
+  - 读不到它的元数据：`database-identity: cannot read the metadata of the SQLite database "<转义的路径>": <OS 错误>`
+  - PostgreSQL 返回的值不是 `postgres|<hex>|<oid>|<数字与点>`：`database-identity: unexpected identity value from PostgreSQL: "<值>"`
+
+  以上 kind 都是 `database_identity_refused`。配置的 SQLite 文件不存在时打开失败（exit 1，`error returned from database: (code: 14)
+  unable to open database file`），不建文件；连不上 PostgreSQL 同样 exit 1
 
 ### `run`
 - 依次执行 ingest → ai-run（全部分类；`ai.enabled=false` 时跳过）→ publish-all；整次运行只加载一次配置、

@@ -141,6 +141,11 @@ impl PgTestContext {
         )
     }
 
+    /// The URL of the business pool (`search_path` set to this schema).
+    pub fn database_url(&self) -> &str {
+        &self.database_url
+    }
+
     /// 拿底层 `PgPool` 引用（断言 variant）；用于需要直接执行原生 SQL 的测试。
     pub fn pg_pool(&self) -> &PgPool {
         match &self.pool {

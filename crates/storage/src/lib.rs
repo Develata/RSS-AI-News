@@ -3,12 +3,14 @@
 //! Owns migrations, repository traits and SQLite adapters.
 
 pub mod error;
+pub mod identity;
 pub mod lease;
 pub mod migrate;
 pub mod pool;
 pub mod repo;
 
 pub use error::{StorageError, classify_db_error};
+pub use identity::{OpenedDatabase, POSTGRES_IDENTITY_SQL, opened_database};
 pub use lease::{ClaimRequest, ReleaseFailureOutcome, build_owner_id, lease_expires_at};
 pub use migrate::{
     MigrationHistory, applied_migration_versions, embedded_migration_versions,
