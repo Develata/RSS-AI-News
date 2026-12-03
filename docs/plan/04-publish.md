@@ -494,7 +494,7 @@ rss-ai-news --category <KEY> rebuild-report --date <YYYY-MM-DD> [--output <PATH>
 工作目录解析，在别处运行会写到另一个文件。
 
 读 `publish_records` + `publish_items` 冷列，重新走 `render_markdown` + `frontmatter_builder`；
-`--output` 写文件，省略时 pretty 模式 stdout 为同样的 Markdown 字节（不补末尾换行；JSON 模式放入
+`--output` 写文件，省略时（且没有 `--to-registered-path`）pretty 模式 stdout 为同样的 Markdown 字节（不补末尾换行；JSON 模式放入
 `summary.markdown`）。在**相同 snapshot、模板、render config、generated_at 与渲染器构建**下与原始发布的
 Markdown **byte-equal**；跨渲染器版本（例如 YAML 引号规则调整）不作字节保证，只保证解析后的值不变或被修正。
 
