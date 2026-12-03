@@ -1015,7 +1015,7 @@ shell 单词，只复制粘贴它。先用同一个 `<ID>` 跑上面的控制字
      ```
      恢复目录必须继承原数据目录的属主、组、权限和 ACL（DR-R9-5）：`cp -p` 只保留文件的属性，root 以 umask 022 新建的目录归 root、
      权限 0755，scheduler（uid 10001）在里面建不了 `-wal` / `-shm`，写事务报 `attempt to write a readonly database`。备份集里没有
-     sidecar（正常停机）时，这种目录连旧版的 `migrate check` 都过不了；有 sidecar 时 `migrate check` 照样 exit 0，所以第 5 步另做
+     sidecar 时，这种目录连旧版的 `migrate check` 都过不了；有 sidecar 时 `migrate check` 照样 exit 0，所以第 5 步另做
      一次写事务
    - 再确认恢复出的库还能重新升级：复制一份，用**升级后**的镜像对副本跑 `migrate run`（应 exit 0），然后删掉副本，恢复出的库本身
      仍是 1–7。服务的 `DATABASE_URL` 非空时优先于 `--db-path`，所以对副本运行时把它显式设成副本（PostgreSQL）或空（SQLite）：
