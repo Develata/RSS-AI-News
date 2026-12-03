@@ -1027,8 +1027,8 @@ shell 单词，只复制粘贴它。先用同一个 `<ID>` 跑上面的控制字
      ok=$(psql '<副本 URL>' -X -At -c "SELECT current_database() = 'rss_ai_news_reupgrade_check'") && test "$ok" = t || { echo 'STOP: this URL does not reach rss_ai_news_reupgrade_check' >&2; false; }
      docker compose -f docker-compose.scheduler.yml run --rm --no-deps -e DATABASE_URL='<副本 URL>' \
        --entrypoint /usr/local/bin/rss-ai-news rss-ai-news-scheduler --config-dir /app/configs migrate run
-     test "$(psql '<副本 URL>' -X -At -c 'SELECT max(version) FROM _sqlx_migrations')" = 11 || { echo 'STOP: the copy is not at 11' >&2; false; }
-     test "$(psql '<恢复库 URL>' -X -At -c 'SELECT max(version) FROM _sqlx_migrations')" = 7 || { echo 'STOP: the restored database is not at 7' >&2; false; }
+     v=$(psql '<副本 URL>' -X -At -c 'SELECT max(version) FROM _sqlx_migrations') && test "$v" = 11 || { echo 'STOP: the copy is not at 11' >&2; false; }
+     v=$(psql '<恢复库 URL>' -X -At -c 'SELECT max(version) FROM _sqlx_migrations') && test "$v" = 7 || { echo 'STOP: the restored database is not at 7' >&2; false; }
      dropdb --maintenance-db='<升级后的库 URL>' rss_ai_news_reupgrade_check
      ```
      SQLite 的副本由下面第二行的 `cp -a` 复制（`-a` 保留目录的属主、权限和 ACL；root 的 `cp -R` 会得到 root 的 0755 目录，
@@ -1042,8 +1042,8 @@ shell 单词，只复制粘贴它。先用同一个 `<ID>` 跑上面的控制字
        -v "$PWD/data-reupgrade-check:/app/data-reupgrade-check" \
        --entrypoint /usr/local/bin/rss-ai-news rss-ai-news-scheduler --config-dir /app/configs \
        --db-path /app/data-reupgrade-check/rss-ai-news.db migrate run
-     test "$(sqlite3 -readonly data-reupgrade-check/rss-ai-news.db 'SELECT max(version) FROM _sqlx_migrations')" = 11 || { echo 'STOP: the copy is not at 11' >&2; false; }
-     test "$(sqlite3 -readonly data-restored/rss-ai-news.db 'SELECT max(version) FROM _sqlx_migrations')" = 7 || { echo 'STOP: the restored database is not at 7' >&2; false; }
+     v=$(sqlite3 -readonly data-reupgrade-check/rss-ai-news.db 'SELECT max(version) FROM _sqlx_migrations') && test "$v" = 11 || { echo 'STOP: the copy is not at 11' >&2; false; }
+     v=$(sqlite3 -readonly data-restored/rss-ai-news.db 'SELECT max(version) FROM _sqlx_migrations') && test "$v" = 7 || { echo 'STOP: the restored database is not at 7' >&2; false; }
      rm -r data-reupgrade-check
      ```
 5. 把 `.env` / compose 改回旧版本，`docker compose -f docker-compose.scheduler.yml config --images` 确认显示的是旧镜像。
