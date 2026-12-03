@@ -891,7 +891,8 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
 - **数据库的部署**（条件 6，DB1，Develata 2026-12-03）：
   - SQLite：标准的 compose 布局——compose 目录下的 `./data` 是本地文件系统上的目录，bind mount 到 `/app/data`，或者
     `/app/data` 是本地的命名卷；库文件恰好有一个名字（没有硬链接）；每个写入者都与服务同样选库——scheduler 的任务、
-    `RSS_CRON_COMMAND` 与外部 crontab 都不另加 `--db-path` 或 `DATABASE_URL`。
+    `RSS_CRON_COMMAND` 与外部 crontab 都不另加 `--db-path` 或 `DATABASE_URL`。回滚另外要求 compose 目录的 `./data`
+    以目录（不是链接）绑定挂载到 `/app/data`；命名卷在回滚处停下交接（R24，见下面残留"身份核对的范围"）。
   - PostgreSQL：URL 的主机在服务容器里与运维的宿主上都恰好到达一台服务器（多地址的名字、负载均衡、多主机 URL 在外）；运维的
     `psql`、`pg_dump` 以与服务相同的角色、相同的 `search_path` 连接（宿主上的 `PGUSER`、`PGOPTIONS` 之类的覆盖，以及 URL 查询串
     里的 `+`，都在外）。
@@ -943,6 +944,10 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
   - `database-identity` 转述的驱动错误（例如 SQLite 的打开错误）不对控制字符转义（R23 / AD4）；任何非零退出都是停下。
   - SQLite 的回滚只支持 `./data` 以目录绑定挂载到 `/app/data`：具名卷或 `data` 是链接时停下交接（R24 / 第 19 轮）；具名卷的原地
     切换需要新步骤，不在本版本。
+- **SQLite 上 freeze 按文本比较来源时间与窗口边界**（PRE_EXISTING，R3E 已接受，见 [plan/03](../plan/03-ai.md) 的 fresh 窗口一段；
+  第 20 轮复现，待 Develata 的 D3 签认）：SQLx 把时间写成去掉小数尾零的 RFC 3339 文本，同一秒内 `….12Z` 按文本排在 `….121Z`
+  之后，所以与窗口上界或下界同一秒的来源时间可能被本次 freeze 排除。空快照把记录退回 `pending`、退还尝试次数；文章仍在窗口内时
+  参加下一次 freeze，在下界被排除的可能已经出窗。PostgreSQL 按 `TIMESTAMPTZ` 精确比较，不受影响。
 - **step 3 的遗留 `.exit` 与并发编号**（R17 / P3，PRE_EXISTING，低，待 Develata 的 D3 签认）：step-3 的编号只看 `.json`，遗留的
   `.exit` 会被覆盖；两个同时运行的 shell 可能取到同一编号。
 - **去掉属主读位的 umask**（R15 / L1 第 10 轮 (4)，L2 支持模型之外，待 Develata 的 D3 签认）：umask 去掉属主的读位（例如 `0477`）时，
