@@ -198,7 +198,7 @@ WHERE target_kind = 'article' AND target_id = ?;
 会话、备份与恢复都只对**服务实际用的那个库**做（DR-R21-1）。用 v0.11 的镜像时（升级各步，回滚第 1–3 步，以及回滚第 3 步里
 "从备份恢复、复制或迁移过输出目录之后"那次 maintenance 之前），由服务自己报告它打开的是哪个库（DR-R22-4）：
 `docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T --entrypoint /usr/local/bin/rss-ai-news rss-ai-news-scheduler --config-dir /app/configs database-identity`
-只读打开服务会打开的那个库（不迁移、不登记配置版本、不新建库文件；WAL 库上可能建出或留下 `-wal` / `-shm`，属主是服务的用户，与服务自己打开时一样，DB3），输出一行**身份标记**：SQLite 是
+只读打开服务会打开的那个库（不迁移、不登记配置版本、不新建库文件；WAL 库上可能建出或留下 `-wal` / `-shm`，与服务自己打开时一样，DB3），输出一行**身份标记**：SQLite 是
 `sqlite|<设备号>|<inode>|<编码>`，PostgreSQL 是 `postgres|<库名的十六进制>|<库的 oid>|<服务器的启动时刻>`。**身份核对**：每一次
 打开库的交互式会话、备份、全库闸门、取词查询与 G2 之前，以及信任 `<库>` 之前，在 compose 目录里运行下面对应的一行。没有输出
 （exit 0）才继续；打印 `STOP`（exit 1）就**停下**交接——任何一边报错、没有输出，也是 `STOP`：`database-identity` 任何非零
@@ -218,7 +218,7 @@ SQLite 用标准 compose 布局（compose 目录的 `./data` 是本地文件系�
   s=$(docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T --entrypoint /usr/local/bin/rss-ai-news rss-ai-news-scheduler --config-dir /app/configs database-identity </dev/null) && h=$(stat -c 'sqlite|%d|%i' -- '<库>') && test "$s" = "$h|UTF-8" || { echo 'STOP: <库> is not the database the service opens, or it is not UTF-8' >&2; false; }
   ```
   会话在 compose 目录里以 root 运行 `sqlite3 -readonly '<库>'`（只有 G2 的 UPDATE 不加 `-readonly`）。回滚部分的 SQLite 命令写的是
-  `data/rss-ai-news.db`、`./data`：只有 `<库>` 写 `data/rss-ai-news.db` 时核对通过，回滚才适用；不是的话，回滚**停下**交接。
+  `data/rss-ai-news.db`、`./data`：只有 `<库>` 写 `data/rss-ai-news.db` 时核对通过，回滚才适用；不是的话，回滚**停下**交接。第 6 步的 `mv` 只对compose 把 compose 目录里的 `./data`（一个目录，不是链接）绑定挂载到 `/app/data` 的部署有效：`/app/data` 是具名卷，或 `data` 是链接时，回滚**停下**交接（DR-R24）。
   另外服务打开的必须就是容器里的 `/app/data/rss-ai-news.db`，不是经别的挂载到达的同一个文件；回滚之前在 compose 目录里运行这一行，
   打印 `STOP` 就**停下**交接（DR-R23-2）：
   ```sh
@@ -226,7 +226,7 @@ SQLite 用标准 compose 布局（compose 目录的 `./data` 是本地文件系�
   ```
 - PostgreSQL：`<URL>`（即 `<升级后的库 URL>`）是服务拿到的 `DATABASE_URL`。在 compose 目录里运行
   `docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T --entrypoint /bin/sh rss-ai-news-scheduler -c 'printf "%s\n" "$DATABASE_URL"'`，
-  显示的那一行原样复制，一个字符都不改：不做百分号编码，也不解码（宿主 shell 里 `export` 过的 `DATABASE_URL` 优先于 `.env`，所以
+  显示的不是一行非空的 URL（例如 URL 只写在容器里的 `/app/.env`）时**停下**交接（DR-R24）；显示的那一行原样复制，一个字符都不改：不做百分号编码，也不解码（宿主 shell 里 `export` 过的 `DATABASE_URL` 优先于 `.env`，所以
   不要直接抄 `.env`）。它的查询串（`?` 之后）里有 `+` 时**停下**交接：psql（libpq）把 `+` 当作 `+`，服务（SQLx）把它读成空格，
   两边连的可能不是同一个库（DR-R23-2）。用这个 `'<URL>'` 在服务器上算出同一个标记来比：
   ```sh
@@ -465,8 +465,7 @@ shell 单词，只复制粘贴它。先用同一个 `<ID>` 跑上面的控制字
         记录连同一天的普通重跑也命中不了（普通发布用 active 键，不用它的 render 版本）：停在中间状态（`pending` /
         `snapshot_frozen` / `rendered` / `stored_local`）、没有恢复标记的 `--force` 记录同样**停下**交接，不要自己照
         [ADR 0012 §Consequences](../adr/0012-per-stage-publish-budget-and-snapshot-ownership.md#负面后果--代价) 里 `--force` 记录无法
-        定向续跑一条去核实、改动它：那里的核对要从查询结果抄出 `local_path` 再算 `git hash-object <local_path>`，本手册不让操作员抄
-        路径（DR-R22-2）
+        定向续跑一条去核实、改动它（DR-R22-2）
       - 本地报告已提交、临时文件却没改名到位：每次 `publish` / `publish-all` 入口的维护步骤都会重试，失败时发 `publish_local_rename_pending`
         警告（`report recorded but not yet in place at <P>: <错误>; later maintenance runs retry it; while the cause of a refusal
         remains the mark stays, unless a newer commit of the same path supersedes it`，R15-5：同一路径有更新的提交时，旧的临时文件被
@@ -965,7 +964,7 @@ shell 单词，只复制粘贴它。先用同一个 `<ID>` 跑上面的控制字
       目录里新建一个空目录（例如 `rollback-export/`），把 [rollback/](./rollback/) 的四个 SQL 脚本复制进去，在子 shell 里进入这个目录
       运行（只读；当前 shell 留在 compose 目录）：
       - SQLite：`(cd rollback-export && sqlite3 -readonly -bail ../data/rss-ai-news.db < rollback-export.sqlite.sql)`。
-        库是 WAL 模式。正常退出的 writer（例如刚 exit 0 的 `publish-maintenance`）会删掉 `-wal` / `-shm`；这两个文件不在时，sqlite3
+        库是 WAL 模式。writer 退出之后 `-wal` / `-shm` 可能仍在，也可能已被删掉（例如刚 exit 0 的 `publish-maintenance`）；这两个文件不在时，sqlite3
         即使用 `-readonly` 也要新建它们，所以运行者要能写 `data/`：照本清单在 Linux 宿主上以 root 或数据目录的属主运行。实测
         Debian 的 sqlite3 3.40 和 3.46 都能这样打开；不能写 `data/` 时报 `attempt to write a readonly database (8)`。macOS 自带的
         `/usr/bin/sqlite3`（Apple 构建）在这两个文件都不在时用 `-readonly` 打不开库，报 `unable to open database file (14)`。两种失败都

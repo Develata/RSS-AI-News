@@ -787,7 +787,7 @@ R23（第 18 轮；Develata 2026-12-03 的决定 DB1–DB3）：
   打开它的名字走：服务打开 `live.db` 时，`live.db-wal` 里已提交的行在另一个名字下看不到（AC1）。R22 删掉的两条守卫回到 runbook：
   服务 `DATABASE_URL` 的查询串含 `+` 即停（AC2），回滚只适用于服务打开的是 `/app/data/rss-ai-news.db`、由 JSON 的 `path` 核对
   （AC6），由实现者 B 维护。
-- DB3（AC3）：WAL 库上 `database-identity` 可能建出或留下 `-wal` / `-shm`（属服务用户），与服务本身相同；帮助、runbook 与本 ADR
+- DB3（AC3）：WAL 库上 `database-identity` 可能建出或留下 `-wal` / `-shm`，与服务本身相同；帮助、runbook 与本 ADR
   写"不建库文件"，代码在这一点上不变。
 - AD5：PostgreSQL 标记比较的是库名、库的 oid 与服务器启动时刻三个值，删去"只有同一实例才相等"。AD3：force 记录第 2 步删去比对
   本地文件的指令。
@@ -928,7 +928,7 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
   看 T 的权限与 P 的数字属主、属组，写进 handoff，然后停下交接，不给 `chown`、`setfacl` 或清标志的命令：看 ACL 要 `getfacl`（服务镜像
   里没有），清标志要宿主路径与 `CAP_LINUX_IMMUTABLE`，不看 ACL 就改 P 的属主可能让别人读到原来读不到的报告。处置由接手的人在宿主上
   做。
-- **身份核对的范围**（R22 / X1，待 Develata 的 D3 签认；以下都是失败关闭）：
+- **身份核对的范围**（R22 / X1，待 Develata 的 D3 签认）：
   - 只在 v0.11 镜像下用：回滚第 5 步换回 v0.10.4（没有 `database-identity`）之后不再核对，恢复出的库由第 4 步的库名核对与第 6 步
     固定的 `data/` 切换保证。
   - SQLite 比较宿主上的 `stat` 与服务容器里的 `st_dev` / `st_ino`，要求宿主看到的就是服务挂载的那个文件（Linux 宿主上的绑定挂载或
@@ -941,6 +941,8 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
   - 服务的 `DATABASE_URL` 是带 `mode=rw` / `mode=rwc` 的 SQLite `file:` URI 时，只读打开被拒绝，核对停下（R23 / AD6）：这种写法
     不受支持。
   - `database-identity` 转述的驱动错误（例如 SQLite 的打开错误）不对控制字符转义（R23 / AD4）；任何非零退出都是停下。
+  - SQLite 的回滚只支持 `./data` 以目录绑定挂载到 `/app/data`：具名卷或 `data` 是链接时停下交接（R24 / 第 19 轮）；具名卷的原地
+    切换需要新步骤，不在本版本。
 - **step 3 的遗留 `.exit` 与并发编号**（R17 / P3，PRE_EXISTING，低，待 Develata 的 D3 签认）：step-3 的编号只看 `.json`，遗留的
   `.exit` 会被覆盖；两个同时运行的 shell 可能取到同一编号。
 - **去掉属主读位的 umask**（R15 / L1 第 10 轮 (4)，L2 支持模型之外，待 Develata 的 D3 签认）：umask 去掉属主的读位（例如 `0477`）时，
@@ -1160,7 +1162,7 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
   `--from-record` 只取记录的分类与日期，不是这个入口。R8 P4（Develata
   批准为只读）：带恢复标记、lease 已过期的 `stored_local` force 记录（例如远端成功、回执写入失败，审查 #5）不必走上面的手写步骤——settle
   只读找到即推进为 `published_remote`，否则 `publish-audit --found` / `--absent` 确认；它从不被重新发送（恢复判定为缺失之后接着发送可能
-  覆盖别人的文件）。上面的步骤只用于不带恢复标记的中间态 force 记录；其中第 2 步要比对本地文件的（`stored_local`、行上没有
+  覆盖别人的文件）。上面的步骤只用于不带恢复标记的中间态 force 记录；其中第 2 步没有候选列的（`stored_local`、行上没有
   `unverified_write_path` / `unverified_write_blob_shas`）停下交接，不复制 `local_path`（R22-5）。
 - **已知限制：旧版 `stored_local` 记录的本地字节（R1-P-S10，B8）**。`f420d95` 及更早版本渲染时用调用方时间生成本地文件，
   另一次采样写入 `rendered_at`；升级后远端阶段与 rebuild-report 从 `rendered_at` 重渲染，因此模板含 `{generated_at}` 时，

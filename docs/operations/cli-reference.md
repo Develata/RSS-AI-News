@@ -269,7 +269,7 @@ migration 0011 从 v0.10.4 遗留数据隔离的记录（"legacy"，没有记录
   自己的 flag，只用全局 flag；接受 `--dry-run`
 - 与其它命令同样解析配置、`DATABASE_URL`（环境变量，否则 `.env`；非空时优先，SQLite 也一样）与 `--db-path`，以只读方式打开：
   不迁移、不登记配置版本、不写入，不新建库文件，不检查迁移状态（任何 schema 版本都能报告：v0.10.4、当前、恢复的旧库）。
-  SQLite 是 WAL 库时，SQLite 可能建出或留下 `-wal` / `-shm` 协调文件（属服务用户，与服务本身相同，DB3）；库文件本身不变
+  SQLite 是 WAL 库时，SQLite 可能建出或留下 `-wal` / `-shm` 协调文件（与服务本身相同，DB3）；库文件本身不变
 - pretty（默认）：stdout 恰好一行 ASCII，即身份标记；日志在 stderr
   - SQLite：`sqlite|<st_dev>|<st_ino>|<encoding>`。文件是所开连接上 `PRAGMA database_list` 的 `main` 行；`<st_dev>` / `<st_ino>`
     取自该路径的 `std::fs::metadata`，十进制，与 GNU `stat -c '%d'` / `'%i'` 相同；`<encoding>` 是 `PRAGMA encoding` 原文
