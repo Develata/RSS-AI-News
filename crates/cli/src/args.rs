@@ -163,7 +163,7 @@ pub enum Command {
     RecentEntries(RecentEntriesArgs),
     /// 初始化或检查数据库结构
     Migrate(MigrateArgs),
-    /// 只读报告服务会打开的数据库：一行标记，SQLite 为 sqlite|<st_dev>|<st_ino>|<encoding>，PostgreSQL 为 postgres|<库名 UTF-8 的 hex>|<oid>|<postmaster 启动时刻>；不迁移、不写入、不建文件
+    /// 只读报告服务会打开的数据库：一行标记，SQLite 为 sqlite|<st_dev>|<st_ino>|<encoding>，PostgreSQL 为 postgres|<库名 UTF-8 的 hex>|<oid>|<postmaster 启动时刻>；不迁移、不写入、不建库文件（WAL 库上可能建出或留下 -wal / -shm）
     DatabaseIdentity,
     /// 只校验配置与 .env，不连库、不访问网络
     ValidateConfig,

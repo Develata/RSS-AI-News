@@ -731,13 +731,14 @@ R21（第 16 轮；W1，Develata 2026-12-02 的决定：分类键、日期与路
   7c45af6 上 1719 通过、0 失败；`timeout_kills_descendants` 需要容器里有 procps（`ps`、`kill`），缺少时在两个 SHA 上都失败。
 R22（第 17 轮；Develata 2026-12-03 的决定 X1–X3）：
 - X1（AA1、AA2、AB2）：只读命令 `rss-ai-news database-identity` 报告服务会打开的数据库。配置、`DATABASE_URL`（非空时优先）与
-  `--db-path` 与其它命令同样解析（`resolve_storage_url`）；以只读方式打开，不迁移、不登记配置版本、不写，不新建 SQLite 文件，也不
-  检查迁移状态，所以任何 schema 版本都能报告；接受 `--dry-run`。pretty 输出恰好一行 ASCII，日志在 stderr。SQLite 为
+  `--db-path` 与其它命令同样解析（`resolve_storage_url`）；以只读方式打开，不迁移、不登记配置版本、不写，不新建库文件（WAL 库上的
+  `-wal` / `-shm` 除外，DB3），也不检查迁移状态，所以任何 schema 版本都能报告；接受 `--dry-run`。pretty 输出恰好一行 ASCII，日志在 stderr。SQLite 为
   `sqlite|<st_dev>|<st_ino>|<encoding>`：文件是所开连接上 `PRAGMA database_list` 的 `main` 行，`st_dev` / `st_ino` 取自它的
   `std::fs::metadata`（十进制，与 GNU `stat -c '%d'` / `'%i'` 相同），`<encoding>` 是 `PRAGMA encoding` 原文；内存库或不是普通
   文件时拒绝（exit 1，kind `database_identity_refused`）。PostgreSQL 为 `POSTGRES_IDENTITY_SQL` 的唯一值，原文执行：
   `SELECT 'postgres|' || encode(convert_to(current_database(), 'UTF8'), 'hex') || '|' || d.oid::text || '|' || extract(epoch FROM pg_postmaster_start_time())::text FROM pg_database d WHERE d.datname = current_database()`；
-  库名写成 UTF-8 的 hex，与客户端编码、尾随换行无关，两个连接只有到达同一服务器实例上的同一个库时才相等。JSON 另带 `driver` 与
+  库名写成 UTF-8 的 hex，与客户端编码、尾随换行无关；比较的是库名、库的 oid 与服务器启动时刻三个值（R23 删去了"只有同一
+  实例才相等"：启动时刻在不同实例之间没有唯一性保证，AD5）。JSON 另带 `driver` 与
   各自的字段（`path` / `dev` / `ino` / `encoding`，或 `database` / `oid` / `postmaster_start_epoch`）。它取代 runbook 从宿主推断
   服务所用的文件或 URL：Perl 扫描 `app.toml` 会读到多行 `report_template` 里的 `[database]` / `sqlite_path`（AA1）；SQLx 0.9.1
   去掉路径开头的所有 `/`（`//news`）、宿主 DNS 也可能到另一个集群（AA2）。runbook 在服务容器里取这个标记，与运维客户端看到的
@@ -778,6 +779,21 @@ R22（第 17 轮；Develata 2026-12-03 的决定 X1–X3）：
     只改定位器后重跑通过，失败的日志保留。
   - 未覆盖：宿主一侧的 `stat`、`psql`、`pg_dump` 在 Linux 容器里模拟，不是真实宿主；核对行没有在 e2e 回滚证明里执行。Linux 容器的
     工作区测试在 1dc43e6 上 1730 通过、0 失败。
+R23（第 18 轮；Develata 2026-12-03 的决定 DB1–DB3）：
+- DB1：§3"支持的威胁模型"增加条件 6（数据库的部署）。
+- DB2（AC1、AC2、AC6）：`database-identity` 拒绝有不止一个名字的 SQLite 库文件（`st_nlink` ≠ 1）：
+  `database-identity: the SQLite database "<路径>" has <n> names (hard links); SQLite's -wal and -shm follow the name it is opened by, so it cannot be identified by its inode`
+  （路径按 Rust 字符串转义，exit 1，kind `database_identity_refused`）。硬链接时两个名字的 inode 相同、标记相等，而 `-wal` 跟着
+  打开它的名字走：服务打开 `live.db` 时，`live.db-wal` 里已提交的行在另一个名字下看不到（AC1）。R22 删掉的两条守卫回到 runbook：
+  服务 `DATABASE_URL` 的查询串含 `+` 即停（AC2），回滚只适用于服务打开的是 `/app/data/rss-ai-news.db`、由 JSON 的 `path` 核对
+  （AC6），由实现者 B 维护。
+- DB3（AC3）：WAL 库上 `database-identity` 可能建出或留下 `-wal` / `-shm`（属服务用户），与服务本身相同；帮助、runbook 与本 ADR
+  写"不建库文件"，代码在这一点上不变。
+- AD5：PostgreSQL 标记比较的是库名、库的 oid 与服务器启动时刻三个值，删去"只有同一实例才相等"。AD3：force 记录第 2 步删去比对
+  本地文件的指令。
+- 测试：`a_hard_linked_database_is_refused_until_it_has_one_name`（`crates/cli/tests/database_identity_cmd_tests.rs`：回滚日志模式的
+  库有第二个名字 → 拒绝、消息原文、目录里不多任何文件；删去第二个名字后同一个文件照常报告标记）；去掉这项检查时它失败。
+- 实施者 B 的证明：〔待协调者填入：R23 镜像上硬链接、`+`、回滚路径、AD1 与 cron 的证明，以往证明的重跑〕。
 J2（2026-11-27，仅文档；回滚 runbook 由实现者 B 维护）：撤回 I2 对目录情形的扩大，G2 的手工出口收回到 `report_missing`。R11-1 的
 "now resolves to the directory …"与"the directory <暂存目录> the report of <P> was staged in cannot be resolved"在回滚第 3 步都是
 停止：不改指链接、不重建、不清标记，回滚等人工处理。"the directory <P 所在目录> of the report path <P> cannot be resolved"按消息里的
@@ -842,7 +858,7 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
 需运维处理（恢复凭据 / 分支，或按 §Consequences 的人工核对步骤）。比对之前的永久错误不在此列：目标漂移（`remote_target_mismatch`）
 与永久的渲染错误仍直接 `failed`（C 非空时为 failed-unknown：永久渲染错误的行由 settle 查找、运维判定，目标漂移的行属于上文
 "settle 够不到的行"）。
-#### 支持的威胁模型（L2，2026-11-27；M1，2026-11-28；P1、P2，2026-11-29）
+#### 支持的威胁模型（L2，2026-11-27；M1，2026-11-28；P1、P2，2026-11-29；DB1，2026-12-03）
 
 本地报告写入（发布的本地存储、maintenance 的改名、`rebuild-report --output`）按下面的模型保证；需要模型之外条件的发现记为残留
 （OUT_OF_MODEL），不算 BLOCKER（第 11 轮只有 R15 引入、第 12 轮只有 R16 引入、第 13 轮只有 R17 引入且在模型之内的 BLOCKER 才
@@ -858,6 +874,14 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
   客户端本地）——其它网络或 FUSE 文件系统也不受支持。在带服务端锁的 NFS（默认：NFSv4，以及 `local_lock=none` 的 NFSv2/v3；在
   NFSv4.2 `local_lock=none` 上测过）上，以只读描述符取 `flock(LOCK_EX)` 得 `EBADF`，发布停在 `cannot lock the temp file <T>: Bad file descriptor (os error 9); nothing was renamed`：标记保留、什么都没
   改名，这是有意的失败关闭；`flock` 报 `ENOLCK`、`EOPNOTSUPP` 的挂载同样停下。
+- **数据库的部署**（条件 6，DB1，Develata 2026-12-03）：
+  - SQLite：标准的 compose 布局——compose 目录下的 `./data` 是本地文件系统上的目录，bind mount 到 `/app/data`，或者
+    `/app/data` 是本地的命名卷；库文件恰好有一个名字（没有硬链接）；每个写入者都与服务同样选库——scheduler 的任务、
+    `RSS_CRON_COMMAND` 与外部 crontab 都不另加 `--db-path` 或 `DATABASE_URL`。
+  - PostgreSQL：URL 的主机在服务容器里与运维的宿主上都恰好到达一台服务器（多地址的名字、负载均衡、多主机 URL 在外）；运维的
+    `psql`、`pg_dump` 以与服务相同的角色、相同的 `search_path` 连接（宿主上的 `PGUSER`、`PGOPTIONS` 之类的覆盖，以及 URL 查询串
+    里的 `+`，都在外）。
+  - runbook 能便宜地发现此外的布局时停下交接；需要此外布局的其它发现记为 OUT_OF_MODEL。
 
 在此之内，同一临时文件的并发提交由 `flock` 串行——**只在 Linux 上**（其它 Unix 与 Windows 不取锁），且只约束同样取锁的本服务
 进程；途中目录被换成越界链接等检查—使用竞态按 plan/04 §4.1 的"已接受风险"处理。
@@ -1081,11 +1105,9 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
      WHERE state IN ('pending', 'snapshot_frozen', 'rendered', 'stored_local') AND render_version IN (SELECT id FROM rule_versions
      WHERE kind = 'render' AND version_tag LIKE 'force-%')`。
   2. **先核实远端回执**：`stored_local` 记录（尤其 `last_error_kind = remote_write_unverified` / `remote_timeout`）的远端写入
-     可能已落地而回执未落库。在目标分支 HEAD 上比对报告路径的 blob 与本地文件（`git hash-object <local_path>`，GitHub
-     `GET contents/<path>?ref=<branch>` 的 `sha`）。行上有 `unverified_write_path` / `unverified_write_blob_shas`（R5-2 / R6）时，
-     以它们为准：那是这些写入的确切路径与全部候选 blob，该路径处的 blob 属于该集合即已落地。**没有这两列时停下交接**（R22-5，W1）：
-     比对本地文件要把第 1 步输出里的 `local_path` 复制进 `git hash-object <local_path>`，这正是 W1 不允许的，所以不给这条命令
-     （runbook 由实现者 B 维护）。**已存在则不要置 `failed`**：其文章已在远端发布，置 `failed` 会释放归属、
+     可能已落地而回执未落库。行上有 `unverified_write_path` / `unverified_write_blob_shas`（R5-2 / R6）时，以它们为准：在目标
+     分支 HEAD 上取该路径处的 blob（GitHub `GET contents/<path>?ref=<branch>` 的 `sha`），属于该集合即已落地。**没有这两列时停下
+     交接**（R22-5，W1；R23 删去了比对本地文件的指令，AD3；runbook 由实现者 B 维护）。**已存在则不要置 `failed`**：其文章已在远端发布，置 `failed` 会释放归属、
      让它们重新入选；保留记录，等待定向续跑入口（见后续行动）。
   3. 只对确认未发布、且没有进程正在处理（无有效 lease）的记录，在事务中执行下面的守卫式 UPDATE。守卫在同一条语句里
      复核"仍是 force 记录、无有效 lease"，并且行的 `state`、`render_version`、`updated_at` **仍等于第 1 步读到的值**：
