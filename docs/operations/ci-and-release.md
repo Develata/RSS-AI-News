@@ -340,7 +340,7 @@ workflow 发布 GHCR images 并创建 GitHub Release（自 github-release job �
 v0.10.4（DR-R12-4）。回滚就是恢复第 4 步的备份，跨 minor 回滚是重大事件：先停掉所有 writer、等满一个发布 lease，在 compose 目录用
 升级后的镜像跑 `publish-maintenance`（第一次运行之前先跑清单开头的全库闸门，查出含控制字符的记录就停下，DR-R21-1），exit 0 之后（仍有待改名的本地报告时导出拒绝，DR-R10-1）再从升级后的库导出升级以来发布过的记录和文章，把备份恢复到
 **新的空库**（`createdb -T template0` 后 `pg_restore --exit-on-error`；恢复库的 URL 由操作员写出，`pg_restore` 之前用同一个 URL
-核对 `SELECT current_database()` 就是恢复库，不是就停下，DR-R21-1）或**空目录**（SQLite 整个备份集，目录继承原数据目录的
+在服务器上比较 `current_database()` 与恢复库的名字，只接受查询成功、输出 `t`，不是就停下，DR-R21-1、DR-R23-2）或**空目录**（SQLite 整个备份集，目录继承原数据目录的
 属主、组、权限和 ACL，`PRAGMA integrity_check` 为 `ok`，切换前用旧镜像以 uid 10001 对它做一次写事务，DR-R9-5；那次写事务的未来
 窗口必须没有条目：它实际重置的是窗口 `[2099-01-01 00:00:00, 2099-01-02 00:00:00)` 里 `failed` 的条目，按 v0.10.4 的规范化比较
 `created_at`，DR-R11-4、DR-R12-2），校验后再切换，启动旧版 writer 前用 [rollback/](./rollback/) 的脚本标记；不要用 `pg_restore --clean` 恢复进升级后的库，
