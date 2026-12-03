@@ -361,8 +361,9 @@ docker compose -f docker-compose.scheduler.yml pull
 #    `stop -t <秒>` 给足时间；`stop` 返回成功后再迁移
 docker compose -f docker-compose.scheduler.yml stop rss-ai-news-scheduler
 
-# 4. 备份数据库（回滚只能靠它；清单第 5 步）：备份服务实际用的库（先按清单开头核对，DR-R21-1）。SQLite 把核对过的库文件
-#    及 -wal/-shm 整组复制到单独目录，PostgreSQL 用 pg_dump 连服务拿到的 URL（不用宿主 shell 的 $DATABASE_URL）
+# 4. 备份数据库（回滚只能靠它；清单第 5 步）：备份服务实际用的库（先做清单开头的身份核对：database-identity 与宿主一侧
+#    比对，不一致或报错就停下，DR-R21-1、DR-R22-4）。SQLite 把核对过的库文件及 -wal/-shm 整组复制到单独目录，PostgreSQL 用
+#    pg_dump 连刚核对过的同一个服务 URL（不用宿主 shell 的 $DATABASE_URL）
 
 # 5. 预检，再用同一服务一次性 migrate；entrypoint 换成 CLI，版本与随后启动的 scheduler 相同。
 #    migrate check：exit 0 = 无待应用迁移，跳过 migrate run；migrate_check_pending 且待应用集合恰为本次的
@@ -392,7 +393,8 @@ docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
 #    --absent <ID>，每条一次调用；写者运行时的列表只供观察（DR-R10-3）。--found 要求普通文件、有候选时文件属于候选
 #    （或候选在该路径的历史中）且只确认记录的路径；已知落地提交 H 不在最近历史里时 --found <ID> --commit <H>；记录了
 #    路径却没有候选的行 --found 一律被拒绝；legacy 报告在另一仓库或分支时
-#    --found <ID> --target '<owner/repo:branch>' --path '<P>' [--commit <40 位 SHA>]（操作员自己给的证据，值写在单引号里，' 写成 '\''，DR-R21-2）。
+#    --found <ID> --target='<owner/repo:branch>' --path='<P>' [--commit <40 位 SHA>]（操作员自己给的证据，值写在单引号里，' 写成 '\''，
+#    与选项名用 = 连写，以 - 开头的路径也不会被当成选项，DR-R21-2、DR-R22-2）。
 #    unknown 证据项不是"不在"；
 #    "changed after its evidence was gathered" 要重新列出。优先处理文章仍在窗口内或与待发快照重叠的记录
 docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
