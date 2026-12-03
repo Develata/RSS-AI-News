@@ -201,7 +201,9 @@ WHERE target_kind = 'article' AND target_id = ?;
 只读打开服务会打开的那个库（不迁移、不登记配置版本、不新建文件），输出一行**身份标记**：SQLite 是
 `sqlite|<设备号>|<inode>|<编码>`，PostgreSQL 是 `postgres|<库名的十六进制>|<库的 oid>|<服务器的启动时刻>`。**身份核对**：每一次
 打开库的交互式会话、备份、全库闸门、取词查询与 G2 之前，以及信任 `<库>` 之前，在 compose 目录里运行下面对应的一行。没有输出
-（exit 0）才继续；打印 `STOP`（exit 1）就**停下**交接——任何一边报错、没有输出，也是 `STOP`。回滚第 5 步换回旧镜像之后不再用它
+（exit 0）才继续；打印 `STOP`（exit 1）就**停下**交接——任何一边报错、没有输出，也是 `STOP`：`database-identity` 自己拒绝
+或报错（exit 1，例如 `database-identity: the SQLite database "<路径>" is not a regular file`，库文件不在时是 sqlx 的
+`unable to open database file`，它不会新建文件）同样停下。回滚第 5 步换回旧镜像之后不再用它
 （v0.10.4 没有这条命令）：那之后的库是恢复出的库，由第 4 步的库名核对和第 6 步固定的 `data/` 切换保证。
 - SQLite：`<库>` 是宿主上这个库文件的路径，由你写出（标准 compose 里是 `data/rss-ai-news.db`）；它由这一行把关，写错只会停下。
   比对要求宿主上看到的就是服务挂载的那个文件（Linux 宿主上的绑定挂载或具名卷）。本手册的 SQLite 步骤只支持 UTF-8 编码的库：
