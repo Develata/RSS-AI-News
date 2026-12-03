@@ -7,6 +7,7 @@ use crate::{
 
 pub mod ai_run;
 pub mod backfill;
+pub mod database_identity;
 pub mod decision_run;
 pub mod doctor;
 pub mod ingest;
@@ -58,6 +59,9 @@ pub async fn dispatch(cli: Cli, writer: &mut OutputWriter) -> Result<ExitCode, C
         }
         Command::PublishAudit(args) => {
             writer.emit_summary("publish-audit", &publish_audit::run(&cli, args).await?)
+        }
+        Command::DatabaseIdentity => {
+            writer.emit_summary("database-identity", &database_identity::run(&cli).await?)
         }
         Command::PublishMaintenance => writer.emit_summary(
             "publish-maintenance",

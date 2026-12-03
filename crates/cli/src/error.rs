@@ -137,6 +137,11 @@ pub enum CliError {
         "rebuild-report --to-registered-path: {reason}; nothing was written (stop and hand off)"
     )]
     RebuildRegisteredPathUnusable { reason: String },
+    /// R22 (X1): `database-identity` opened a database it cannot identify
+    /// (an in-memory SQLite database, a main file that is not a regular one,
+    /// an unexpected PostgreSQL value).
+    #[error("database-identity: {reason}")]
+    DatabaseIdentityRefused { reason: String },
 }
 
 impl CliError {
@@ -167,6 +172,7 @@ impl CliError {
             Self::RebuildOutputNotARegularFile { .. } => "rebuild_output_not_a_regular_file",
             Self::PublishFromRecordConflict { .. } => "publish_from_record_conflict",
             Self::RebuildRegisteredPathUnusable { .. } => "rebuild_registered_path_unusable",
+            Self::DatabaseIdentityRefused { .. } => "database_identity_refused",
         }
     }
 
@@ -197,7 +203,8 @@ impl CliError {
             | Self::PublishRecordNotFound { .. }
             | Self::PublishConflict { .. }
             | Self::RebuildOutputNotARegularFile { .. }
-            | Self::RebuildRegisteredPathUnusable { .. } => ExitCode::RuntimeError,
+            | Self::RebuildRegisteredPathUnusable { .. }
+            | Self::DatabaseIdentityRefused { .. } => ExitCode::RuntimeError,
         }
     }
 
@@ -258,9 +265,9 @@ impl CliError {
                  written and it was not opened (inspect it; replace or remove it only deliberately, \
                  then run again)"
             ),
-            Self::PublishFromRecordConflict { .. } | Self::RebuildRegisteredPathUnusable { .. } => {
-                self.to_string()
-            }
+            Self::PublishFromRecordConflict { .. }
+            | Self::RebuildRegisteredPathUnusable { .. }
+            | Self::DatabaseIdentityRefused { .. } => self.to_string(),
         };
         let header_safe = redact_authorization_header(&message);
         match redact_url_userinfo(&header_safe) {
@@ -291,6 +298,7 @@ impl CliError {
             | Self::PublishConflict { .. }
             | Self::PublishFromRecordConflict { .. } => "publish",
             Self::RebuildRegisteredPathUnusable { .. } => "rebuild-report",
+            Self::DatabaseIdentityRefused { .. } => "database-identity",
             _ => "unknown",
         }
     }

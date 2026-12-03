@@ -163,6 +163,8 @@ pub enum Command {
     RecentEntries(RecentEntriesArgs),
     /// 初始化或检查数据库结构
     Migrate(MigrateArgs),
+    /// 只读报告服务会打开的数据库：一行标记，SQLite 为 sqlite|<st_dev>|<st_ino>|<encoding>，PostgreSQL 为 postgres|<库名 UTF-8 的 hex>|<oid>|<postmaster 启动时刻>；不迁移、不写入、不建文件
+    DatabaseIdentity,
     /// 只校验配置与 .env，不连库、不访问网络
     ValidateConfig,
     /// 完整流程：ingest → ai-run（AI 关闭时跳过）→ publish-all
@@ -188,6 +190,7 @@ impl Command {
             Self::Reindex(_) => "reindex",
             Self::RecentEntries(_) => "recent-entries",
             Self::Migrate(_) => "migrate",
+            Self::DatabaseIdentity => "database-identity",
             Self::ValidateConfig => "validate-config",
             Self::Run(_) => "run",
             Self::DecisionRun(_) => "decision-run",
@@ -204,9 +207,11 @@ impl Command {
         match self {
             // Read-only pools (may read a remote PostgreSQL); no feed / AI /
             // GitHub calls.
-            Self::Reindex(_) | Self::ValidateConfig | Self::RecentEntries(_) | Self::Replay(_) => {
-                true
-            }
+            Self::Reindex(_)
+            | Self::ValidateConfig
+            | Self::RecentEntries(_)
+            | Self::Replay(_)
+            | Self::DatabaseIdentity => true,
             Self::RebuildReport(args) => args.output.is_none() && !args.to_registered_path,
             Self::Doctor(_)
             | Self::Migrate(_)
