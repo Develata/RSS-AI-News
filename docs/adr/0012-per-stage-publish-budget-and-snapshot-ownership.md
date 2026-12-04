@@ -816,7 +816,7 @@ I2（G2 的范围扩大，仅文档；目录情形已由 J2 撤回）：运维�
 `report_missing` 一样走 G2 的手工出口：经当前链接 `rebuild-report --output <P>`（R21 起 `rebuild-report --publish-id <id>
 --to-registered-path`）→ 核对快照 → 守卫式 UPDATE 恰好影响 1 行 → 重跑
 maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的其它报告（第 7 轮 dry run BLOCKER；回滚步骤由实现者 B 维护）。
-**与决定的差异（待 Develata 签认）**：D2 写的是"下一次运行从快照重新生成缺失或过期的文件"。实现改为把提交时已持久的临时文件
+**与决定的差异（Develata 2026-11-25 批准，D6）**：D2 写的是"下一次运行从快照重新生成缺失或过期的文件"。实现改为把提交时已持久的临时文件
 改名就位：它就是该记录提交时的那次渲染（重渲染需要分类显示名与标题，maintenance 拿不到；配置若已改，重渲染的字节也不同），提交
 之后的崩溃或改名失败都由它覆盖；只有临时文件与报告都被外部删除时才退回报告 `publish_local_file_missing` 与 `rebuild-report`，不自动
 重新生成。存在持有者则不改名：丢弃临时文件，记录以 `local_path_conflict` 终态 `failed`，`last_error` 写明路径、两个分类与持有记录的 id，并建议

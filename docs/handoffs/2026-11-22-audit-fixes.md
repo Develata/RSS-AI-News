@@ -362,12 +362,11 @@ k−5 轮评审的发现（R6 回应第 1 轮，R24 回应第 19 轮）。从 R8
   5. T:229"显示一行 URL"没说只数 stdout（Compose 进度在 stderr；偏保守，可能多一次交接）。
   6. 测试 `a_hard_linked_database_is_refused_until_it_has_one_name` 读环境里的 `DATABASE_URL`，本地设了该变量时单独跑会失败（CI 跑
      CLI 测试的 job 不设这个变量）。
-- **D2 的差异**：ADR 0012 第 819 行"与决定的差异（待 Develata 签认）"仍写着待签认；而 `r8-spec.md` 的 D6 记载 Develata 已于 2026-11-25
-  签认这一差异（下一次运行由 maintenance 把临时文件改名就位，不从快照重渲染），`d3-signoff-2026-12-04.md` 没有提到它。需要 Develata
-  确认后改 ADR 的这一处措辞，或说明它不在 D6 的范围内。
-- **发版准备没有改的版本引用**：按"已评审的手册只改 release lane 检查的版本引用"，`docs/operations/docker-and-scheduler.md:52`（"当前
-  `0.10.4`"）、`docs/operations/acceptance-matrix.md` 的四条示例命令（`--expected-version 0.10.4`）与 `docs/operations/ci-and-release.md`
-  的 release 表（缺 v0.11.0 一行）保持原样，放进发布后的补丁。
+- **D2 的差异**：Develata 已于 2026-11-25 批准（`r8-spec.md` 的 D6：下一次运行由 maintenance 把临时文件改名就位，不从快照重渲染）；
+  ADR 0012 第 819 行原先仍写"待 Develata 签认"，发版准备时改为"Develata 2026-11-25 批准，D6"。
+- **发版准备里改的其余版本引用**：照 v0.10.4 的 `f3855ee`，`docs/operations/docker-and-scheduler.md:52`（"当前 `0.11.0`"）、
+  `docs/operations/acceptance-matrix.md` 的四条示例命令（`--expected-version 0.11.0`）与 `docs/operations/ci-and-release.md` 的 release
+  表（加 v0.11.0 一行）也改了；这些只是版本引用，运维步骤没有动。
 
 ### 给下一位 Agent 的备注
 

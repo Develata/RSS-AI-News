@@ -449,6 +449,7 @@ docker compose -f docker-compose.scheduler.yml up -d --force-recreate
 | v0.10.2 | 2026-11-17 | [../reports/releases/v0.10.2.md](../reports/releases/v0.10.2.md) |
 | v0.10.3 | 2026-11-18 | [../reports/releases/v0.10.3.md](../reports/releases/v0.10.3.md) |
 | v0.10.4 | 2026-11-21 | [../reports/releases/v0.10.4.md](../reports/releases/v0.10.4.md) |
+| v0.11.0 | 2026-12-04 | [../reports/releases/v0.11.0.md](../reports/releases/v0.11.0.md) |
 
 > 当前约定：每个 tag 都写 report，含 `release-notes` 标记段：release lane 的 `release-notes` 步骤要求它存在，
 > github-release job 用它作 GitHub Release 正文（此前"纯 bugfix patch 可不写"的约定随该 job 废止）。
