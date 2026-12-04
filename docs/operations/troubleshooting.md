@@ -201,8 +201,8 @@ WHERE target_kind = 'article' AND target_id = ?;
 只读打开服务会打开的那个库（不迁移、不登记配置版本、不新建库文件；WAL 库上可能建出或留下 `-wal` / `-shm`，与服务自己打开时一样，DB3），输出一行**身份标记**：SQLite 是
 `sqlite|<设备号>|<inode>|<编码>`，PostgreSQL 是 `postgres|<库名的十六进制>|<库的 oid>|<服务器的启动时刻>`。**身份核对**：每一次
 打开库的交互式会话、备份、全库闸门、取词查询与 G2 之前，以及信任 `<库>` 之前，在 compose 目录里运行下面对应的一行。没有输出
-（exit 0）才继续；打印 `STOP`（exit 1）就**停下**交接——任何一边报错、没有输出，也是 `STOP`（核对只看标准输出；shell 里设了
-`COMPOSE_STATUS_STDOUT=1` 时 Compose 的进度也写进标准输出，核对会误停，先 `unset COMPOSE_STATUS_STDOUT`）：`database-identity` 任何非零
+（exit 0）才继续；打印 `STOP`（exit 1）就**停下**交接——任何一边报错、没有输出，也是 `STOP`（核对只看标准输出；Compose 的进度
+写进标准输出时，例如设了 `COMPOSE_STATUS_STDOUT=1`，两条整值比较会误停，这是安全方向，照样**停下**交接）：`database-identity` 任何非零
 退出都停下（拒绝是 exit 1，例如 `database-identity: the SQLite database "<路径>" is not a regular file`，库文件不在时是 sqlx 的
 `unable to open database file`，它不会新建文件；配置读不了时是 exit 78，DR-R23-2）。受支持的数据库部署是 ADR 0012 §3 的条件 6：
 SQLite 用标准 compose 布局（compose 目录的 `./data` 是本地文件系统上的目录、绑定挂载到 `/app/data`，或本地具名卷挂在 `/app/data`），
@@ -219,7 +219,8 @@ SQLite 用标准 compose 布局（compose 目录的 `./data` 是本地文件系�
   s=$(docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T --entrypoint /usr/local/bin/rss-ai-news rss-ai-news-scheduler --config-dir /app/configs database-identity </dev/null) && h=$(stat -c 'sqlite|%d|%i' -- '<库>') && test "$s" = "$h|UTF-8" || { echo 'STOP: <库> is not the database the service opens, or it is not UTF-8' >&2; false; }
   ```
   会话在 compose 目录里以 root 运行 `sqlite3 -readonly '<库>'`（只有 G2 的 UPDATE 不加 `-readonly`）。回滚部分的 SQLite 命令写的是
-  `data/rss-ai-news.db`、`./data`：只有 `<库>` 写 `data/rss-ai-news.db` 时核对通过，回滚才适用；不是的话，回滚**停下**交接。第 6 步的 `mv` 只对 compose 把 compose 目录里的 `./data`（一个目录，不是链接）绑定挂载到 `/app/data` 的部署有效：`/app/data` 是具名卷，或 `data` 是链接时，回滚**停下**交接（DR-R24）；宿主上的 `data` 本身是挂载点（`mountpoint -q -- data` exit 0）时第 6 步的 `mv` 会报 `EBUSY`，同样**停下**交接。
+  `data/rss-ai-news.db`、`./data`：只有 `<库>` 写 `data/rss-ai-news.db` 时核对通过，回滚才适用；不是的话，回滚**停下**交接。第 6 步的 `mv` 只对 compose 把 compose 目录里的 `./data`（一个目录，不是链接）绑定挂载到 `/app/data` 的部署有效：`/app/data` 是具名卷，或 `data` 是链接时，回滚**停下**交接（DR-R24）；宿主上的 `data` 本身是挂载点时第 6 步的 `mv` 会报 `EBUSY`：`mountpoint -q -- data` 只在 exit 32（不是挂载点）时继续，exit 0
+  （挂载点）、其它退出码或没有这条命令都**停下**交接。
   另外服务打开的必须就是容器里的 `/app/data/rss-ai-news.db`，不是经别的挂载到达的同一个文件；回滚之前在 compose 目录里运行这一行，
   打印 `STOP` 就**停下**交接（DR-R23-2）：
   ```sh
@@ -1016,7 +1017,7 @@ shell 单词，只复制粘贴它。先用同一个 `<ID>` 跑上面的控制字
      sqlite3 data-restored/rss-ai-news.db "SELECT version, success FROM _sqlx_migrations ORDER BY version"   # 只有 1–7
      ```
      恢复目录必须继承原数据目录的属主、组、权限和 ACL（DR-R9-5）：`cp -p` 只保留文件的属性，root 以 umask 022 新建的目录归 root、
-     权限 0755，scheduler（uid 10001）在里面建不了 `-wal` / `-shm`，写事务报 `attempt to write a readonly database`。这种目录里旧版的
+     权限 0755，scheduler（uid 10001）在里面建不了 `-wal` / `-shm`，需要新建它们时写事务报 `attempt to write a readonly database`。这种目录里旧版的
      `migrate check` 可能失败，也可能 exit 0（看打开时要不要新建 `-wal` / `-shm`），不能据它判断能否写入：能否写入由第 5 步的
      写事务确认
    - 再确认恢复出的库还能重新升级：复制一份，用**升级后**的镜像对副本跑 `migrate run`（应 exit 0），然后删掉副本，恢复出的库本身
