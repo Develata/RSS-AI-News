@@ -16,7 +16,7 @@ pub use ai_run::{
 };
 pub use backfill::{
     BackfillAiOptions, BackfillAiSummary, BackfillExtractOptions, BackfillExtractSummary,
-    BackfillFlow,
+    BackfillFlow, RepairPublishSkippedOptions,
 };
 pub use decision_run::{
     CategoryPlan, CategoryStats, DecisionRunDeps, DecisionRunFlow, DecisionRunOptions,
@@ -30,12 +30,14 @@ pub use ingest::{
     IngestFlow, IngestOptions, IngestSourceOutcome, IngestSourceStatus, IngestSummary,
 };
 pub use publish::{
+    AuditAction, AuditConfirm, AuditConfirmation, AuditEvidence, AuditPlan, AuditRecord,
+    AuditRefusal, AuditRequest, CandidateSighting, PathEvidence, PendingRenameLeft, PreparedAudit,
     PublishFlow, PublishFreezeOptions, PublishFreezeOutcome, PublishFreezeStatus,
     PublishInitOptions, PublishInitOutcome, PublishRemoteBatchItemOptions,
     PublishRemoteBatchOptions, PublishRemoteBatchOutcome, PublishRemoteOptions,
     PublishRemoteOutcome, PublishRemoteStatus, PublishRenderOptions, PublishRenderOutcome,
     PublishRenderStatus, PublishStoreLocalOptions, PublishStoreLocalOutcome,
-    PublishStoreLocalStatus,
+    PublishStoreLocalStatus, RenameLeftReason,
 };
 pub use rebuild_report::{RebuildReportFlow, RebuildReportOptions};
 pub use recent_entries::{

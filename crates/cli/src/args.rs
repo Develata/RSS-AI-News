@@ -141,10 +141,14 @@ pub enum Command {
     Ingest(IngestArgs),
     /// 对待分析文章做 AI 摘要、打分与筛选
     AiRun(AiRunArgs),
-    /// 生成并发布单个分类的日报（需 --category 或仅有一个分类）
-    Publish(PublishArgs),
+    /// 生成并发布单个分类的日报（需 --category、--from-record 或仅有一个分类）
+    Publish(PublishOneArgs),
     /// 生成并发布所有分类的日报；远端发布合并为一次 commit
     PublishAll(PublishArgs),
+    /// 列出结果未知（failed-unknown）的发布记录及远端只读证据；--found / --absent 由运维确认其结果
+    PublishAudit(PublishAuditArgs),
+    /// 只运行发布 maintenance：回收过期 lease、终结耗尽的记录、完成待改名的本地报告；之后仍有待改名记录（不论多久之前提交）即 exit 1 并逐条列出
+    PublishMaintenance,
     /// 健康检查：配置、数据库、外部依赖；--deep 额外校验数据不变量
     Doctor(DoctorArgs),
     /// 离线重放已留档的 feed / HTML / AI 原始输入
@@ -159,6 +163,8 @@ pub enum Command {
     RecentEntries(RecentEntriesArgs),
     /// 初始化或检查数据库结构
     Migrate(MigrateArgs),
+    /// 只读报告服务会打开的数据库：一行标记，SQLite 为 sqlite|<st_dev>|<st_ino>|<encoding>，PostgreSQL 为 postgres|<库名 UTF-8 的 hex>|<oid>|<postmaster 启动时刻>；不迁移、不写入、不建库文件（WAL 库上可能建出或留下 -wal / -shm）
+    DatabaseIdentity,
     /// 只校验配置与 .env，不连库、不访问网络
     ValidateConfig,
     /// 完整流程：ingest → ai-run（AI 关闭时跳过）→ publish-all
@@ -175,6 +181,8 @@ impl Command {
             Self::AiRun(_) => "ai-run",
             Self::Publish(_) => "publish",
             Self::PublishAll(_) => "publish-all",
+            Self::PublishAudit(_) => "publish-audit",
+            Self::PublishMaintenance => "publish-maintenance",
             Self::Doctor(_) => "doctor",
             Self::Replay(_) => "replay",
             Self::Backfill(_) => "backfill",
@@ -182,6 +190,7 @@ impl Command {
             Self::Reindex(_) => "reindex",
             Self::RecentEntries(_) => "recent-entries",
             Self::Migrate(_) => "migrate",
+            Self::DatabaseIdentity => "database-identity",
             Self::ValidateConfig => "validate-config",
             Self::Run(_) => "run",
             Self::DecisionRun(_) => "decision-run",
@@ -198,16 +207,20 @@ impl Command {
         match self {
             // Read-only pools (may read a remote PostgreSQL); no feed / AI /
             // GitHub calls.
-            Self::Reindex(_) | Self::ValidateConfig | Self::RecentEntries(_) | Self::Replay(_) => {
-                true
-            }
-            Self::RebuildReport(args) => args.output.is_none(),
+            Self::Reindex(_)
+            | Self::ValidateConfig
+            | Self::RecentEntries(_)
+            | Self::Replay(_)
+            | Self::DatabaseIdentity => true,
+            Self::RebuildReport(args) => args.output.is_none() && !args.to_registered_path,
             Self::Doctor(_)
             | Self::Migrate(_)
             | Self::Ingest(_)
             | Self::AiRun(_)
             | Self::Publish(_)
             | Self::PublishAll(_)
+            | Self::PublishAudit(_)
+            | Self::PublishMaintenance
             | Self::Backfill(_)
             | Self::Run(_)
             | Self::DecisionRun(_) => false,
@@ -263,6 +276,55 @@ pub struct PublishArgs {
     /// 为同一天再生成一份新的发布批次（旧记录保留）
     #[arg(long)]
     pub force: bool,
+}
+
+/// `publish`: the flags it shares with `publish-all`, and `--from-record`
+/// (R21-1, W1), which names one category and so only `publish` takes.
+#[derive(Args, Debug, Clone, Default)]
+pub struct PublishOneArgs {
+    #[command(flatten)]
+    pub shared: PublishArgs,
+    /// 分类与报告日期取自发布记录 <ID>，等同 --category <其分类> publish --date <其日期>；不能与 --category 或 --date 同用
+    #[arg(long = "from-record", value_name = "ID", conflicts_with = "date")]
+    pub from_record: Option<i64>,
+}
+
+/// `publish-audit` (R7 L3 / R8, ADR 0012 §3). Without a flag it lists the
+/// unsettled writes (of `--category`, or all), read-only. With `--category`,
+/// `--found` / `--absent` refuse a record of another category.
+#[derive(Args, Debug, Clone, Default)]
+pub struct PublishAuditArgs {
+    /// 确认该记录的报告已在远端并记回执、晋升文章。有候选（有记录写入）的记录只在其记录的目的地与路径 P 上核对：固定 HEAD 或其前 10 个历史提交中 P 为普通文件且 blob 属于候选（或 --commit 指定的提交）；旧行：--path（默认按当前配置渲染的路径）在固定的 HEAD（或 --commit）是普通文件
+    #[arg(long, value_name = "ID", conflicts_with = "absent")]
+    pub found: Option<i64>,
+    /// 与 --found 同用：确认的远端最终路径（含 github_path_prefix；规范形式，无空段、`.`、`..`、首尾 `/`）。有记录写入的记录只能是其记录的路径
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "found",
+        conflicts_with = "absent"
+    )]
+    pub path: Option<String>,
+    /// 与 --found --path 同用，仅限旧行（无记录写入）：报告实际所在的另一目的地 owner/repo:branch（用配置的 token 只读核对）
+    #[arg(
+        long,
+        value_name = "OWNER/REPO:BRANCH",
+        requires = "found",
+        requires = "path",
+        conflicts_with = "absent"
+    )]
+    pub target: Option<String>,
+    /// 与 --found 同用：核对该 commit（40 位小写十六进制）而非 HEAD 及其历史（有记录写入的记录：其记录的目的地与路径；旧行：配置的或 --target 的目的地）
+    #[arg(
+        long,
+        value_name = "SHA",
+        requires = "found",
+        conflicts_with = "absent"
+    )]
+    pub commit: Option<String>,
+    /// 确认该记录的报告不在远端：置为 remote_write_absent，释放其文章（先输出证据）
+    #[arg(long, value_name = "ID")]
+    pub absent: Option<i64>,
 }
 
 #[derive(Args, Debug, Clone, Default)]
@@ -324,6 +386,15 @@ pub struct BackfillArgs {
     /// 本次使用的模型（仅 --target ai；默认 [ai].model）
     #[arg(long = "model")]
     pub model: Option<String>,
+    /// 同时恢复时间窗内 v0.5.2 及更早版本遗留的 `discovered` 条目（仅 --target extract，
+    /// 与 --target ai 同用 exit 2；带守卫，只恢复可安全重抓的行）。不加时这些行原样保留、只计数
+    #[arg(long = "include-legacy-discovered")]
+    pub include_legacy_discovered: bool,
+    /// 一次性修复（仅 --target ai，与 --target extract 同用 exit 2）：把本分类、时间窗内已有保留结果（keep=true）却仍为
+    /// publish_skipped 的文章按分类有效门槛改为 ready_for_publish / ai_done。只修复，
+    /// 不建新 prompt 版本、不入队 AI 任务；已发布与 retired 的文章不动
+    #[arg(long = "repair-publish-skipped")]
+    pub repair_publish_skipped: bool,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -342,9 +413,16 @@ pub struct RebuildReportArgs {
     /// 报告日期 YYYY-MM-DD（配合 --category）
     #[arg(long, conflicts_with = "publish_id")]
     pub date: Option<String>,
-    /// 写入该文件；省略时 Markdown 输出到 stdout
+    /// 写入该文件；省略时（且没有 --to-registered-path）Markdown 输出到 stdout
     #[arg(long)]
     pub output: Option<PathBuf>,
+    /// 写回该发布记录登记的报告路径（原子替换）；需 --publish-id，不能与 --output 或 --date 同用
+    #[arg(
+        long = "to-registered-path",
+        requires = "publish_id",
+        conflicts_with_all = ["output", "date"]
+    )]
+    pub to_registered_path: bool,
 }
 
 #[derive(Args, Debug, Clone)]

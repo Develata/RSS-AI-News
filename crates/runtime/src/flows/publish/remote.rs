@@ -10,12 +10,13 @@ use rss_ai_news_domain::dto::publish::{RemoteBlob, RenderedReport};
 use rss_ai_news_domain::error::ClassifiedError;
 use rss_ai_news_publish::{
     PublishError, PublishTarget, PublishedArtifact, REMOTE_WRITE_UNVERIFIED_KIND, WriteGuard,
+    with_request_deadline,
 };
 use rss_ai_news_report::{RenderConfig, ReportError, load_frozen_items, render_markdown};
 use rss_ai_news_storage::{
-    ClaimRequest, ClaimedPublishRecord, DestinationCheck, PublishAdvanceExtras,
-    PublishItemRepository, PublishState, PublishTimestampField, RecordedWrite,
-    TerminalAdvanceOutcome, TerminalAdvanceStatus, UnverifiedWriteUpdate, build_owner_id,
+    AuthorizeOutcome, ClaimRequest, ClaimedPublishRecord, PublishAdvanceExtras,
+    PublishItemRepository, PublishState, PublishTimestampField, TerminalAdvanceOutcome,
+    TerminalAdvanceStatus, UnverifiedWriteUpdate, WriteAuthorization, build_owner_id,
     lease_expires_at,
 };
 use serde_json::json;
@@ -35,19 +36,37 @@ struct PreparedRemote {
     promote_article_ids: Vec<i64>,
     item_count: u32,
     /// R5-2: what the batch write puts at the destination for this record.
-    blob: Option<RemoteBlob>,
+    blob: RemoteBlob,
     report: RenderedReport,
+    /// R7 S-c: the record already holds candidates at that path (recovering
+    /// with its recorded path there), so it keeps the path in this batch.
+    holds_path: bool,
     /// R5-6: the record was recovering an unverified write at claim.
     recovering: bool,
-    /// R5-6: the write recorded at claim (restored if this batch's own write
-    /// is refused or never sent).
-    claimed_write: Option<RemoteBlob>,
+    /// R6: the candidate set at claim (C0).
+    claimed_candidates: Vec<String>,
+    /// R6: this record's write as the send authorisation checks it.
+    member: GuardMember,
+}
+
+impl PreparedRemote {
+    /// The release context of this member of a batch: never `single`.
+    fn context(&self, sent: bool) -> ReleaseContext<'_> {
+        ReleaseContext {
+            written: Some(&self.blob),
+            claimed_candidates: &self.claimed_candidates,
+            recovering: self.recovering,
+            sent,
+            authorized_once: false,
+            single: false,
+        }
+    }
 }
 
 // Start the shared preparation/remote budget before claiming so claim latency
 // consumes it too. Reserve 20% for releases; claim and cleanup database writes
 // retain their own failure/recovery semantics rather than being cancelled here.
-fn remote_deadline(lease_seconds: u64) -> Instant {
+pub(super) fn remote_deadline(lease_seconds: u64) -> Instant {
     let lease = StdDuration::from_secs(lease_seconds);
     Instant::now() + (lease - lease / 5)
 }
@@ -76,7 +95,12 @@ async fn verify_after_timeout(
     if Instant::now() >= until {
         return Err(unverified(PublishError::RemoteTimeout));
     }
-    match tokio::time::timeout_at(until, target.find_published(reports)).await {
+    match tokio::time::timeout_at(
+        until,
+        with_request_deadline(until, target.find_published(reports)),
+    )
+    .await
+    {
         Ok(Ok(Some(batch))) if batch.artifacts.len() == reports.len() => {
             tracing::info!(
                 reports = reports.len(),
@@ -110,40 +134,58 @@ fn has_unverified_write(claimed: &ClaimedPublishRecord) -> bool {
     claimed.last_error_kind.as_deref() == Some(REMOTE_WRITE_UNVERIFIED_KIND)
 }
 
+/// R6: the path of the writes in the candidate set, `None` when the set is
+/// empty (a target that records no blob, a record marked before migration
+/// 0010 or a fresh one).
+fn recorded_path<'a>(claimed: &'a ClaimedPublishRecord, candidates: &[String]) -> Option<&'a str> {
+    claimed
+        .unverified_write_path
+        .as_deref()
+        .filter(|_| !candidates.is_empty())
+}
+
 /// R4-1: read-only fixed-HEAD content check for a record whose earlier write
-/// is unverified, run before any write. `Ok(Some((receipt, blob)))` = the
-/// destination already holds it (record this receipt — for `blob` — and send
-/// nothing); `Ok(None)` = it is confirmed absent (write normally, charged
-/// normally); `Err` = the check failed, was rate limited or ran out of the
-/// remote deadline, so nothing is settled:
-/// [`PublishError::EarlierWriteUnverified`], released deferred.
+/// is unverified, run before any write. `Ok(Some(receipt))` = the
+/// destination already holds it (record this receipt and send nothing);
+/// `Ok(None)` = it is confirmed absent (write normally, charged normally);
+/// `Err` = the check failed, was rate limited or ran out of the remote
+/// deadline, so nothing is settled: [`PublishError::EarlierWriteUnverified`],
+/// released deferred.
 ///
-/// R5-2: with a `recorded` write the check looks for exactly that blob at
-/// exactly that path — where the earlier write went, whatever the configured
-/// prefix, path template or report templates say now. Without one (a target
-/// that records nothing, or a record marked before migration 0010) it looks
-/// for the report as rendered now.
+/// R6: with a candidate set the check reads, at one head, the blob at the
+/// recorded `path` and asks whether it is one of `candidates` — where the
+/// earlier writes went, whatever the configured prefix, path template or
+/// report templates say now; any candidate that landed settles the record,
+/// with its own receipt. Without one (a target that records nothing, or a
+/// record marked before migration 0010) it looks for the report as rendered
+/// now.
 async fn check_earlier_write(
     target: &dyn PublishTarget,
     report: &RenderedReport,
-    recorded: Option<&RemoteBlob>,
+    recorded: Option<(&str, &[String])>,
     deadline: Instant,
-) -> Result<Option<(PublishedArtifact, Option<RemoteBlob>)>, PublishError> {
+) -> Result<Option<PublishedArtifact>, PublishError> {
     let unsettled = |verification: PublishError| PublishError::EarlierWriteUnverified {
         verification: Box::new(verification),
     };
     if Instant::now() >= deadline {
         return Err(unsettled(PublishError::RemoteTimeout));
     }
-    if let Some(recorded) = recorded {
-        return match tokio::time::timeout_at(deadline, target.find_remote_blob(recorded)).await {
-            Ok(Ok(Some(artifact))) => {
+    if let Some((path, candidates)) = recorded {
+        return match tokio::time::timeout_at(
+            deadline,
+            with_request_deadline(deadline, target.find_remote_blobs(path, candidates)),
+        )
+        .await
+        {
+            Ok(Ok(Some((artifact, blob_sha)))) => {
                 tracing::info!(
                     commit_sha = artifact.commit_sha.as_deref(),
-                    path = recorded.path.as_str(),
+                    path,
+                    blob_sha = blob_sha.as_str(),
                     "earlier unverified write found at HEAD; recording its receipt"
                 );
-                Ok(Some((artifact, Some(recorded.clone()))))
+                Ok(Some(artifact))
             }
             Ok(Ok(None)) => Ok(None),
             Ok(Err(error)) => Err(unsettled(error)),
@@ -152,7 +194,10 @@ async fn check_earlier_write(
     }
     match tokio::time::timeout_at(
         deadline,
-        target.find_published(std::slice::from_ref(report)),
+        with_request_deadline(
+            deadline,
+            target.find_published(std::slice::from_ref(report)),
+        ),
     )
     .await
     {
@@ -161,10 +206,7 @@ async fn check_earlier_write(
                 commit_sha = batch.commit_sha.as_deref(),
                 "earlier unverified write found at HEAD; recording its receipt"
             );
-            Ok(Some((
-                batch.artifacts.remove(0),
-                target.remote_blob(report),
-            )))
+            Ok(Some(batch.artifacts.remove(0)))
         }
         // A target breaking the one-artifact-per-report contract settles
         // nothing either.
@@ -186,175 +228,344 @@ async fn check_earlier_write(
 pub(super) const REMOTE_PATH_CONFLICT_KIND: &str = "remote_path_conflict";
 /// Outcome kind of every item of a batch that repeats a record id.
 const DUPLICATE_BATCH_RECORD_KIND: &str = "duplicate_publish_record";
-/// R5-3: `last_error` recorded before a write: whether it was sent, and how
-/// it ended, is not known until the attempt records its outcome.
-const PENDING_WRITE_NOTE: &str =
-    "github write intent recorded; whether it was sent and how it ended is not known yet";
+/// R6 (A5): kind of a write refused because the record's candidate set is
+/// full.
+const REMOTE_CANDIDATES_FULL_KIND: &str = "remote_candidates_full";
 
-/// R5-4: the recovery check confirmed the recorded write absent at its
-/// recorded path. If this attempt would write elsewhere, a request of the
+/// R5-4: the recovery check confirmed the earlier writes absent at their
+/// recorded path. If this attempt would write elsewhere, a request of an
 /// earlier attempt may still land there and leave two copies, so the attempt
 /// is held: `Some` = [`PublishError::EarlierWriteUnverified`] carrying
-/// [`PublishError::RemoteDestinationChanged`] (deferred, recorded write
-/// kept). Same path → `None`, write (GitHub's update-by-sha and the batch's
-/// fast-forward-only ref update keep one file there). No recorded write (rows
+/// [`PublishError::RemoteDestinationChanged`] (deferred, candidates kept).
+/// Same path → `None`, write (GitHub's update-by-sha and the batch's
+/// fast-forward-only ref update keep one file there). No recorded path (rows
 /// marked before migration 0010, targets that record none) → `None`, as
 /// R4-1.
 fn destination_changed(
-    recorded: Option<&RemoteBlob>,
+    recorded: Option<&str>,
     written: Option<&RemoteBlob>,
 ) -> Option<PublishError> {
     let recorded = recorded?;
-    if written.is_some_and(|written| written.path == recorded.path) {
+    if written.is_some_and(|written| written.path == recorded) {
         return None;
     }
     Some(PublishError::EarlierWriteUnverified {
         verification: Box::new(PublishError::RemoteDestinationChanged {
-            recorded: recorded.path.clone(),
+            recorded: recorded.to_string(),
             current: written.map(|written| written.path.clone()),
         }),
     })
 }
 
-/// R5-6: what a failed attempt's release does with the recovery mark
-/// (`last_error_kind = remote_write_unverified` plus the recorded write).
-/// `keep` = the mark stays (persisted kind is the recovery kind; the event
-/// still carries the real one); `update` = what happens to the recorded write.
+/// R6: what a failed attempt's release does. `update` = what happens to the
+/// candidate set; `keep` = the mark kind is persisted instead of the real
+/// one (the event still carries the real one); `remains` = the set is not
+/// empty afterwards, so the storage's final-kind rule persists the mark
+/// anyway.
 #[derive(Debug)]
 struct MarkDecision<'a> {
     keep: bool,
     update: UnverifiedWriteUpdate<'a>,
+    remains: bool,
 }
 
-/// What [`PublishFlow::release_publish_error_for_record`] needs to decide the
-/// recovery mark (R5-6): the blob this attempt's write put (or would have
-/// put) at the destination, the write recorded at claim, whether the record
-/// was recovering at claim, and whether this attempt actually sent its write
-/// (its [`LeaseGuard`] confirmed the mutating request).
-#[derive(Debug, Clone, Copy)]
-struct ReleaseContext<'a> {
-    written: Option<&'a RemoteBlob>,
-    claimed_write: Option<&'a RemoteBlob>,
-    recovering: bool,
-    write_sent: bool,
-}
-
-/// R5-6: once a write may be in flight, the mark survives every release
-/// except a successful advance or `failed`:
-/// - [`PublishError::RemoteWriteUnverified`]: this attempt's own write may
-///   have landed — record it (`written`; R5-4 let it through only for the
-///   recorded path, so it replaces nothing that could land elsewhere);
-/// - [`PublishError::EarlierWriteUnverified`]: nothing settled, and the gate
-///   that records a new write did not run — keep;
-/// - a record already `recovering` at claim, whose own write this attempt
-///   was refused or never sent: only the earlier write can still land, but
-///   the gate replaced it with this attempt's blob — restore the write
-///   recorded at claim (`claimed_write`);
-/// - a record already `recovering` whose own write may have landed too:
-///   keep the latest recorded (one blob describes one render; ADR 0012 §3);
-/// - a fresh record whose write was sent (`write_sent`): only GitHub refusing
-///   it ([`PublishError::is_definite_refusal`]) proves nothing landed —
-///   clear; a 5xx, transport failure or deadline keeps it (errs toward a
-///   hold: the next attempt starts with a read-only check);
-/// - a fresh record that never sent its write: nothing in flight — clear.
-fn mark_after<'a>(error: &PublishError, context: ReleaseContext<'a>) -> MarkDecision<'a> {
-    let settled_unsent = !context.write_sent || error.is_definite_refusal();
-    match error {
-        PublishError::RemoteWriteUnverified { .. } => MarkDecision {
-            keep: true,
-            update: UnverifiedWriteUpdate::Record(context.written),
-        },
-        PublishError::EarlierWriteUnverified { .. } => MarkDecision {
-            keep: true,
-            update: UnverifiedWriteUpdate::Keep,
-        },
-        _ if context.recovering && settled_unsent => MarkDecision {
-            keep: true,
-            update: UnverifiedWriteUpdate::Record(context.claimed_write),
-        },
-        _ if context.recovering || !settled_unsent => MarkDecision {
-            keep: true,
-            update: UnverifiedWriteUpdate::Keep,
-        },
-        _ => MarkDecision {
-            keep: false,
-            update: UnverifiedWriteUpdate::Record(None),
-        },
+impl MarkDecision<'_> {
+    /// Whether the persisted kind is the recovery mark.
+    fn marked(&self) -> bool {
+        self.keep || self.remains
     }
 }
 
-/// R5-9: confirms, right before each mutating request, that this worker
-/// still holds every record the request writes for — one statement for the
-/// whole set. Compares the lease owner (a takeover rewrites it), not the
-/// expiry, so no clock is involved. A takeover after the confirmation, before
-/// the request reaches GitHub, is not excluded (ADR 0012 §3, R5-9).
-/// `confirmed` = a mutating request was cleared to go out: the attempt's
-/// write counts as sent from then on (R5-6).
+/// What a release needs to decide the candidate set (R6): the blob this
+/// attempt's write put (or would have put) at the destination, the
+/// candidate set at claim (C0), whether the record was recovering at claim,
+/// whether the send authorisation cleared a request of this attempt
+/// (`sent`) and exactly one (`authorized_once`, R7 S-d), and whether that
+/// was the single-report path (one PUT) rather than a batch.
+#[derive(Debug, Clone, Copy)]
+struct ReleaseContext<'a> {
+    written: Option<&'a RemoteBlob>,
+    claimed_candidates: &'a [String],
+    recovering: bool,
+    sent: bool,
+    authorized_once: bool,
+    single: bool,
+}
+
+impl<'a> ReleaseContext<'a> {
+    /// A release before anything of this attempt was authorised.
+    fn unsent(claimed_candidates: &'a [String], recovering: bool, single: bool) -> Self {
+        Self {
+            written: None,
+            claimed_candidates,
+            recovering,
+            sent: false,
+            authorized_once: false,
+            single,
+        }
+    }
+}
+
+/// R6 release decision (the DB is the only truth; a release never writes a
+/// candidate back):
+/// - nothing authorised in this attempt (`!sent`, whatever the error —
+///   held, unconfirmed, a storage error at the authorisation, a timeout or
+///   failure before it): C0 empty → `Clear`, otherwise `Keep` (an extra,
+///   unsent blob a failed authorisation may have committed can never be
+///   found);
+/// - the single-report path whose one authorised PUT — exactly one
+///   authorisation in this attempt (R7 S-d: a target that asked twice may
+///   have sent B twice) — ended in a definite refusal
+///   ([`PublishError::is_definite_refusal`]) for a blob B that is not in C0
+///   → `Remove(B)`: that request did not land, and no earlier request
+///   carried B;
+/// - everything else that was sent → `Keep`: a 5xx, a transport failure, a
+///   deadline or an unverified outcome may have landed, a batch may have
+///   sent more than one request, and with B in C0 an earlier request with
+///   the same blob may still land. A batch never removes.
+///
+/// The mark kind is persisted for a record recovering at claim, for the
+/// unverified kinds and for a sent write not proven refused; otherwise the
+/// real kind (the final-kind rule still persists the mark while candidates
+/// remain).
+fn release_decision<'a>(error: &PublishError, context: ReleaseContext<'a>) -> MarkDecision<'a> {
+    let refused_single =
+        context.sent && context.authorized_once && context.single && error.is_definite_refusal();
+    let update = if !context.sent {
+        if context.claimed_candidates.is_empty() {
+            UnverifiedWriteUpdate::Clear
+        } else {
+            UnverifiedWriteUpdate::Keep
+        }
+    } else {
+        match context.written {
+            Some(written)
+                if refused_single && !context.claimed_candidates.contains(&written.blob_sha) =>
+            {
+                UnverifiedWriteUpdate::Remove(&written.blob_sha)
+            }
+            _ => UnverifiedWriteUpdate::Keep,
+        }
+    };
+    let keep = context.recovering
+        || matches!(
+            error,
+            PublishError::RemoteWriteUnverified { .. }
+                | PublishError::EarlierWriteUnverified { .. }
+        )
+        || (context.sent && !refused_single);
+    // The set after the update: C0 plus this attempt's blob once authorised.
+    let authorized = context
+        .written
+        .filter(|_| context.sent)
+        .map(|written| written.blob_sha.as_str());
+    let set = context
+        .claimed_candidates
+        .iter()
+        .map(String::as_str)
+        .chain(authorized)
+        .collect::<Vec<_>>();
+    let remains = match update {
+        UnverifiedWriteUpdate::Clear => false,
+        UnverifiedWriteUpdate::Keep => !set.is_empty(),
+        UnverifiedWriteUpdate::Remove(removed) => set.iter().any(|blob| *blob != removed),
+    };
+    MarkDecision {
+        keep,
+        update,
+        remains,
+    }
+}
+
+/// R6: one record's write as the send authorisation checks it: the record,
+/// its category, the target identity it was initialised for and the receipt
+/// and blob of the write. Every remote write records a blob (R7 N5: a report
+/// the target gives none is refused before any send). A record or target
+/// without an identity or a receipt passes `""`, which matches no holder.
+#[derive(Debug, Clone)]
+struct GuardMember {
+    id: i64,
+    category_key: String,
+    target_identity: String,
+    receipt_target: String,
+    blob: RemoteBlob,
+}
+
+impl GuardMember {
+    fn new(claimed: &ClaimedPublishRecord, target: &dyn PublishTarget, blob: &RemoteBlob) -> Self {
+        Self {
+            id: claimed.id,
+            category_key: claimed.category_key.clone(),
+            target_identity: claimed.remote_target.clone().unwrap_or_default(),
+            receipt_target: target.receipt_target(&blob.path).unwrap_or_default(),
+            blob: blob.clone(),
+        }
+    }
+
+    fn authorization(&self) -> WriteAuthorization<'_> {
+        WriteAuthorization {
+            id: self.id,
+            category_key: &self.category_key,
+            target_identity: &self.target_identity,
+            receipt_target: &self.receipt_target,
+            path: &self.blob.path,
+            blob_sha: &self.blob.blob_sha,
+        }
+    }
+}
+
+/// R6: why the send authorisation refused a write; the runtime releases the
+/// attempt by it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GuardRefusal {
+    /// Another worker took a member over (or the lease check failed).
+    LeaseLost,
+    /// `holder_id`, a record of another category, holds member
+    /// `record_id`'s destination.
+    HeldBy { record_id: i64, holder_id: i64 },
+    /// Member `record_id`'s candidate set is full.
+    CandidatesFull { record_id: i64 },
+    /// The authorisation could not be recorded (its commit outcome may be
+    /// unknown): treated as unsent; charged only if the storage error is not
+    /// retryable (so it cannot repeat uncharged forever).
+    Storage { reason: String, retryable: bool },
+}
+
+/// R5-9 / R6: asked by the target right before each mutating request (a
+/// contents PUT, a ref PATCH), after the reads it depends on. In one storage
+/// transaction it checks that this worker still holds every member in
+/// `stored_local`, that no other category's record holds a member's
+/// destination, and adds each member's blob to its candidate set
+/// ([`rss_ai_news_storage::PublishRecordRepository::authorize_remote_write`]).
+/// It counts the authorised requests (R7 S-d); any other outcome is kept for
+/// the runtime and refused as [`PublishError::WriteNotConfirmed`]. A takeover
+/// after the authorisation, before the request reaches GitHub, is not
+/// excluded (ADR 0012 §3, R5-9).
 struct LeaseGuard<'a> {
     repo: &'a dyn rss_ai_news_storage::PublishRecordRepository,
-    ids: Vec<i64>,
     owner: &'a str,
-    confirmed: std::sync::atomic::AtomicBool,
+    members: Vec<GuardMember>,
+    authorizations: std::sync::atomic::AtomicUsize,
+    refusal: std::sync::Mutex<Option<GuardRefusal>>,
 }
 
 impl<'a> LeaseGuard<'a> {
     fn new(
         repo: &'a dyn rss_ai_news_storage::PublishRecordRepository,
-        ids: Vec<i64>,
         owner: &'a str,
+        members: Vec<GuardMember>,
     ) -> Self {
         Self {
             repo,
-            ids,
             owner,
-            confirmed: std::sync::atomic::AtomicBool::new(false),
+            members,
+            authorizations: std::sync::atomic::AtomicUsize::new(0),
+            refusal: std::sync::Mutex::new(None),
         }
     }
 
-    /// Whether any mutating request of this attempt was cleared to go out.
-    fn write_sent(&self) -> bool {
-        self.confirmed.load(std::sync::atomic::Ordering::SeqCst)
+    /// Whether a mutating request of this attempt was authorised.
+    fn sent(&self) -> bool {
+        self.authorizations() > 0
+    }
+
+    /// How many mutating requests of this attempt were authorised.
+    fn authorizations(&self) -> usize {
+        self.authorizations
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Why the last authorisation refused, if it did.
+    fn refusal(&self) -> Option<GuardRefusal> {
+        self.refusal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    async fn authorize(&self) -> Result<AuthorizeOutcome, rss_ai_news_storage::StorageError> {
+        let authorizations = self
+            .members
+            .iter()
+            .map(GuardMember::authorization)
+            .collect::<Vec<_>>();
+        self.repo
+            .authorize_remote_write(self.owner, &authorizations, OffsetDateTime::now_utc())
+            .await
     }
 }
 
 #[async_trait::async_trait]
 impl WriteGuard for LeaseGuard<'_> {
     async fn confirm(&self) -> Result<(), PublishError> {
-        match self
-            .repo
-            .owns_publish_records(&self.ids, self.owner, PublishState::StoredLocal)
-            .await
-        {
-            Ok(true) => {
-                self.confirmed
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
-                Ok(())
+        let (refusal, reason) = match self.authorize().await {
+            Ok(AuthorizeOutcome::Authorized) => {
+                self.authorizations
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Ok(());
             }
-            Ok(false) => Err(PublishError::WriteNotConfirmed {
-                reason: "another worker took the publish record over".to_string(),
-            }),
-            Err(error) => Err(PublishError::WriteNotConfirmed {
-                reason: format!("lease could not be confirmed: {}", error.display_user()),
-            }),
-        }
+            Ok(AuthorizeOutcome::LeaseLost) => (
+                GuardRefusal::LeaseLost,
+                "another worker took the publish record over".to_string(),
+            ),
+            Ok(AuthorizeOutcome::HeldBy {
+                record_id,
+                holder_id,
+            }) => (
+                GuardRefusal::HeldBy {
+                    record_id,
+                    holder_id,
+                },
+                format!(
+                    "the destination of publish record {record_id} is held by publish record \
+                     {holder_id} of another category"
+                ),
+            ),
+            Ok(AuthorizeOutcome::CandidatesFull { record_id }) => (
+                GuardRefusal::CandidatesFull { record_id },
+                format!("publish record {record_id} holds too many unsettled writes"),
+            ),
+            Err(error) => {
+                let reason = format!("write authorization failed: {}", error.display_user());
+                (
+                    GuardRefusal::Storage {
+                        reason: reason.clone(),
+                        retryable: error.is_retryable(),
+                    },
+                    reason,
+                )
+            }
+        };
+        *self
+            .refusal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(refusal);
+        Err(PublishError::WriteNotConfirmed { reason })
     }
 }
 
-/// The single-report write within `deadline`, `guard` confirmed right before
-/// the PUT (R5-9); a call cut off by the deadline is verified read-only before
-/// it is reported (P-B2).
+/// The single-report write within `deadline`, `guard` asked right before
+/// the PUT (R5-9 / R6). A call cut off by the deadline is verified read-only
+/// before it is reported (P-B2) — only if the guard authorised its write
+/// (R2); otherwise nothing was sent and the timeout stands.
 async fn send_report(
     target: &dyn PublishTarget,
     report: &RenderedReport,
-    guard: &dyn WriteGuard,
+    guard: &LeaseGuard<'_>,
     deadline: Instant,
     lease_seconds: u64,
 ) -> Result<PublishedArtifact, PublishError> {
     if Instant::now() >= deadline {
         return Err(PublishError::RemoteTimeout);
     }
-    match tokio::time::timeout_at(deadline, target.publish_guarded(report, guard)).await {
+    match tokio::time::timeout_at(
+        deadline,
+        with_request_deadline(deadline, target.publish_guarded(report, guard)),
+    )
+    .await
+    {
         Ok(result) => result,
+        Err(_) if !guard.sent() => Err(PublishError::RemoteTimeout),
         // The cancelled call may already have written.
         Err(_) => verify_after_timeout(
             target,
@@ -378,7 +589,7 @@ const MAX_RATE_LIMIT_WAIT: Duration = Duration::hours(1);
 /// would only make a same-millisecond re-claim miss on SQLite's rounding).
 /// Also applies to the rate limit an unverified write's HEAD verification ran
 /// into (R3F-B2, [`PublishError::rate_limit_reset`]).
-fn rate_limit_retry_not_before(
+pub(super) fn rate_limit_retry_not_before(
     error: &PublishError,
     now: OffsetDateTime,
 ) -> Option<OffsetDateTime> {
@@ -462,6 +673,16 @@ async fn prepare_remote_report(
     Ok(prepared)
 }
 
+/// R7 N5: the refusal of a report whose write the target would not record
+/// (`remote_blob` gave none): permanent, before any send.
+fn no_remote_blob(report: &RenderedReport) -> PublishError {
+    PublishError::InvalidPath(format!(
+        "{}: the remote target records no blob for this report, so a write \
+         that lands could not be recovered after a crash",
+        report.relative_path
+    ))
+}
+
 /// Target drift guard: a `stored_local` record carries the destination it was
 /// initialised for (`owner/repo:branch`). If the configured target now
 /// declares a different identity, sending would publish the frozen snapshot to
@@ -541,6 +762,19 @@ impl PublishFlow {
         // W15-P4 复审）。
         self.run_publish_maintenance(&emitter).await;
 
+        if let Some(status) = self
+            .rate_limited_send(target.as_ref(), publish_record_id.into_iter(), &emitter)
+            .await
+        {
+            return PublishRemoteOutcome {
+                publish_record_id: publish_record_id.unwrap_or(0),
+                status,
+                commit_sha: None,
+                remote_target: None,
+                item_count: 0,
+            };
+        }
+
         let deadline = remote_deadline(self.ctx.lease.publish_duration_seconds);
         let now = OffsetDateTime::now_utc();
         let owner = build_owner_id();
@@ -594,17 +828,15 @@ impl PublishFlow {
         };
 
         let unverified_write = has_unverified_write(&claimed);
+        // R6: C0, the candidate set at claim.
+        let claimed_candidates = claimed.unverified_candidates();
+        let unsent = ReleaseContext::unsent(&claimed_candidates, unverified_write, true);
         if let Some(error) = target_drift(&claimed, target.as_ref()) {
             self.release_publish_error_for_record(
                 claimed.id,
                 &owner,
                 &error,
-                ReleaseContext {
-                    written: None,
-                    claimed_write: None,
-                    recovering: unverified_write,
-                    write_sent: false,
-                },
+                unsent,
                 "publish_remote",
                 &emitter,
             )
@@ -656,13 +888,7 @@ impl PublishFlow {
             Ok(report) => report,
             Err(error) => {
                 let error_kind = self
-                    .release_preparation_error(
-                        claimed.id,
-                        &owner,
-                        &error,
-                        unverified_write,
-                        &emitter,
-                    )
+                    .release_preparation_error(claimed.id, &owner, &error, unsent, &emitter)
                     .await;
                 return PublishRemoteOutcome {
                     publish_record_id: claimed.id,
@@ -678,24 +904,52 @@ impl PublishFlow {
 
         let lease_seconds = self.ctx.lease.publish_duration_seconds;
         // R5-2: what a write of this report puts at the destination now.
-        let written = target.remote_blob(&report);
-        // The write recorded at claim (R5-6 restores it when this attempt's
-        // own write is refused or never sent).
-        let recorded = claimed.unverified_write();
-        // R5-9: asked right before the PUT; whether it was ever cleared tells
-        // the release whether this attempt sent its write (R5-6).
+        // R7 N5: a write whose blob is not recorded could land and be lost
+        // to a crash; refused before any send.
+        let Some(written) = target.remote_blob(&report) else {
+            let error = no_remote_blob(&report);
+            self.release_publish_error_for_record(
+                claimed.id,
+                &owner,
+                &error,
+                unsent,
+                "publish_remote",
+                &emitter,
+            )
+            .await;
+            return PublishRemoteOutcome {
+                publish_record_id: claimed.id,
+                status: PublishRemoteStatus::Failed {
+                    error_kind: error.error_kind().to_string(),
+                },
+                commit_sha: None,
+                remote_target: None,
+                item_count,
+            };
+        };
+        let recorded = recorded_path(&claimed, &claimed_candidates);
+        let member = GuardMember::new(&claimed, target.as_ref(), &written);
+        // R6: the send authorisation, asked right before the PUT.
         let guard = LeaseGuard::new(
             self.ctx.publish_record_repo.as_ref(),
-            vec![claimed.id],
             &owner,
+            vec![member.clone()],
         );
         // Gates in order: R4-1 recovery check (read-only, before any write)
-        // → R5-4 hold on a changed destination → R5-5 destination held by
-        // another category → R5-3 record the write → send.
+        // → R5-4 hold on a changed destination → R5-5 read-only holder check
+        // (a held record skips the target's reads) → send, authorised at the
+        // PUT.
         let settled = if unverified_write {
-            match check_earlier_write(target.as_ref(), &report, recorded.as_ref(), deadline).await {
+            match check_earlier_write(
+                target.as_ref(),
+                &report,
+                recorded.map(|path| (path, claimed_candidates.as_slice())),
+                deadline,
+            )
+            .await
+            {
                 Ok(Some(found)) => Some(Ok(found)),
-                Ok(None) => destination_changed(recorded.as_ref(), written.as_ref()).map(Err),
+                Ok(None) => destination_changed(recorded, Some(&written)).map(Err),
                 Err(error) => Some(Err(error)),
             }
         } else {
@@ -705,15 +959,7 @@ impl PublishFlow {
             Some(result) => result,
             None => {
                 if let Err(status) = self
-                    .gate_remote_write(
-                        &claimed,
-                        &owner,
-                        target.as_ref(),
-                        written.as_ref(),
-                        unverified_write,
-                        "publish_remote",
-                        &emitter,
-                    )
+                    .gate_remote_write(&member, &owner, unsent, "publish_remote", &emitter)
                     .await
                 {
                     return PublishRemoteOutcome {
@@ -724,34 +970,51 @@ impl PublishFlow {
                         item_count,
                     };
                 }
-                send_report(target.as_ref(), &report, &guard, deadline, lease_seconds)
-                    .await
-                    .map(|artifact| (artifact, written.clone()))
+                send_report(target.as_ref(), &report, &guard, deadline, lease_seconds).await
             }
         };
         let now = OffsetDateTime::now_utc();
-        let (artifact, receipt_blob) = match result {
-            Ok(found) => found,
+        let artifact = match result {
+            Ok(artifact) => artifact,
             Err(error) => {
-                self.release_publish_error_for_record(
-                    claimed.id,
-                    &owner,
-                    &error,
-                    ReleaseContext {
-                        written: written.as_ref(),
-                        claimed_write: recorded.as_ref(),
-                        recovering: unverified_write,
-                        write_sent: guard.write_sent(),
-                    },
-                    "publish_remote",
-                    &emitter,
-                )
-                .await;
+                let context = ReleaseContext {
+                    written: Some(&written),
+                    sent: guard.sent(),
+                    authorized_once: guard.authorizations() == 1,
+                    ..unsent
+                };
+                let status = match guard.refusal() {
+                    Some(refusal) => {
+                        self.release_refused_write(
+                            claimed.id,
+                            &owner,
+                            &refusal,
+                            &error,
+                            context,
+                            Some(written.path.as_str()),
+                            "publish_remote",
+                            &emitter,
+                        )
+                        .await
+                    }
+                    None => {
+                        self.release_publish_error_for_record(
+                            claimed.id,
+                            &owner,
+                            &error,
+                            context,
+                            "publish_remote",
+                            &emitter,
+                        )
+                        .await;
+                        PublishRemoteStatus::Failed {
+                            error_kind: error.error_kind().to_string(),
+                        }
+                    }
+                };
                 return PublishRemoteOutcome {
                     publish_record_id: claimed.id,
-                    status: PublishRemoteStatus::Failed {
-                        error_kind: error.error_kind().to_string(),
-                    },
+                    status,
                     commit_sha: None,
                     remote_target: None,
                     item_count,
@@ -765,7 +1028,6 @@ impl PublishFlow {
                 &owner,
                 promote_article_ids,
                 &artifact,
-                receipt_blob.as_ref(),
                 item_count,
                 "publish_remote",
                 "published remotely",
@@ -780,6 +1042,41 @@ impl PublishFlow {
             remote_target: artifact.remote_target,
             item_count,
         }
+    }
+
+    /// R9 Q11: this run's settle saw `target` rate limited and the wait is
+    /// not over: the send stage claims and sends nothing (the records stay
+    /// as they are, for a later run) and reports `github_rate_limit` for
+    /// `ids`. `None` = no such wait.
+    async fn rate_limited_send(
+        &self,
+        target: &dyn PublishTarget,
+        ids: impl Iterator<Item = i64>,
+        emitter: &RunEventEmitter<'_>,
+    ) -> Option<PublishRemoteStatus> {
+        let identity = target.target_identity()?;
+        let until = self.settle_cooldown(&identity, OffsetDateTime::now_utc())?;
+        let error_kind = PublishError::rate_limit(until).error_kind().to_string();
+        for id in ids {
+            emitter
+                .emit(
+                    "publish_failed",
+                    "warn",
+                    Some("publish_record"),
+                    Some(id),
+                    &format!(
+                        "not sent: {identity} is rate limited until {until} (seen by this run's \
+                         settle); the record is left for a later run"
+                    ),
+                    Some(json!({
+                        "phase": "publish_remote",
+                        "error_kind": error_kind,
+                        "claimed": false,
+                    })),
+                )
+                .await;
+        }
+        Some(PublishRemoteStatus::Failed { error_kind })
     }
 
     pub async fn publish_remote_batch(
@@ -844,6 +1141,63 @@ impl PublishFlow {
                         item_count: 0,
                     })
                     .collect(),
+            };
+        }
+
+        if let Some(status) = self
+            .rate_limited_send(
+                target.as_ref(),
+                opts.items.iter().map(|item| item.publish_record_id),
+                &emitter,
+            )
+            .await
+        {
+            self.run_publish_maintenance(&emitter).await;
+            return PublishRemoteBatchOutcome {
+                commit_sha: None,
+                items: opts
+                    .items
+                    .into_iter()
+                    .map(|item| PublishRemoteOutcome {
+                        publish_record_id: item.publish_record_id,
+                        status: status.clone(),
+                        commit_sha: None,
+                        remote_target: None,
+                        item_count: 0,
+                    })
+                    .collect(),
+            };
+        }
+
+        // R6: the batch release rules (never Remove, one verdict for every
+        // member) hold only for a target that lands a batch all or nothing
+        // (GitHub: one commit, one ref update). Any other target publishes
+        // member by member through the single-report path, so each member
+        // gets its own result, its own release and the single path's
+        // Remove-after-refusal rule. There is no batch commit then.
+        if !target.batch_is_atomic() {
+            let mut items = Vec::with_capacity(opts.items.len());
+            for item in opts.items {
+                let publish_record_id = item.publish_record_id;
+                let mut outcome = self
+                    .publish_remote_record(
+                        publish_record_id,
+                        PublishRemoteOptions {
+                            category_display_name: item.category_display_name,
+                            report_title: item.report_title,
+                            generated_at: item.generated_at,
+                            path_template: item.path_template,
+                        },
+                    )
+                    .await;
+                // The single path reports id 0 when it claims nothing; a
+                // batch outcome names its member.
+                outcome.publish_record_id = publish_record_id;
+                items.push(outcome);
+            }
+            return PublishRemoteBatchOutcome {
+                items,
+                commit_sha: None,
             };
         }
 
@@ -919,17 +1273,14 @@ impl PublishFlow {
             };
 
             let recovering = has_unverified_write(claimed);
+            let claimed_candidates = claimed.unverified_candidates();
+            let unsent = ReleaseContext::unsent(&claimed_candidates, recovering, false);
             if let Some(error) = target_drift(claimed, target.as_ref()) {
                 self.release_publish_error_for_record(
                     claimed.id,
                     &owner,
                     &error,
-                    ReleaseContext {
-                        written: None,
-                        claimed_write: None,
-                        recovering,
-                        write_sent: false,
-                    },
+                    unsent,
                     "publish_remote_batch",
                     &emitter,
                 )
@@ -944,13 +1295,12 @@ impl PublishFlow {
                 continue;
             }
 
-            let unverified_write = recovering;
             // Only the losing record leaves the batch; the rest still commit.
             if let Some(status) = self
                 .remote_ownership_status(
                     claimed.id,
                     &owner,
-                    unverified_write,
+                    recovering,
                     "publish_remote_batch",
                     &emitter,
                 )
@@ -985,13 +1335,7 @@ impl PublishFlow {
                 Ok(report) => report,
                 Err(error) => {
                     let error_kind = self
-                        .release_preparation_error(
-                            claimed.id,
-                            &owner,
-                            &error,
-                            unverified_write,
-                            &emitter,
-                        )
+                        .release_preparation_error(claimed.id, &owner, &error, unsent, &emitter)
                         .await;
                     outcomes.push(PublishRemoteOutcome {
                         publish_record_id: claimed.id,
@@ -1005,25 +1349,52 @@ impl PublishFlow {
             };
 
             let item_count = promote_article_ids.len() as u32;
+            // R7 N5: a member whose write records no blob fails before any send.
+            let Some(blob) = target.remote_blob(&report) else {
+                let error = no_remote_blob(&report);
+                self.release_publish_error_for_record(
+                    claimed.id,
+                    &owner,
+                    &error,
+                    unsent,
+                    "publish_remote_batch",
+                    &emitter,
+                )
+                .await;
+                outcomes.push(PublishRemoteOutcome {
+                    publish_record_id: claimed.id,
+                    status: PublishRemoteStatus::Failed {
+                        error_kind: error.error_kind().to_string(),
+                    },
+                    commit_sha: None,
+                    remote_target: None,
+                    item_count,
+                });
+                continue;
+            };
             // R4-1: each record with an unverified earlier write is checked on
             // its own (`find_published` is all-or-nothing over its input, so a
             // sibling's absence must not hide this record's landed write).
             // Found → recorded from its receipt and left out of the batch
             // write; check failed → deferred; confirmed absent → written with
             // the batch.
-            if unverified_write {
-                let recorded = claimed.unverified_write();
-                match check_earlier_write(target.as_ref(), &report, recorded.as_ref(), deadline)
-                    .await
+            if recovering {
+                let recorded = recorded_path(claimed, &claimed_candidates);
+                match check_earlier_write(
+                    target.as_ref(),
+                    &report,
+                    recorded.map(|path| (path, claimed_candidates.as_slice())),
+                    deadline,
+                )
+                .await
                 {
-                    Ok(Some((artifact, receipt_blob))) => {
+                    Ok(Some(artifact)) => {
                         let status = self
                             .advance_published_remote(
                                 claimed.id,
                                 &owner,
                                 promote_article_ids,
                                 &artifact,
-                                receipt_blob.as_ref(),
                                 item_count,
                                 "publish_remote_batch",
                                 "earlier remote write recorded in batch",
@@ -1046,12 +1417,7 @@ impl PublishFlow {
                             claimed.id,
                             &owner,
                             &error,
-                            ReleaseContext {
-                                written: None,
-                                claimed_write: None,
-                                recovering: true,
-                                write_sent: false,
-                            },
+                            unsent,
                             "publish_remote_batch",
                             &emitter,
                         )
@@ -1069,19 +1435,12 @@ impl PublishFlow {
                     }
                 }
                 // R5-4: confirmed absent, but this batch would write elsewhere.
-                if let Some(hold) =
-                    destination_changed(recorded.as_ref(), target.remote_blob(&report).as_ref())
-                {
+                if let Some(hold) = destination_changed(recorded, Some(&blob)) {
                     self.release_publish_error_for_record(
                         claimed.id,
                         &owner,
                         &hold,
-                        ReleaseContext {
-                            written: None,
-                            claimed_write: None,
-                            recovering: true,
-                            write_sent: false,
-                        },
+                        unsent,
                         "publish_remote_batch",
                         &emitter,
                     )
@@ -1098,80 +1457,58 @@ impl PublishFlow {
                     continue;
                 }
             }
-            let blob = target.remote_blob(&report);
+            let member = GuardMember::new(claimed, target.as_ref(), &blob);
+            let holds_path = recovering
+                && !claimed_candidates.is_empty()
+                && recorded_path(claimed, &claimed_candidates)
+                    .is_some_and(|recorded| recorded.eq_ignore_ascii_case(&blob.path));
             prepared.push(PreparedRemote {
                 publish_record_id: claimed.id,
                 promote_article_ids,
                 item_count,
                 blob,
+                holds_path,
                 report,
-                recovering: unverified_write,
-                claimed_write: claimed.unverified_write(),
+                recovering,
+                claimed_candidates,
+                member,
             });
         }
 
-        // R5-5 / R5-3 after every member was checked: the records this batch
-        // recovered or left unverified are on record by now, so a member
-        // aimed at one of their destinations is held; the rest record their
-        // write before it is sent. A member stopped here leaves the batch
-        // (its report with it — `prepared` is the batch, in order).
+        // R6: members aimed at one path would make the authorisation hold
+        // the later one by the earlier one on every run. The lowest id keeps
+        // the path for this batch; the others are released as held by it.
+        let prepared = self
+            .release_batch_path_collisions(prepared, &owner, &emitter, &mut outcomes)
+            .await;
+        // R5-5, read-only, after every member was checked: the records this
+        // batch recovered or left unverified are on record by now, so a member
+        // aimed at one of their destinations is held without the target's
+        // reads. A member stopped here leaves the batch (its report with it —
+        // `prepared` is the batch, in order).
         let mut ready = Vec::with_capacity(prepared.len());
-        let mut lease_lost = false;
         for item in prepared {
-            let Some(claimed) = claimed_by_id.get(&item.publish_record_id) else {
-                continue;
-            };
             match self
                 .gate_remote_write(
-                    claimed,
+                    &item.member,
                     &owner,
-                    target.as_ref(),
-                    item.blob.as_ref(),
-                    item.recovering,
+                    item.context(false),
                     "publish_remote_batch",
                     &emitter,
                 )
                 .await
             {
                 Ok(()) => ready.push(item),
-                Err(status) => {
-                    lease_lost |= status == PublishRemoteStatus::Conflicted;
-                    outcomes.push(PublishRemoteOutcome {
-                        publish_record_id: item.publish_record_id,
-                        status,
-                        commit_sha: None,
-                        remote_target: None,
-                        item_count: item.item_count,
-                    });
-                }
-            }
-        }
-        let prepared = ready;
-        // R5-9, first line: the batch's lease is one claim; a member found
-        // taken over means the batch may be another worker's now. Nothing is
-        // sent; the members still held are released unsent.
-        if lease_lost && !prepared.is_empty() {
-            let error = PublishError::WriteNotConfirmed {
-                reason: "another worker took a member of this batch over".to_string(),
-            };
-            self.release_publish_error_for_prepared(&prepared, &owner, &error, false, &emitter)
-                .await;
-            for item in prepared {
-                outcomes.push(PublishRemoteOutcome {
+                Err(status) => outcomes.push(PublishRemoteOutcome {
                     publish_record_id: item.publish_record_id,
-                    status: PublishRemoteStatus::Failed {
-                        error_kind: error.error_kind().to_string(),
-                    },
+                    status,
                     commit_sha: None,
                     remote_target: None,
                     item_count: item.item_count,
-                });
+                }),
             }
-            return PublishRemoteBatchOutcome {
-                items: outcomes,
-                commit_sha: None,
-            };
         }
+        let prepared = ready;
         if prepared.is_empty() {
             return PublishRemoteBatchOutcome {
                 items: outcomes,
@@ -1182,19 +1519,26 @@ impl PublishFlow {
             .iter()
             .map(|item| item.report.clone())
             .collect::<Vec<_>>();
+        // R6: one authorisation for the whole batch, asked before each ref
+        // update.
         let guard = LeaseGuard::new(
             self.ctx.publish_record_repo.as_ref(),
-            prepared.iter().map(|item| item.publish_record_id).collect(),
             &owner,
+            prepared.iter().map(|item| item.member.clone()).collect(),
         );
 
         let result = if Instant::now() >= deadline {
             Err(PublishError::RemoteTimeout)
         } else {
-            match tokio::time::timeout_at(deadline, target.publish_many_guarded(&reports, &guard))
-                .await
+            match tokio::time::timeout_at(
+                deadline,
+                with_request_deadline(deadline, target.publish_many_guarded(&reports, &guard)),
+            )
+            .await
             {
                 Ok(result) => result,
+                // R2: nothing was authorised, so nothing was sent.
+                Err(_) if !guard.sent() => Err(PublishError::RemoteTimeout),
                 // The cancelled call may already have written.
                 Err(_) => {
                     verify_after_timeout(
@@ -1222,7 +1566,7 @@ impl PublishFlow {
                     &prepared,
                     &owner,
                     &error,
-                    guard.write_sent(),
+                    guard.sent(),
                     &emitter,
                 )
                 .await;
@@ -1243,20 +1587,63 @@ impl PublishFlow {
                 };
             }
             Err(error) => {
-                self.release_publish_error_for_prepared(
-                    &prepared,
-                    &owner,
-                    &error,
-                    guard.write_sent(),
-                    &emitter,
-                )
-                .await;
-                for item in prepared {
+                let refusal = guard.refusal();
+                for item in &prepared {
+                    let context = item.context(guard.sent());
+                    // R6: a hold or a full set found by the authorisation
+                    // aborts the batch for this attempt: the member it names
+                    // gets its own release, the others an unsent one.
+                    let status = match &refusal {
+                        Some(
+                            refusal @ (GuardRefusal::HeldBy { record_id, .. }
+                            | GuardRefusal::CandidatesFull { record_id }),
+                        ) if *record_id == item.publish_record_id => {
+                            self.release_refused_write(
+                                item.publish_record_id,
+                                &owner,
+                                refusal,
+                                &error,
+                                context,
+                                Some(item.blob.path.as_str()),
+                                "publish_remote_batch",
+                                &emitter,
+                            )
+                            .await
+                        }
+                        // A lost lease or a storage error concerns every member.
+                        Some(
+                            refusal @ (GuardRefusal::LeaseLost | GuardRefusal::Storage { .. }),
+                        ) => {
+                            self.release_refused_write(
+                                item.publish_record_id,
+                                &owner,
+                                refusal,
+                                &error,
+                                context,
+                                Some(item.blob.path.as_str()),
+                                "publish_remote_batch",
+                                &emitter,
+                            )
+                            .await
+                        }
+                        _ => {
+                            self.release_publish_error_for_record(
+                                item.publish_record_id,
+                                &owner,
+                                &error,
+                                context,
+                                "publish_remote_batch",
+                                &emitter,
+                            )
+                            .await;
+                            PublishRemoteStatus::Failed {
+                                error_kind: error.error_kind().to_string(),
+                            }
+                        }
+                    };
                     outcomes.push(PublishRemoteOutcome {
                         publish_record_id: item.publish_record_id,
-                        status: PublishRemoteStatus::Failed {
-                            error_kind: error.error_kind().to_string(),
-                        },
+                        status,
                         commit_sha: None,
                         remote_target: None,
                         item_count: item.item_count,
@@ -1276,7 +1663,6 @@ impl PublishFlow {
                     &owner,
                     item.promote_article_ids,
                     &artifact,
-                    item.blob.as_ref(),
                     item.item_count,
                     "publish_remote_batch",
                     "published remotely in batch",
@@ -1299,83 +1685,194 @@ impl PublishFlow {
         }
     }
 
-    /// The last gates before a remote write of `claimed`, after the R4-1
-    /// check and the R5-4 hold; `Ok` = send now, `Err` = the attempt ended
-    /// here (released) with that status. One storage transaction, serialised
-    /// per destination (R5-7):
-    /// 1. R5-3: record the write about to be sent (recovery kind, path,
-    ///    blob), so a crash between the write and its outcome leaves a record
-    ///    the next claim recovers at that path;
-    /// 2. R5-5: unless another category's record holds `written`'s
-    ///    destination — published there, or its write there unsettled — in
-    ///    which case nothing is recorded and the write is held (refunded,
-    ///    ownership kept, `remote_path_conflict`) until the paths are fixed.
-    ///
-    /// A lost lease sends nothing and releases nothing (the record is not
-    /// ours); a storage error sends nothing and is released per R5-6
-    /// (`recovering` keeps the mark).
-    #[allow(clippy::too_many_arguments)]
+    /// R6: of the members of one batch aimed at one path (ASCII letters
+    /// folded, as the holder check compares), one stays in the batch — the
+    /// member that already holds candidates at that path (R7 S-c), else the
+    /// lowest record id; every other one is released as held by it (no
+    /// write, not charged, `remote_path_conflict`), so the batch's single
+    /// authorisation can never hold one member by another.
+    async fn release_batch_path_collisions(
+        &self,
+        prepared: Vec<PreparedRemote>,
+        owner: &str,
+        emitter: &RunEventEmitter<'_>,
+        outcomes: &mut Vec<PublishRemoteOutcome>,
+    ) -> Vec<PreparedRemote> {
+        // The keeper of a path: a member that already holds candidates there
+        // (R7 S-c: otherwise the authorisation would hold the lower id by it
+        // on every run), else the lowest id. Ranked `(holds, id)`.
+        let mut keeper_by_path = HashMap::<String, (bool, i64)>::new();
+        for item in &prepared {
+            let rank = (!item.holds_path, item.publish_record_id);
+            let keeper = keeper_by_path
+                .entry(item.blob.path.to_ascii_lowercase())
+                .or_insert(rank);
+            *keeper = (*keeper).min(rank);
+        }
+        let mut kept = Vec::with_capacity(prepared.len());
+        for item in prepared {
+            let keeper = keeper_by_path
+                .get(&item.blob.path.to_ascii_lowercase())
+                .map(|(_, id)| *id)
+                .filter(|keeper| *keeper != item.publish_record_id);
+            let Some(keeper) = keeper else {
+                kept.push(item);
+                continue;
+            };
+            self.release_path_conflict(
+                item.publish_record_id,
+                owner,
+                &item.blob.path,
+                keeper,
+                item.context(false),
+                "publish_remote_batch",
+                emitter,
+            )
+            .await;
+            outcomes.push(PublishRemoteOutcome {
+                publish_record_id: item.publish_record_id,
+                status: PublishRemoteStatus::Failed {
+                    error_kind: REMOTE_PATH_CONFLICT_KIND.to_string(),
+                },
+                commit_sha: None,
+                remote_target: None,
+                item_count: item.item_count,
+            });
+        }
+        kept
+    }
+
+    /// R5-5, read-only (R6): before the target's reads, whether another
+    /// category's record holds `member`'s destination — published there, or
+    /// its write there unsettled. `Ok` = go on (the authorisation at the
+    /// write decides); `Err` = the attempt ended here (released) with that
+    /// status: held → no write, claim refunded, ownership kept,
+    /// `remote_path_conflict`; a storage error → nothing written, released
+    /// per R5-6 (`context.recovering` keeps the mark). Nothing is written by
+    /// the check itself.
     async fn gate_remote_write(
         &self,
-        claimed: &ClaimedPublishRecord,
+        member: &GuardMember,
         owner: &str,
-        target: &dyn PublishTarget,
-        written: Option<&RemoteBlob>,
-        recovering: bool,
+        context: ReleaseContext<'_>,
         phase: &'static str,
         emitter: &RunEventEmitter<'_>,
     ) -> Result<(), PublishRemoteStatus> {
-        let receipt = written.and_then(|blob| target.receipt_target(&blob.path));
-        let check = match (claimed.remote_target.as_deref(), receipt.as_deref()) {
-            (Some(target_identity), Some(receipt_target)) => Some(DestinationCheck {
-                category_key: &claimed.category_key,
-                target_identity,
-                receipt_target,
-            }),
-            _ => None,
-        };
+        let authorization = member.authorization();
         match self
             .ctx
             .publish_record_repo
-            .record_remote_write(
-                claimed.id,
-                owner,
-                PublishState::StoredLocal,
-                PENDING_WRITE_NOTE,
-                REMOTE_WRITE_UNVERIFIED_KIND,
-                written,
-                check,
-                OffsetDateTime::now_utc(),
-            )
+            .find_remote_destination_holder(&authorization)
             .await
         {
-            Ok(RecordedWrite::Recorded) => Ok(()),
-            Ok(RecordedWrite::HeldBy(holder)) => {
-                let path = written.map_or("", |blob| blob.path.as_str());
+            Ok(None) => Ok(()),
+            Ok(Some(holder)) => {
                 self.release_path_conflict(
-                    claimed.id, owner, path, holder, recovering, phase, emitter,
+                    member.id,
+                    owner,
+                    authorization.path,
+                    holder,
+                    context,
+                    phase,
+                    emitter,
                 )
                 .await;
                 Err(PublishRemoteStatus::Failed {
                     error_kind: REMOTE_PATH_CONFLICT_KIND.to_string(),
                 })
             }
-            Ok(RecordedWrite::LeaseLost) => {
-                tracing::warn!(
-                    publish_record_id = claimed.id,
-                    phase,
-                    "lease lost before the remote write; nothing sent"
-                );
-                Err(PublishRemoteStatus::Conflicted)
-            }
             Err(error) => {
                 self.release_storage_error_before_write(
-                    claimed.id, owner, &error, recovering, phase, emitter,
+                    member.id,
+                    owner,
+                    &error,
+                    context.recovering,
+                    phase,
+                    emitter,
                 )
                 .await;
                 Err(PublishRemoteStatus::Failed {
                     error_kind: error.error_kind().to_string(),
                 })
+            }
+        }
+    }
+
+    /// R6: releases an attempt whose send authorisation refused (`refusal`;
+    /// `error` is the [`PublishError::WriteNotConfirmed`] the target returned)
+    /// and returns the member's status: held → the path-conflict release;
+    /// candidates full → the charged release of A5; a lost lease or a
+    /// retryable storage error → the unconfirmed write's release (deferred;
+    /// owner-guarded, so a record another worker holds is left alone); a
+    /// storage error that is not retryable → the same release, charged.
+    #[allow(clippy::too_many_arguments)]
+    async fn release_refused_write(
+        &self,
+        publish_record_id: i64,
+        owner: &str,
+        refusal: &GuardRefusal,
+        error: &PublishError,
+        context: ReleaseContext<'_>,
+        path: Option<&str>,
+        phase: &'static str,
+        emitter: &RunEventEmitter<'_>,
+    ) -> PublishRemoteStatus {
+        match refusal {
+            GuardRefusal::HeldBy { holder_id, .. } => {
+                self.release_path_conflict(
+                    publish_record_id,
+                    owner,
+                    path.unwrap_or_default(),
+                    *holder_id,
+                    context,
+                    phase,
+                    emitter,
+                )
+                .await;
+                PublishRemoteStatus::Failed {
+                    error_kind: REMOTE_PATH_CONFLICT_KIND.to_string(),
+                }
+            }
+            GuardRefusal::CandidatesFull { .. } => {
+                self.release_candidates_full(publish_record_id, owner, context, phase, emitter)
+                    .await;
+                PublishRemoteStatus::Failed {
+                    error_kind: REMOTE_CANDIDATES_FULL_KIND.to_string(),
+                }
+            }
+            GuardRefusal::LeaseLost
+            | GuardRefusal::Storage {
+                retryable: true, ..
+            } => {
+                self.release_publish_error_for_record(
+                    publish_record_id,
+                    owner,
+                    error,
+                    context,
+                    phase,
+                    emitter,
+                )
+                .await;
+                PublishRemoteStatus::Failed {
+                    error_kind: error.error_kind().to_string(),
+                }
+            }
+            GuardRefusal::Storage {
+                retryable: false, ..
+            } => {
+                self.release_publish_error_as(
+                    publish_record_id,
+                    owner,
+                    error,
+                    context,
+                    false,
+                    phase,
+                    emitter,
+                )
+                .await;
+                PublishRemoteStatus::Failed {
+                    error_kind: error.error_kind().to_string(),
+                }
             }
         }
     }
@@ -1411,7 +1908,7 @@ impl PublishFlow {
                     REMOTE_WRITE_UNVERIFIED_KIND,
                     self.ctx.retry.publish_max_attempts,
                     None,
-                    // The gate rolled back: the write recorded at claim is intact.
+                    // Nothing was written: the candidates of claim are intact.
                     UnverifiedWriteUpdate::Keep,
                     now,
                 )
@@ -1428,6 +1925,7 @@ impl PublishFlow {
                     owner,
                     &message,
                     REMOTE_WRITE_UNVERIFIED_KIND,
+                    UnverifiedWriteUpdate::Keep,
                     now,
                 )
                 .await
@@ -1459,10 +1957,12 @@ impl PublishFlow {
     }
 
     /// R5-5: releases a write held because record `holder` (another
-    /// category) holds its destination `path`: no write, claim refunded,
-    /// state and ownership kept. A fresh record's recorded write is cleared
-    /// and `remote_path_conflict` persisted; a recovering record keeps its
-    /// mark (R5-6) — the event still says `remote_path_conflict`.
+    /// category, or a lower id of the same batch aimed at the same path)
+    /// holds its destination `path`: no write, claim refunded, state and
+    /// ownership kept. The candidate set follows the R6 decision for an
+    /// unconfirmed write (`context`); a record that ends without the mark
+    /// persists `remote_path_conflict`, the event says `remote_path_conflict`
+    /// either way.
     #[allow(clippy::too_many_arguments)]
     async fn release_path_conflict(
         &self,
@@ -1470,23 +1970,27 @@ impl PublishFlow {
         owner: &str,
         path: &str,
         holder: i64,
-        recovering: bool,
+        context: ReleaseContext<'_>,
         phase: &'static str,
         emitter: &RunEventEmitter<'_>,
     ) {
         let now = OffsetDateTime::now_utc();
         let message = format!(
             "remote path {path} is held by publish record {holder} of another category \
-             (published there, or its write there is unverified); record {publish_record_id} \
-             sends nothing until the path templates or the prefix stop sharing it"
+             (published there, or its write there is unverified) or earlier in the same batch; \
+             record {publish_record_id} sends nothing until the path templates or the prefix \
+             stop sharing it"
         );
-        let (kind, update) = if recovering {
-            (REMOTE_WRITE_UNVERIFIED_KIND, UnverifiedWriteUpdate::Keep)
+        let decision = release_decision(
+            &PublishError::WriteNotConfirmed {
+                reason: message.clone(),
+            },
+            context,
+        );
+        let kind = if decision.keep {
+            REMOTE_WRITE_UNVERIFIED_KIND
         } else {
-            (
-                REMOTE_PATH_CONFLICT_KIND,
-                UnverifiedWriteUpdate::Record(None),
-            )
+            REMOTE_PATH_CONFLICT_KIND
         };
         let released = self
             .ctx
@@ -1498,7 +2002,7 @@ impl PublishFlow {
                 &message,
                 kind,
                 None,
-                update,
+                decision.update,
                 now,
             )
             .await;
@@ -1524,7 +2028,66 @@ impl PublishFlow {
                     "holder_record_id": holder,
                     "budget_exhausted": false,
                     "attempt_refunded": matches!(released, Ok(true)),
-                    "recovery_mark_kept": recovering && matches!(released, Ok(true)),
+                    "recovery_mark_kept": decision.marked() && matches!(released, Ok(true)),
+                })),
+            )
+            .await;
+    }
+
+    /// R6 (A5): the authorisation refused because the record's candidate set
+    /// is full. Nothing is sent; a charged retryable release keeps every
+    /// candidate (and with them the mark), so the stage budget ends in
+    /// failed-unknown (settled by a found report or by `publish-audit`,
+    /// R8 D1) — no uncharged loop.
+    async fn release_candidates_full(
+        &self,
+        publish_record_id: i64,
+        owner: &str,
+        context: ReleaseContext<'_>,
+        phase: &'static str,
+        emitter: &RunEventEmitter<'_>,
+    ) {
+        let now = OffsetDateTime::now_utc();
+        let message = format!(
+            "publish record {publish_record_id} already holds the most unsettled github writes \
+             it may hold; nothing sent until a recovery check settles them"
+        );
+        let released = self
+            .ctx
+            .publish_record_repo
+            .release_retryable_failure_keeping_mark(
+                publish_record_id,
+                owner,
+                &message,
+                REMOTE_CANDIDATES_FULL_KIND,
+                self.ctx.retry.publish_max_attempts,
+                None,
+                UnverifiedWriteUpdate::Keep,
+                now,
+            )
+            .await;
+        if let Err(persist_err) = &released {
+            tracing::warn!(
+                publish_record_id,
+                phase,
+                ?persist_err,
+                "candidates-full release could not be persisted; lease recovery remains available",
+            );
+        }
+        let released_row = released.as_ref().is_ok_and(|outcome| outcome.released);
+        emitter
+            .emit(
+                "publish_failed",
+                "error",
+                Some("publish_record"),
+                Some(publish_record_id),
+                &message,
+                Some(json!({
+                    "phase": phase,
+                    "error_kind": REMOTE_CANDIDATES_FULL_KIND,
+                    "budget_exhausted": released.as_ref().is_ok_and(|outcome| outcome.exhausted),
+                    // The set is full, so the final-kind rule persists the mark.
+                    "recovery_mark_kept": released_row && !context.claimed_candidates.is_empty(),
                 })),
             )
             .await;
@@ -1563,8 +2126,7 @@ impl PublishFlow {
 
     /// Terminal advance `stored_local → published_remote` with the receipt of
     /// `artifact`, promoting the snapshot's articles; emits
-    /// `publish_succeeded` (`message`) on success. `receipt_blob` = the blob
-    /// the receipt is for, recorded if the advance fails (R5-1 / R5-2).
+    /// `publish_succeeded` (`message`) on success.
     #[allow(clippy::too_many_arguments)]
     async fn advance_published_remote(
         &self,
@@ -1572,7 +2134,6 @@ impl PublishFlow {
         owner: &str,
         promote_article_ids: Vec<i64>,
         artifact: &PublishedArtifact,
-        receipt_blob: Option<&RemoteBlob>,
         item_count: u32,
         phase: &'static str,
         message: &str,
@@ -1633,15 +2194,17 @@ impl PublishFlow {
             // report with a read-only check and records the receipt without a
             // write. This holds for non-retryable storage errors too: once the
             // destination holds the report, `failed` is never the right end.
-            // R5-2: the blob behind the receipt is recorded, so that check
-            // looks where this report is even if the paths change meanwhile.
+            // R6: the blob behind the receipt is already a candidate (the
+            // authorisation added it, or the recovery found it there), so the
+            // set is kept and that check looks where the report is even if
+            // the paths change meanwhile.
             Err(error) => {
                 self.release_unverified_recovery(
                     publish_record_id,
                     owner,
                     &error,
                     RECEIPT_NOT_RECORDED,
-                    UnverifiedWriteUpdate::Record(receipt_blob),
+                    UnverifiedWriteUpdate::Keep,
                     phase,
                     emitter,
                 )
@@ -1663,9 +2226,8 @@ impl PublishFlow {
     /// - [`RECEIPT_NOT_RECORDED`] (R5-1): the destination holds the report
     ///   but persisting its receipt failed (`cause`).
     ///
-    /// `unverified_write` (R5-2): `Keep` for the former (the record keeps
-    /// checking the write it inherited), `Record` of the receipt's blob for
-    /// the latter.
+    /// `unverified_write` (R6): `Keep` in both cases — the record keeps
+    /// checking the candidates it holds.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn release_unverified_recovery(
         &self,
@@ -1724,7 +2286,7 @@ impl PublishFlow {
         prepared: &[PreparedRemote],
         owner: &str,
         error: &PublishError,
-        write_sent: bool,
+        sent: bool,
         emitter: &RunEventEmitter<'_>,
     ) {
         for item in prepared {
@@ -1732,12 +2294,7 @@ impl PublishFlow {
                 item.publish_record_id,
                 owner,
                 error,
-                ReleaseContext {
-                    written: item.blob.as_ref(),
-                    claimed_write: item.claimed_write.as_ref(),
-                    recovering: item.recovering,
-                    write_sent,
-                },
+                item.context(sent),
                 "publish_remote_batch",
                 emitter,
             )
@@ -1746,10 +2303,10 @@ impl PublishFlow {
     }
 
     /// Releases a failed remote attempt: deferred (not charged), charged
-    /// retryable, or permanent, by the error; the recovery mark is kept or
-    /// cleared by [`mark_after`] (R5-6) — when kept, the persisted kind is
-    /// the recovery kind and the event says `recovery_mark_kept` next to the
-    /// real `error_kind`.
+    /// retryable, or permanent, by the error; the candidate set and the
+    /// persisted kind follow [`release_decision`] (R6) — when the mark is
+    /// persisted, the event says `recovery_mark_kept` next to the real
+    /// `error_kind`.
     async fn release_publish_error_for_record(
         &self,
         publish_record_id: i64,
@@ -1759,12 +2316,36 @@ impl PublishFlow {
         phase: &'static str,
         emitter: &RunEventEmitter<'_>,
     ) {
+        self.release_publish_error_as(
+            publish_record_id,
+            owner,
+            error,
+            context,
+            is_deferred_retry(error),
+            phase,
+            emitter,
+        )
+        .await;
+    }
+
+    /// [`Self::release_publish_error_for_record`] with the deferral decided
+    /// by the caller (`deferred` = not charged).
+    #[allow(clippy::too_many_arguments)]
+    async fn release_publish_error_as(
+        &self,
+        publish_record_id: i64,
+        owner: &str,
+        error: &PublishError,
+        context: ReleaseContext<'_>,
+        deferred: bool,
+        phase: &'static str,
+        emitter: &RunEventEmitter<'_>,
+    ) {
         let now = OffsetDateTime::now_utc();
         let message = error.display_user();
         let retry_not_before = rate_limit_retry_not_before(error, now);
         let mut budget_exhausted = false;
-        let deferred = is_deferred_retry(error);
-        let decision = mark_after(error, context);
+        let decision = release_decision(error, context);
         let kind = if decision.keep {
             REMOTE_WRITE_UNVERIFIED_KIND
         } else {
@@ -1786,47 +2367,41 @@ impl PublishFlow {
                 )
                 .await
         } else if error.is_retryable() {
-            let max_attempts = self.ctx.retry.publish_max_attempts;
-            let repo = &self.ctx.publish_record_repo;
-            let released = if decision.keep {
-                repo.release_retryable_failure_keeping_mark(
+            self.ctx
+                .publish_record_repo
+                .release_retryable_failure_keeping_mark(
                     publish_record_id,
                     owner,
                     &message,
                     kind,
-                    max_attempts,
+                    self.ctx.retry.publish_max_attempts,
                     retry_not_before,
                     decision.update,
                     now,
                 )
                 .await
-            } else {
-                repo.release_retryable_failure_until(
+                .map(|outcome| {
+                    budget_exhausted = outcome.exhausted;
+                    outcome.released
+                })
+        } else {
+            self.ctx
+                .publish_record_repo
+                .release_permanent_failure(
                     publish_record_id,
                     owner,
                     &message,
                     kind,
-                    max_attempts,
-                    retry_not_before,
+                    decision.update,
                     now,
                 )
-                .await
-            };
-            released.map(|outcome| {
-                budget_exhausted = outcome.exhausted;
-                outcome.released
-            })
-        } else {
-            self.ctx
-                .publish_record_repo
-                .release_permanent_failure(publish_record_id, owner, &message, kind, now)
                 .await
         };
         // R4-7: only a deferred release that updated the row refunded the
         // claim (`Ok(false)` = the lease was lost, nothing changed).
         let attempt_refunded = deferred && matches!(release_result, Ok(true));
-        // Reported only once the release that keeps it was persisted.
-        let mark_kept = decision.keep && matches!(release_result, Ok(true));
+        // Reported only once the release that persists it was persisted.
+        let mark_kept = decision.marked() && matches!(release_result, Ok(true));
         if let Err(persist_err) = release_result {
             tracing::warn!(
                 publish_record_id,
@@ -1867,19 +2442,20 @@ impl PublishFlow {
     }
 
     /// Releases a failed preparation and returns the `error_kind` it was
-    /// released with. With `unverified_write` (R4-1) a retryable failure
-    /// is deferred under `remote_write_unverified` (nothing written, nothing
-    /// settled); a permanent report error is released as usual.
+    /// released with. With an unverified write (R4-1, `context.recovering`)
+    /// a retryable failure is deferred under `remote_write_unverified`
+    /// (nothing written, nothing settled); a permanent report error is
+    /// released as usual.
     async fn release_preparation_error(
         &self,
         publish_record_id: i64,
         owner: &str,
         error: &RemotePreparationError,
-        unverified_write: bool,
+        context: ReleaseContext<'_>,
         emitter: &RunEventEmitter<'_>,
     ) -> String {
         match error {
-            RemotePreparationError::Report(error) if unverified_write && error.is_retryable() => {
+            RemotePreparationError::Report(error) if context.recovering && error.is_retryable() => {
                 self.release_unverified_recovery(
                     publish_record_id,
                     owner,
@@ -1898,7 +2474,7 @@ impl PublishFlow {
                 error.error_kind().to_string()
             }
             RemotePreparationError::Timeout => {
-                let error = if unverified_write {
+                let error = if context.recovering {
                     PublishError::EarlierWriteUnverified {
                         verification: Box::new(PublishError::RemoteTimeout),
                     }
@@ -1909,12 +2485,7 @@ impl PublishFlow {
                     publish_record_id,
                     owner,
                     &error,
-                    ReleaseContext {
-                        written: None,
-                        claimed_write: None,
-                        recovering: unverified_write,
-                        write_sent: false,
-                    },
+                    context,
                     "publish_remote.prepare",
                     emitter,
                 )
@@ -1959,31 +2530,36 @@ mod tests {
         assert!(remote_deadline(0) <= Instant::now());
     }
 
-    /// R5-6: the recovery mark survives every release while a write may be
-    /// in flight; only a fresh record whose own write GitHub refused (or that
-    /// sent nothing) clears it, and a recovering record whose own write was
-    /// refused or never sent gets back the write recorded at claim.
-    /// `(error, recovering, write_sent)` → expected.
+    /// The storage SQL spells the recovery mark out; it must be the kind the
+    /// publish crate classifies (R6).
     #[test]
-    fn recovery_mark_is_kept_while_a_write_may_be_in_flight() {
+    fn storage_mark_kind_is_the_publish_recovery_kind() {
+        assert_eq!(
+            rss_ai_news_storage::UNVERIFIED_WRITE_MARK_KIND,
+            REMOTE_WRITE_UNVERIFIED_KIND
+        );
+    }
+
+    /// R6 release table (+ A5): Clear only when nothing was sent and C0 is
+    /// empty; Remove(B) only for the single-report path's one authorised PUT
+    /// that was refused outright, with B not in C0; a batch never removes;
+    /// everything else that was sent keeps. `(error, C0, sent, single)` →
+    /// `(update, mark kind persisted, candidates remain)`.
+    #[test]
+    fn release_decision_follows_the_r6_table() {
         #[derive(Debug, PartialEq, Clone, Copy)]
         enum Expect {
-            /// This attempt's blob recorded.
-            Record,
-            /// The blob recorded at claim restored.
-            Restore,
-            /// Whatever is recorded kept.
-            Keep,
             Clear,
+            Keep,
+            Remove,
         }
         let written = RemoteBlob {
             path: "reports/ai.md".to_string(),
-            blob_sha: "new".to_string(),
+            blob_sha: "b".to_string(),
         };
-        let claimed = RemoteBlob {
-            path: "reports/ai.md".to_string(),
-            blob_sha: "old".to_string(),
-        };
+        let none: Vec<String> = Vec::new();
+        let earlier_a = vec!["a".to_string()];
+        let holds_b = vec!["a".to_string(), "b".to_string()];
         let unverified = || PublishError::RemoteWriteUnverified {
             write: Box::new(PublishError::RemoteTimeout),
             verification: Box::new(PublishError::RemoteTimeout),
@@ -1991,60 +2567,134 @@ mod tests {
         let earlier = || PublishError::EarlierWriteUnverified {
             verification: Box::new(PublishError::RemoteTimeout),
         };
-        let rate_limited = || PublishError::rate_limit(OffsetDateTime::now_utc());
         let conflict = || PublishError::api(409, "conflict");
-        let server = || PublishError::api(502, "bad gateway");
+        let auth = || PublishError::auth("bad credentials");
+        let server = || PublishError::api(503, "unavailable");
         let unconfirmed = || PublishError::WriteNotConfirmed {
             reason: "taken over".to_string(),
         };
-        let cases: Vec<(PublishError, bool, bool, Expect)> = vec![
-            (unverified(), false, true, Expect::Record),
-            (unverified(), true, true, Expect::Record),
-            (earlier(), true, false, Expect::Keep),
-            // Recovering, own write refused or never sent: only the earlier
-            // write can land — the one recorded at claim comes back.
-            (rate_limited(), true, true, Expect::Restore),
-            (rate_limited(), true, false, Expect::Restore),
-            (conflict(), true, true, Expect::Restore),
-            (unconfirmed(), true, false, Expect::Restore),
-            (server(), true, false, Expect::Restore),
-            (PublishError::RemoteTimeout, true, false, Expect::Restore),
-            // Recovering, own write may have landed too: the latest stays.
-            (server(), true, true, Expect::Keep),
-            (PublishError::RemoteTimeout, true, true, Expect::Keep),
-            // Fresh, write sent: only a refusal settles it.
-            (rate_limited(), false, true, Expect::Clear),
-            (conflict(), false, true, Expect::Clear),
-            (unconfirmed(), false, true, Expect::Clear),
-            (server(), false, true, Expect::Keep),
-            (PublishError::RemoteTimeout, false, true, Expect::Keep),
-            // Fresh, nothing sent: nothing in flight.
-            (server(), false, false, Expect::Clear),
-            (PublishError::RemoteTimeout, false, false, Expect::Clear),
+        type Case<'a> = (PublishError, &'a [String], bool, bool, (Expect, bool, bool));
+        let cases: Vec<Case<'_>> = vec![
+            // Not sent: C0 decides.
+            (server(), &none, false, true, (Expect::Clear, false, false)),
+            (
+                unconfirmed(),
+                &none,
+                false,
+                false,
+                (Expect::Clear, false, false),
+            ),
+            (
+                PublishError::RemoteTimeout,
+                &none,
+                false,
+                true,
+                (Expect::Clear, false, false),
+            ),
+            (
+                server(),
+                &earlier_a,
+                false,
+                true,
+                (Expect::Keep, true, true),
+            ),
+            (
+                earlier(),
+                &earlier_a,
+                false,
+                false,
+                (Expect::Keep, true, true),
+            ),
+            // A legacy recovering record without candidates keeps the mark kind.
+            (earlier(), &none, false, true, (Expect::Clear, true, false)),
+            // Single, sent, refused outright, B not in C0: Remove.
+            (
+                conflict(),
+                &none,
+                true,
+                true,
+                (Expect::Remove, false, false),
+            ),
+            (auth(), &none, true, true, (Expect::Remove, false, false)),
+            (
+                conflict(),
+                &earlier_a,
+                true,
+                true,
+                (Expect::Remove, true, true),
+            ),
+            // B in C0: an earlier request with B may still land.
+            (conflict(), &holds_b, true, true, (Expect::Keep, true, true)),
+            // A batch never removes.
+            (conflict(), &none, true, false, (Expect::Keep, true, true)),
+            (
+                conflict(),
+                &earlier_a,
+                true,
+                false,
+                (Expect::Keep, true, true),
+            ),
+            // Sent and ambiguous: Keep.
+            (server(), &none, true, true, (Expect::Keep, true, true)),
+            (
+                PublishError::RemoteTimeout,
+                &none,
+                true,
+                true,
+                (Expect::Keep, true, true),
+            ),
+            (unverified(), &none, true, true, (Expect::Keep, true, true)),
+            (
+                unverified(),
+                &earlier_a,
+                true,
+                false,
+                (Expect::Keep, true, true),
+            ),
         ];
-        for (error, recovering, write_sent, expect) in cases {
-            let decision = mark_after(
+        for (error, claimed, sent, single, expect) in cases {
+            let decision = release_decision(
                 &error,
                 ReleaseContext {
                     written: Some(&written),
-                    claimed_write: Some(&claimed),
-                    recovering,
-                    write_sent,
+                    claimed_candidates: claimed,
+                    recovering: !claimed.is_empty()
+                        || matches!(error, PublishError::EarlierWriteUnverified { .. }),
+                    sent,
+                    authorized_once: sent,
+                    single,
                 },
             );
             let got = match decision.update {
-                UnverifiedWriteUpdate::Record(Some(blob)) if blob == &written => Expect::Record,
-                UnverifiedWriteUpdate::Record(Some(blob)) if blob == &claimed => Expect::Restore,
+                UnverifiedWriteUpdate::Clear => Expect::Clear,
                 UnverifiedWriteUpdate::Keep => Expect::Keep,
-                UnverifiedWriteUpdate::Record(None) => Expect::Clear,
-                UnverifiedWriteUpdate::Record(Some(_)) => unreachable!(),
+                UnverifiedWriteUpdate::Remove(blob) => {
+                    assert_eq!(blob, "b");
+                    Expect::Remove
+                }
             };
             assert_eq!(
-                (got, decision.keep),
-                (expect, expect != Expect::Clear),
-                "{error:?} recovering={recovering} write_sent={write_sent}"
+                (got, decision.marked(), decision.remains),
+                expect,
+                "{error:?} C0={claimed:?} sent={sent} single={single}"
             );
         }
+        // R7 S-d: a single-report attempt that was authorised twice may have
+        // sent B twice; a refusal of the last request proves nothing about
+        // the first, so B stays.
+        let twice = release_decision(
+            &conflict(),
+            ReleaseContext {
+                written: Some(&written),
+                claimed_candidates: &none,
+                recovering: false,
+                sent: true,
+                authorized_once: false,
+                single: true,
+            },
+        );
+        assert_eq!(twice.update, UnverifiedWriteUpdate::Keep);
+        assert!(twice.marked() && twice.remains);
     }
 }
 
@@ -2126,7 +2776,8 @@ mod deadline_tests {
             rendered_at: None,
             last_error_kind: None,
             unverified_write_path: None,
-            unverified_write_blob_sha: None,
+            unverified_write_blob_shas: None,
+            unverified_write_authorized_at: None,
         };
         let config = RenderConfig {
             category_display_name: "AI".into(),

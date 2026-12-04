@@ -14,7 +14,7 @@
 #    文件每一行格式：<五段 cron>  <要在容器内执行的命令>
 #    例：
 #      0 */3 * * * sh -c '/usr/local/bin/rss-ai-news --config-dir /app/configs ingest && /usr/local/bin/rss-ai-news --config-dir /app/configs ai-run'
-#      30 21 * * * /usr/local/bin/rss-ai-news --config-dir /app/configs publish
+#      30 21 * * * /usr/local/bin/rss-ai-news --config-dir /app/configs publish-all
 #
 #    路径存在但不是普通文件（例如 bind-mount 的宿主文件不存在时 Docker
 #    自动建出的目录）→ 报错退出，不静默降级到 env 模式。
@@ -26,7 +26,7 @@
 #                         "run"                     完整 ingest+ai-run+publish
 #                         "ingest --batch-size 50"  只抓取
 #                         "run --max-batches 3"     限制批数
-#                         "rebuild-report --output 'daily report.md'"
+#                         "rebuild-report --publish-id 42 --output 'daily report.md'"
 #                                                   含空格的参数照常加引号
 #    生成的一行是 `<RSS_CRON_SCHEDULE> /usr/local/bin/rss-ai-news --config-dir
 #    /app/configs <RSS_CRON_COMMAND>`。supercronic 用 `/bin/sh -c` 执行每行命令，

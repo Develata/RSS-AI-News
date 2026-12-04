@@ -87,13 +87,19 @@ pub async fn run(
                 idempotency_key: key,
             })?
     };
+    // R21-2: checked before anything is rendered.
+    let registered = if args.to_registered_path {
+        Some(registered_path(&record)?)
+    } else {
+        None
+    };
 
     let category = categories
         .iter()
         .find(|cat| cat.category.key == record.category_key)
         .ok_or_else(|| {
             CliError::Runtime(RuntimeError::Config(format!(
-                "category {} not found",
+                "category {:?} not found",
                 record.category_key
             )))
         })?;
@@ -112,9 +118,18 @@ pub async fn run(
         .await?
         .len();
     let markdown_bytes = u32::try_from(report.markdown_content.len()).unwrap_or(u32::MAX);
-    let (output_path, markdown) = match args.output.clone() {
-        Some(path) => {
-            std::fs::write(&path, &report.markdown_content)?;
+    let output = match registered {
+        Some(path) => Some((path, "--to-registered-path")),
+        None => args.output.clone().map(|path| (path, "--output")),
+    };
+    let (output_path, markdown) = match output {
+        Some((path, flag)) => {
+            // R11-5: atomic and durable, never through a link or into a
+            // FIFO: a path that exists must be a regular file.
+            refuse_non_regular_output(&path, flag)?;
+            rss_ai_news_publish::replace_file_atomically(&path, report.markdown_content.as_bytes())
+                .await
+                .map_err(RuntimeError::from)?;
             (Some(path.display().to_string()), None)
         }
         None => (None, Some(report.markdown_content)),
@@ -128,4 +143,66 @@ pub async fn run(
         items: u32::try_from(items).unwrap_or(u32::MAX),
         markdown,
     })
+}
+
+/// R21-2 (W1): the report path publish record `record` registered, for
+/// `--to-registered-path`, so no path is copied by a human. Refused (nothing
+/// written; stop and hand off) when it registered none, or when the path
+/// holds a control character (registered before T2); shown escaped.
+fn registered_path(
+    record: &rss_ai_news_storage::PublishRecord,
+) -> Result<std::path::PathBuf, CliError> {
+    let id = record.id;
+    let reason = match record.local_path.as_deref() {
+        None | Some("") => format!("publish record {id} has no registered report path"),
+        Some(path) if path.chars().any(char::is_control) => format!(
+            "the registered report path of publish record {id}, {path:?}, contains a control \
+             character (registered before such paths were rejected)"
+        ),
+        Some(path) => return Ok(std::path::PathBuf::from(path)),
+    };
+    Err(CliError::RebuildRegisteredPathUnusable { reason })
+}
+
+/// R11-5: `--output` names a regular file or nothing: anything else that
+/// exists there (a symlink, a FIFO, a socket, a device, a directory) is
+/// refused from its `symlink_metadata` alone, without opening it. The same
+/// holds for the registered path (R21-2); `flag` names where it came from.
+fn refuse_non_regular_output(path: &std::path::Path, flag: &'static str) -> Result<(), CliError> {
+    let file_type = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata.file_type(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(CliError::Io(error)),
+    };
+    if file_type.is_file() {
+        return Ok(());
+    }
+    Err(CliError::RebuildOutputNotARegularFile {
+        flag,
+        path: path.display().to_string(),
+        kind: special_file_kind(&file_type),
+    })
+}
+
+fn special_file_kind(file_type: &std::fs::FileType) -> &'static str {
+    if file_type.is_symlink() {
+        return "symlink";
+    }
+    if file_type.is_dir() {
+        return "directory";
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if file_type.is_fifo() {
+            return "FIFO";
+        }
+        if file_type.is_socket() {
+            return "socket";
+        }
+        if file_type.is_block_device() || file_type.is_char_device() {
+            return "device";
+        }
+    }
+    "special file"
 }

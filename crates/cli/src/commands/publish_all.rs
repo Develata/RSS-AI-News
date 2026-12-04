@@ -186,6 +186,8 @@ pub(crate) async fn run_loaded(
     let ctx = build_publish_deps(loaded, pool, args.local_only)?;
     let rule_version_repo = rss_ai_news_storage::RuleVersionRepo::new_with_storage(pool.clone());
     let flow = PublishFlow::new(ctx.clone());
+    // R9 Q6: before any category can end early on a terminal record.
+    flow.run_maintenance().await;
     let mode = if args.local_only || ctx.publish_target_remote.is_none() {
         "local"
     } else {
@@ -301,6 +303,7 @@ pub(crate) async fn run_loaded(
                 ai_enabled: effective.ai_enabled,
                 candidate_window_hours: loaded.app.publish.candidate_window_hours,
                 excerpt_max_chars: 240,
+                path_template: path_template.clone(),
             },
             PublishRenderOptions {
                 category_display_name: display_name.clone(),

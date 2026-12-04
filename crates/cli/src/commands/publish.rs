@@ -13,7 +13,7 @@ use serde::Serialize;
 use time::OffsetDateTime;
 
 use crate::{
-    args::{Cli, PublishArgs},
+    args::{Cli, PublishOneArgs},
     commands::backfill::parse_date_start,
     context_factory::{build_publish_deps, open_write_storage},
     error::CliError,
@@ -34,6 +34,10 @@ pub struct PublishCommandSummary {
     pub remote_target: Option<String>,
     pub stages: Vec<PublishStageOutcome>,
     pub forced: bool,
+    /// R21-1: the publish record `--from-record` took the category and the
+    /// date from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_record: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -159,6 +163,14 @@ impl CommandSummary for PublishCommandSummary {
         }
         writeln!(writer, "  Category: {}", self.category)?;
         writeln!(writer, "  Date:     {}", self.date)?;
+        if let Some(id) = self.from_record {
+            // Escaped: the operator checks exactly what the record named.
+            writeln!(
+                writer,
+                "  Record:   from publish record {id}: category {:?}, date {:?}",
+                self.category, self.date
+            )?;
+        }
         writeln!(writer, "  Items:    {}", self.items)?;
         if let Some(path) = &self.local_path {
             writeln!(writer, "  Local:    {path}")?;
@@ -171,7 +183,12 @@ impl CommandSummary for PublishCommandSummary {
     }
 }
 
-pub async fn run(cli: &Cli, args: &PublishArgs) -> Result<PublishCommandSummary, CliError> {
+pub async fn run(cli: &Cli, args: &PublishOneArgs) -> Result<PublishCommandSummary, CliError> {
+    from_record_conflict(cli, args)?;
+    let PublishOneArgs {
+        shared: args,
+        from_record,
+    } = args;
     let loaded = config::load_skip_env_checks(&cli.config_dir, None, cli.to_cli_overrides())?;
     config::validate::run_command_checks(
         &loaded,
@@ -181,22 +198,38 @@ pub async fn run(cli: &Cli, args: &PublishArgs) -> Result<PublishCommandSummary,
         },
     )?;
     let categories: Vec<CategoryConfig> = loaded.categories_filtered().cloned().collect();
-    let category = super::ai_run::select_category(cli, &categories)?;
-    let date = match &args.date {
-        Some(date) => {
-            let _ = parse_date_start(Some(date))?;
-            date.clone()
+    let target = match *from_record {
+        Some(id) => Target::Record(id),
+        None => {
+            let category = super::ai_run::select_category(cli, &categories)?;
+            let date = match &args.date {
+                Some(date) => {
+                    let _ = parse_date_start(Some(date))?;
+                    date.clone()
+                }
+                // The run's date in the effective target timezone (B12), not UTC.
+                None => default_report_date(
+                    OffsetDateTime::now_utc(),
+                    &loaded.app.publish.target_timezone,
+                )?,
+            };
+            Target::Given(category, date)
         }
-        // The run's date in the effective target timezone (B12), not UTC.
-        None => default_report_date(
-            OffsetDateTime::now_utc(),
-            &loaded.app.publish.target_timezone,
-        )?,
     };
     let pool = open_write_storage(&loaded).await?;
     let ctx = build_publish_deps(&loaded, &pool, args.local_only)?;
+    // R21-1: read before the maintenance and the `--force` trace, so a
+    // refused record leaves nothing run.
+    let (category, date) = match target {
+        Target::Given(category, date) => (category, date),
+        Target::Record(id) => record_target(&ctx, &categories, id).await?,
+    };
     let rule_version_repo = rss_ai_news_storage::RuleVersionRepo::new_with_storage(pool.clone());
     let flow = PublishFlow::new(ctx.clone());
+    // R9 Q6: before anything can end the run early (a record of this date
+    // already terminal runs no stage), so a same-day rerun still completes
+    // the pending local renames.
+    flow.run_maintenance().await;
     let mode = if args.local_only || ctx.publish_target_remote.is_none() {
         "local"
     } else {
@@ -279,6 +312,7 @@ pub async fn run(cli: &Cli, args: &PublishArgs) -> Result<PublishCommandSummary,
             ai_enabled: effective.ai_enabled,
             candidate_window_hours: loaded.app.publish.candidate_window_hours,
             excerpt_max_chars: 240,
+            path_template: path_template.clone(),
         },
         PublishRenderOptions {
             category_display_name: display_name.clone(),
@@ -322,19 +356,82 @@ pub async fn run(cli: &Cli, args: &PublishArgs) -> Result<PublishCommandSummary,
         remote_target = remote.remote_target;
     }
 
-    Ok(summary(
-        category,
-        date,
-        render_version,
-        publish_record_id,
-        mode,
-        items,
-        local_path,
-        commit_sha,
-        remote_target,
-        stages,
-        args.force,
-    ))
+    Ok(PublishCommandSummary {
+        from_record: *from_record,
+        ..summary(
+            category,
+            date,
+            render_version,
+            publish_record_id,
+            mode,
+            items,
+            local_path,
+            commit_sha,
+            remote_target,
+            stages,
+            args.force,
+        )
+    })
+}
+
+/// R21-1: the record supplies the category and the date, so a given one is
+/// refused. `check_invocation` calls this before anything with a side effect
+/// (R22-2: the log file's directory included); `run` calls it again for
+/// callers that skip `check_invocation`. clap refuses `--date` as well, but
+/// cannot see the top-level `--category`.
+pub(crate) fn from_record_conflict(cli: &Cli, args: &PublishOneArgs) -> Result<(), CliError> {
+    if args.from_record.is_none() {
+        return Ok(());
+    }
+    if cli.category.is_some() {
+        return Err(CliError::PublishFromRecordConflict { flag: "--category" });
+    }
+    if args.shared.date.is_some() {
+        return Err(CliError::PublishFromRecordConflict { flag: "--date" });
+    }
+    Ok(())
+}
+
+/// Where the category and the date of a `publish` come from.
+enum Target<'a> {
+    /// `--category` (or the only category) and `--date` (or today).
+    Given(&'a CategoryConfig, String),
+    /// R21-1: `--from-record <ID>`.
+    Record(i64),
+}
+
+/// R21-1 (W1): the category and the date publish record `id` names, so that
+/// `publish --from-record <ID>` is `--category <its key> publish --date <its
+/// date>` without either value passing through a human. Refused, with
+/// nothing published, when there is no such record, when the loaded
+/// configuration holds no category with exactly its key (never the only
+/// configured one instead; a key with a control character or NUL cannot be
+/// configured, T2), or when its date is not `YYYY-MM-DD`. The key is shown
+/// escaped.
+async fn record_target<'a>(
+    ctx: &rss_ai_news_runtime::PublishDeps,
+    categories: &'a [CategoryConfig],
+    id: i64,
+) -> Result<(&'a CategoryConfig, String), CliError> {
+    let record = ctx
+        .publish_record_repo
+        .find_by_id(id)
+        .await?
+        .ok_or_else(|| CliError::PublishRecordNotFound {
+            idempotency_key: format!("id:{id}"),
+        })?;
+    let category = categories
+        .iter()
+        .find(|category| category.category.key == record.category_key)
+        .ok_or_else(|| {
+            CliError::Runtime(RuntimeError::Config(format!(
+                "publish record {id} has category {:?}, which the loaded configuration does not \
+                 hold; nothing was published (stop and hand off)",
+                record.category_key
+            )))
+        })?;
+    let _ = parse_date_start(Some(&record.report_date))?;
+    Ok((category, record.report_date))
 }
 
 /// Result of the local publish stages (freeze → render → store_local) for one
@@ -440,6 +537,7 @@ fn summary(
         remote_target,
         stages,
         forced,
+        from_record: None,
     }
 }
 

@@ -15,7 +15,10 @@ use rss_ai_news_domain::{
 use serde_json::{Value, json};
 
 use crate::error::{GitHubRequestContext, PublishError};
-use crate::target::{PublishTarget, PublishedArtifact, PublishedBatchArtifact, WriteGuard};
+use crate::target::{
+    PathHistory, PublishTarget, PublishedArtifact, PublishedBatchArtifact, RemoteCommit,
+    RemoteEntry, RemotePathState, WriteGuard,
+};
 
 /// GitHub remote-target configuration. The `token` field is a
 /// [`SecretString`] so its raw value is redacted by the type's own
@@ -85,23 +88,41 @@ impl GitHubTarget {
         })
     }
 
+    /// A target over a caller-built client. The client must not retry
+    /// requests (build it with `add_retry_config(RetryConfig::None)`, as
+    /// [`Self::new`] and [`Self::with_base_uri`] do): Octocrab's default
+    /// `Simple(3)` resends a request after a transport error, a 5xx or a 429,
+    /// and a resent write that already landed is refused by GitHub (the
+    /// file's `sha` or the branch moved), so the landed write would read as
+    /// refused; a resent 429 spends the rate-limit window inside one claim.
+    /// The production constructors also set connect / read / write timeouts.
+    /// This constructor cannot check the client's retry policy (Octocrab does
+    /// not expose it), so it is the caller's responsibility.
     pub fn with_client(cfg: GitHubTargetConfig, client: Arc<Octocrab>) -> Self {
         Self { cfg, client }
     }
 
+    /// The final path of `relative` under the prefix. R9 Q2: always
+    /// canonical ([`is_canonical_remote_path`]), so the path a write records,
+    /// the receipt, the holder key and the tree walk name one entry by one
+    /// spelling.
     fn join_path(&self, relative: &str) -> Result<String, PublishError> {
         validate_path_part(relative)?;
         let prefix = self.cfg.path_prefix.trim_matches('/');
-        if prefix.is_empty() {
-            Ok(relative.replace('\\', "/"))
+        let joined = if prefix.is_empty() {
+            relative.replace('\\', "/")
         } else {
             validate_path_part(prefix)?;
-            Ok(format!(
+            format!(
                 "{}/{}",
                 prefix.replace('\\', "/"),
                 relative.replace('\\', "/")
-            ))
+            )
+        };
+        if !is_canonical_remote_path(&joined) {
+            return Err(PublishError::InvalidPath(joined));
         }
+        Ok(joined)
     }
 
     /// `owner/repo:branch`, the form recorded in `publish_records.remote_target`
@@ -122,6 +143,12 @@ impl GitHubTarget {
 impl PublishTarget for GitHubTarget {
     fn target_identity(&self) -> Option<String> {
         Some(self.identity())
+    }
+
+    /// One commit for the whole batch, applied by one fast-forward ref
+    /// update: all or nothing.
+    fn batch_is_atomic(&self) -> bool {
+        true
     }
 
     async fn publish(&self, report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
@@ -178,27 +205,137 @@ impl PublishTarget for GitHubTarget {
         Some(self.remote_target_url(path))
     }
 
-    /// The recorded path is used as stored (it was joined and validated when
-    /// recorded), never re-joined with the current prefix: the point is to
-    /// look where the earlier write went.
-    async fn find_remote_blob(
+    /// One HEAD read, then the blob at `path` at that commit. The recorded
+    /// path is used as stored (it was joined and validated when recorded),
+    /// never re-joined with the current prefix: the point is to look where
+    /// the earlier writes went.
+    async fn find_remote_blobs(
         &self,
-        blob: &RemoteBlob,
-    ) -> Result<Option<PublishedArtifact>, PublishError> {
+        path: &str,
+        candidates: &[String],
+    ) -> Result<Option<(PublishedArtifact, String)>, PublishError> {
         let head_commit_sha = self.head_commit_sha().await?;
-        let expected = [(blob.path.clone(), blob.blob_sha.clone())];
-        if self
-            .head_contains_blobs(&head_commit_sha, &expected)
-            .await?
-        {
-            Ok(Some(PublishedArtifact {
-                local_path: None,
-                commit_sha: Some(head_commit_sha),
-                remote_target: Some(self.remote_target_url(&blob.path)),
-            }))
-        } else {
-            Ok(None)
+        match self.existing_sha_at(path, &head_commit_sha).await? {
+            Some(blob_sha) if candidates.contains(&blob_sha) => Ok(Some((
+                PublishedArtifact {
+                    local_path: None,
+                    commit_sha: Some(head_commit_sha),
+                    remote_target: Some(self.remote_target_url(path)),
+                },
+                blob_sha,
+            ))),
+            _ => Ok(None),
         }
+    }
+
+    /// The configured prefix joined to the relative path.
+    fn remote_path(&self, relative_path: &str) -> Option<String> {
+        self.join_path(relative_path).ok()
+    }
+
+    async fn head_commit(&self) -> Result<String, PublishError> {
+        self.head_commit_sha().await
+    }
+
+    async fn remote_blob_at(
+        &self,
+        path: &str,
+        commit: &str,
+    ) -> Result<Option<String>, PublishError> {
+        self.existing_sha_at(path, commit).await
+    }
+
+    /// R8 P6: walks the git trees from `commit`'s root tree one path
+    /// component at a time (Git Trees API, non-recursive): the entry's mode
+    /// tells a regular file from a symlink or a submodule, which the
+    /// Contents API does not (it answers a symlink to a file with that
+    /// file). A listing GitHub truncated that lacks the component is an
+    /// error, never "absent".
+    async fn inspect_remote_path(
+        &self,
+        path: &str,
+        commit: &str,
+    ) -> Result<RemotePathState, PublishError> {
+        let entry = self.tree_entry_at(path, commit).await?;
+        Ok(RemotePathState {
+            commit: commit.to_string(),
+            entry,
+            receipt_target: self.remote_target_url(path),
+        })
+    }
+
+    /// R8 D1: commits reachable from `at_commit` that touched `path`; asks
+    /// for one more than `limit` to tell whether the list is complete.
+    async fn path_history(
+        &self,
+        path: &str,
+        at_commit: &str,
+        since: Option<time::OffsetDateTime>,
+        limit: u32,
+    ) -> Result<PathHistory, PublishError> {
+        let limit = limit.clamp(1, 99);
+        let mut route = format!(
+            "/repos/{}/{}/commits?sha={}&path={}&per_page={}",
+            self.cfg.owner,
+            self.cfg.repo,
+            encode_component(at_commit),
+            encode_component(path),
+            limit + 1
+        );
+        if let Some(since) = since
+            && let Ok(since) = since.format(&time::format_description::well_known::Rfc3339)
+        {
+            route.push_str(&format!("&since={}", encode_component(&since)));
+        }
+        let (value, context) = self.get_json("GET commits", &route).await?;
+        let Some(listed) = value.as_array() else {
+            return Err(PublishError::GitHubApiError {
+                status: 502,
+                message: "commit list is not an array in GitHub response".to_string(),
+                context,
+            });
+        };
+        let mut commits = Vec::with_capacity(listed.len());
+        for commit in listed {
+            commits.push(RemoteCommit {
+                sha: required_str(commit, "/sha", "sha", &context)?,
+                date: commit
+                    .pointer("/commit/committer/date")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                message: commit
+                    .pointer("/commit/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+            });
+        }
+        let truncated = commits.len() > limit as usize;
+        commits.truncate(limit as usize);
+        Ok(PathHistory { commits, truncated })
+    }
+
+    /// R8 P5: `owner/repo:branch` with this target's token, prefix and
+    /// client.
+    fn for_destination(&self, identity: &str) -> Option<Arc<dyn PublishTarget>> {
+        let (repository, branch) = identity.rsplit_once(':')?;
+        let (owner, repo) = repository.split_once('/')?;
+        let valid = |part: &str| !part.is_empty() && !part.contains(['/', ':', ' ']);
+        if !valid(owner) || !valid(repo) || branch.is_empty() {
+            return None;
+        }
+        Some(Arc::new(Self {
+            cfg: GitHubTargetConfig {
+                owner: owner.to_string(),
+                repo: repo.to_string(),
+                branch: branch.to_string(),
+                ..self.cfg.clone()
+            },
+            client: Arc::clone(&self.client),
+        }))
     }
 
     async fn publish_many(
@@ -297,6 +434,12 @@ impl GitHubTarget {
             let head_commit_sha = self.head_commit_sha().await?;
             let at_head = self.existing_sha_at(&final_path, &head_commit_sha).await?;
             if at_head.as_deref() == Some(local_blob.as_str()) {
+                // R6: the caller takes this blob as its write before the
+                // receipt is reported, so a receipt it then fails to record
+                // is still checked at this path.
+                if let Some(guard) = guard {
+                    guard.confirm().await?;
+                }
                 return Ok(PublishedArtifact {
                     local_path: None,
                     commit_sha: Some(head_commit_sha),
@@ -305,10 +448,13 @@ impl GitHubTarget {
             }
             existing_sha = at_head;
         }
-        // R5-9: after the read the PUT is conditional on (its `sha`: the blob
-        // being replaced, or none to create). A takeover after this check is
-        // refused by GitHub itself: a replaced blob no longer matches `sha`,
-        // and a create without `sha` fails once the file exists.
+        // R5-9 / R6: after the read the PUT is conditional on (its `sha`: the
+        // blob being replaced, or none to create). GitHub checks only that
+        // `sha`: a PUT whose `sha` no longer names the file there is refused
+        // (409 / 422), and a create without `sha` fails once the file exists.
+        // A takeover that changes nothing at this path between the
+        // authorisation and the PUT is not seen by GitHub: that window stays
+        // (ADR 0012 §3, residuals).
         if let Some(guard) = guard {
             guard.confirm().await?;
         }
@@ -458,6 +604,11 @@ impl GitHubTarget {
             .head_contains_blobs(&head_commit_sha, &expected_blobs)
             .await?
         {
+            // R6: as for a single report already there, the caller takes
+            // these blobs as its writes before the receipts are reported.
+            if let Some(guard) = guard {
+                guard.confirm().await?;
+            }
             return Ok(receipts_at(artifacts, head_commit_sha));
         }
         let tree_sha = self.create_tree(&base_tree_sha, tree_entries).await?;
@@ -469,9 +620,11 @@ impl GitHubTarget {
         let commit_sha = self
             .create_commit(&commit_message, &tree_sha, &head_commit_sha)
             .await?;
-        // R5-9: after the HEAD read the commit is built on, before the ref
-        // update. A takeover after this check moves the branch, and the
-        // fast-forward-only update is refused (422).
+        // R5-9 / R6: after the HEAD read the commit is built on, before the
+        // ref update. GitHub checks only that the update is a fast-forward
+        // (`force: false`): a takeover that moved the branch first gets this
+        // update refused (422); one that has not moved it yet does not. That
+        // window after the authorisation stays (ADR 0012 §3, residuals).
         if let Some(guard) = guard {
             guard.confirm().await?;
         }
@@ -547,9 +700,27 @@ impl GitHubTarget {
             http_status: Some(status),
             request_id: github_request_id(response.headers(), self.cfg.token.expose_secret()),
         };
-        let body = read_response_body(response)
+        let body = if (200..300).contains(&status) {
+            read_response_body(response).await
+        } else {
+            // R7 S-a: the status and headers of an error arrived; the body
+            // only adds to the diagnostic. A body that hangs must not keep
+            // the status from the caller until its deadline drops the call.
+            match tokio::time::timeout(
+                crate::deadline::error_body_budget(),
+                read_response_body(response),
+            )
             .await
-            .map_err(|error| with_request_context(error, &context))?;
+            {
+                Ok(body) => body,
+                Err(_) => Err(classify::classify_github_response(
+                    status,
+                    "response body unreadable (timeout)".to_string(),
+                    &rate_limit,
+                )),
+            }
+        }
+        .map_err(|error| with_request_context(error, &context))?;
         if !(200..300).contains(&status) {
             return Err(with_request_context(
                 classify::classify_github_response(
@@ -660,6 +831,81 @@ impl GitHubTarget {
         Ok(true)
     }
 
+    /// R8 P6: the tree entry at `path` at `commit` (see
+    /// [`PublishTarget::inspect_remote_path`]).
+    async fn tree_entry_at(&self, path: &str, commit: &str) -> Result<RemoteEntry, PublishError> {
+        // R9 Q2: an empty, `.` or `..` segment is refused before anything
+        // is read, never skipped: a walk that skipped it would read the
+        // entry of another spelling.
+        if !is_canonical_remote_path(path) {
+            return Err(PublishError::InvalidPath(path.to_string()));
+        }
+        let commit_route = format!(
+            "/repos/{}/{}/git/commits/{}",
+            self.cfg.owner,
+            self.cfg.repo,
+            encode_component(commit)
+        );
+        let (commit_json, context) = self.get_json("GET commit", &commit_route).await?;
+        let mut tree = required_str(&commit_json, "/tree/sha", "tree.sha", &context)?;
+        let components = path.split('/').collect::<Vec<_>>();
+        for (index, name) in components.iter().enumerate() {
+            let tree_route = format!(
+                "/repos/{}/{}/git/trees/{}",
+                self.cfg.owner,
+                self.cfg.repo,
+                encode_component(&tree)
+            );
+            let (listing, context) = self.get_json("GET tree", &tree_route).await?;
+            let entry = listing
+                .pointer("/tree")
+                .and_then(Value::as_array)
+                .and_then(|entries| {
+                    entries
+                        .iter()
+                        .find(|entry| entry.pointer("/path").and_then(Value::as_str) == Some(name))
+                });
+            let Some(entry) = entry else {
+                if listing.pointer("/truncated").and_then(Value::as_bool) == Some(true) {
+                    return Err(PublishError::GitHubApiError {
+                        status: 502,
+                        message: "tree listing truncated by GitHub; the path cannot be checked"
+                            .to_string(),
+                        context,
+                    });
+                }
+                return Ok(RemoteEntry::Absent);
+            };
+            let mode = required_str(entry, "/mode", "tree entry mode", &context)?;
+            let sha = required_str(entry, "/sha", "tree entry sha", &context)?;
+            if index + 1 < components.len() {
+                if mode != "040000" {
+                    // A file, link or submodule where a directory would be:
+                    // nothing at the path in this tree.
+                    return Ok(RemoteEntry::Absent);
+                }
+                tree = sha;
+                continue;
+            }
+            return Ok(match mode.as_str() {
+                "100644" | "100755" => RemoteEntry::File { blob_sha: sha },
+                "120000" => RemoteEntry::NotAFile {
+                    kind: "symlink".to_string(),
+                },
+                "160000" => RemoteEntry::NotAFile {
+                    kind: "submodule".to_string(),
+                },
+                "040000" => RemoteEntry::NotAFile {
+                    kind: "directory".to_string(),
+                },
+                other => RemoteEntry::NotAFile {
+                    kind: format!("mode {other}"),
+                },
+            });
+        }
+        Ok(RemoteEntry::Absent)
+    }
+
     async fn existing_sha(&self, final_path: &str) -> Result<Option<String>, PublishError> {
         self.existing_sha_at(final_path, &self.cfg.branch).await
     }
@@ -738,16 +984,40 @@ fn required_str(
 
 /// Git's blob object id: SHA-1 over `"blob {len}\0"` followed by the bytes
 /// (what `git hash-object` prints and what GitHub reports as a file's `sha`).
-fn git_blob_sha(content: &[u8]) -> String {
-    use sha1::{Digest, Sha1};
-    let mut hasher = Sha1::new();
-    hasher.update(format!("blob {}\0", content.len()).as_bytes());
+pub fn git_blob_sha(content: &[u8]) -> String {
+    let mut hasher = GitBlobHasher::new(content.len() as u64);
     hasher.update(content);
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hasher.finish()
+}
+
+/// R19-1: git's blob object id, streamed. `new(len)` hashes the
+/// `"blob {len}\0"` header for content of `len` bytes, `update` the bytes in
+/// any chunks, `finish` gives the id; `git_blob_sha` is this over one slice,
+/// so the two cannot diverge. The caller makes sure exactly `len` bytes were
+/// given.
+pub(crate) struct GitBlobHasher(sha1::Sha1);
+
+impl GitBlobHasher {
+    pub(crate) fn new(len: u64) -> Self {
+        use sha1::Digest;
+        let mut hasher = sha1::Sha1::new();
+        hasher.update(format!("blob {len}\0").as_bytes());
+        Self(hasher)
+    }
+
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        use sha1::Digest;
+        self.0.update(bytes);
+    }
+
+    pub(crate) fn finish(self) -> String {
+        use sha1::Digest;
+        self.0
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
 }
 
 /// RFC 3986 `unreserved` bytes stay literal; every other byte of the UTF-8
@@ -855,7 +1125,9 @@ async fn read_response_body(response: GitHubResponse) -> Result<Bytes, PublishEr
         .map_err(|error| {
             if error.is::<http_body_util::LengthLimitError>() {
                 too_large()
-            } else {
+            } else if (200..300).contains(&status) {
+                // A write may have been applied: ambiguous, so the HEAD check
+                // decides (see `is_ambiguous_write_failure`).
                 PublishError::api(
                     503,
                     rss_ai_news_domain::error::truncate_diagnostic(
@@ -863,8 +1135,33 @@ async fn read_response_body(response: GitHubResponse) -> Result<Bytes, PublishEr
                         512,
                     ),
                 )
+            } else {
+                // R6: the status arrived; only the body is lost. Classified by
+                // the real status (a 409 / 422 stays a refusal, a 429 a rate
+                // limit), as the oversized branch does, instead of a
+                // synthesized 503.
+                classify::classify_github_response(
+                    status,
+                    rss_ai_news_domain::error::truncate_diagnostic(
+                        format!("response body unreadable: {error}"),
+                        512,
+                    ),
+                    &rate_limit,
+                )
             }
         })
+}
+
+/// R9 Q2: a canonical repository path — `/`-separated segments, none of them
+/// empty, `.` or `..`, no leading or trailing `/`, no backslash. Paths a
+/// write records are built canonical; a path an operator types is refused
+/// unless it is.
+pub fn is_canonical_remote_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.contains('\\')
+        && path
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
 }
 
 fn validate_path_part(path: &str) -> Result<(), PublishError> {
@@ -1159,6 +1456,24 @@ pub use classify::classify_octocrab_error;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R9 Q2: canonical repository paths only.
+    #[test]
+    fn canonical_remote_paths() {
+        for good in [
+            "a.md",
+            "reports/AI/2026/20260428.md",
+            "a/.hidden/b.md",
+            "a/..b/c",
+        ] {
+            assert!(is_canonical_remote_path(good), "{good}");
+        }
+        for bad in [
+            "", "/", "a//b", "a/./b", "a/../b", "./a", "../a", "/a", "a/", "a\\b", ".", "..",
+        ] {
+            assert!(!is_canonical_remote_path(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn diagnostic_cap_preserves_branch_conflict_classification() {

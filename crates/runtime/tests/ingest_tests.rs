@@ -92,6 +92,87 @@ async fn single_source_200_inserts_all_entries() {
     assert_eq!(artifact_count, 1);
 }
 
+/// DR-S5: a GBK feed without BOM or XML declaration, whose response says
+/// `charset=GBK`, is decoded by that charset, and the payload artifact
+/// records it for replay.
+#[tokio::test]
+async fn gbk_feed_decodes_by_the_response_charset_and_records_it() {
+    const GBK_FEED: &[u8] =
+        include_bytes!("../../feed/tests/fixtures/rss_2.0_gbk_no_declaration.xml");
+    let (_dir, pool) = make_test_pool().await;
+    let config_id = insert_config_rule(&pool).await;
+    let source_id = insert_source(&pool, config_id, "s1", "https://example.com/s1.xml").await;
+    let mut response = raw(source_id, GBK_FEED.to_vec());
+    response.content_type = Some("application/rss+xml; charset=GBK".to_string());
+    let flow = flow(
+        pool.clone(),
+        RetentionPolicy::Always,
+        1,
+        category_with_sources(&["s1"]),
+        responses([(
+            source_id,
+            MockResponse {
+                delay: Duration::ZERO,
+                result: Ok(response),
+            },
+        )]),
+    );
+
+    let summary = flow.run(IngestOptions::default()).await;
+    assert_eq!(summary.entries_inserted, 1);
+    let title: String =
+        sqlx::query_scalar("SELECT title_raw FROM feed_entries WHERE source_id = ?")
+            .bind(source_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(title, "中文标题：量子计算新进展");
+    let content_encoding: String = sqlx::query_scalar(
+        "SELECT content_encoding FROM raw_artifacts WHERE kind = 'feed_payload'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(content_encoding, "charset=GBK");
+}
+
+/// DR-S5b: a JSON Feed with a non-ASCII title served with a mislabelled
+/// Latin-1 charset keeps its UTF-8 title: JSON is never transcoded.
+#[tokio::test]
+async fn json_feed_title_stays_utf8_under_a_mislabelled_latin1_header() {
+    let (_dir, pool) = make_test_pool().await;
+    let config_id = insert_config_rule(&pool).await;
+    let source_id = insert_source(&pool, config_id, "s1", "https://example.com/s1.json").await;
+    let body = "{\"version\":\"https://jsonfeed.org/version/1.1\",\"title\":\"t\",\
+                \"items\":[{\"id\":\"j-1\",\"url\":\"https://example.com/j/1\",\
+                \"title\":\"Café 咖啡\"}]}";
+    let mut response = raw(source_id, body.as_bytes().to_vec());
+    response.content_type = Some("application/feed+json; charset=ISO-8859-1".to_string());
+    let flow = flow(
+        pool.clone(),
+        RetentionPolicy::Always,
+        1,
+        category_with_sources(&["s1"]),
+        responses([(
+            source_id,
+            MockResponse {
+                delay: Duration::ZERO,
+                result: Ok(response),
+            },
+        )]),
+    );
+
+    let summary = flow.run(IngestOptions::default()).await;
+    assert_eq!(summary.entries_inserted, 1);
+    let title: String =
+        sqlx::query_scalar("SELECT title_raw FROM feed_entries WHERE source_id = ?")
+            .bind(source_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(title, "Café 咖啡");
+}
+
 #[tokio::test]
 async fn feed_entry_persist_error_marks_source_failed() {
     let (_dir, pool) = make_test_pool().await;
@@ -188,6 +269,7 @@ async fn not_modified_without_validators_keeps_them_for_the_next_request() {
             last_modified: None,
             not_modified: true,
             raw_payload_bytes: None,
+            content_type: None,
         }),
     };
     let fetcher = Arc::new(MockFeedFetcher {
@@ -804,6 +886,7 @@ fn raw(source_id: i64, body: Vec<u8>) -> RawFeedFetch {
         last_modified: Some("Wed, 01 Jan 2025 00:00:00 GMT".to_string()),
         not_modified: false,
         raw_payload_bytes: Some(body),
+        content_type: None,
     }
 }
 
@@ -817,6 +900,7 @@ fn not_modified(source_id: i64) -> MockResponse {
             last_modified: None,
             not_modified: true,
             raw_payload_bytes: None,
+            content_type: None,
         }),
     }
 }

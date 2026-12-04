@@ -53,6 +53,21 @@ impl<'a> ArtifactWriter<'a> {
         artifact_key: &str,
         body: &[u8],
     ) -> Result<i64, StorageError> {
+        self.write_inline_with_encoding(kind, artifact_key, body, "utf-8")
+            .await
+    }
+
+    /// [`Self::write_inline`] with an explicit `content_encoding`. A feed
+    /// payload records its transport charset there (DR-S5,
+    /// `TransportCharset::artifact_content_encoding`) so replay decodes the
+    /// stored bytes as ingest did.
+    pub async fn write_inline_with_encoding(
+        &self,
+        kind: &str,
+        artifact_key: &str,
+        body: &[u8],
+        content_encoding: &str,
+    ) -> Result<i64, StorageError> {
         let mut hasher = Sha256::new();
         hasher.update(body);
         let sha256 = hex::encode(hasher.finalize());
@@ -67,7 +82,7 @@ impl<'a> ArtifactWriter<'a> {
             .upsert_inline(&NewRawArtifact {
                 kind: kind.to_string(),
                 artifact_key: artifact_key.to_string(),
-                content_encoding: "utf-8".to_string(),
+                content_encoding: content_encoding.to_string(),
                 inline_body: body.to_vec(),
                 byte_size: body.len() as i64,
                 sha256,

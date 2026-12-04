@@ -270,7 +270,8 @@ schema 变更只能新增迁移，且 SQLite / PostgreSQL 两个方言同时提�
 | 0007 | `0007_feed_entry_retry_cooldown` | `feed_entries.next_attempt_at`：extract retryable 失败的冷却截止点（[02-extract §5.3](./02-extract.md)） |
 | 0008 | `0008_publish_stage_budget_and_item_article_index` | `publish_records.stage_attempt_count`（按阶段计的发布重试预算，存量行为 0）+ `idx_publish_items_article`（快照归属查询）+ `publish_records.next_attempt_at`（限流后的最早重试时刻，claim 遵守，R1-P-S12）；[ADR 0012](../adr/0012-per-stage-publish-budget-and-snapshot-ownership.md) |
 | 0009 | `0009_ai_share_state_and_article_origin_index` | `ai_fresh_share_state(category_key, stage, last_side)`：C9 batch=1 时 task_gen / claim 上一次实际服务的一侧（fresh / backlog），与推进或领取同事务写入（[03-ai §5.1/§5.2](./03-ai.md)，R2-B1）；`idx_articles_origin_feed_entry`：`persist_for_entry` 先按 entry 查其已拥有的 article（R2-S6，[02-extract](./02-extract.md)） |
-| 0010 | `0010_publish_unverified_write_blob` | `publish_records.unverified_write_path` / `unverified_write_blob_sha`（可空）：远端写请求发出之前（R5-3）与以 `remote_write_unverified` 释放时记录的那次写入的最终路径与 git blob id，恢复比对按原值核对（R5-2，[ADR 0012 §3](../adr/0012-per-stage-publish-budget-and-snapshot-ownership.md)）；存量行为 NULL |
+| 0010 | `0010_publish_unverified_write_blob` | `publish_records.unverified_write_path` / `unverified_write_blob_sha`（可空）：结果未知的远端写入的最终路径与 git blob id，恢复比对按原值核对（R5-2，[ADR 0012 §3](../adr/0012-per-stage-publish-budget-and-snapshot-ownership.md)）；存量行为 NULL；blob 列由 0011 改为候选集合 |
+| 0011 | `0011_publish_unverified_write_candidates` | `unverified_write_blob_sha` 改名为 `unverified_write_blob_shas`：候选集合，获准发往 `unverified_write_path`、是否落地未定的全部 git blob id（去重、按授权顺序、逗号分隔、至多 8 个；只有发送授权加入，释放不写回；R6，[ADR 0012 §3](../adr/0012-per-stage-publish-budget-and-snapshot-ownership.md)）。新列 `unverified_write_authorized_at`（SQLite `TEXT` / PG `TIMESTAMPTZ`，可空）：当前候选集合的**首次**授权时刻（R8 D1：集合由空变非空时写入、随之清空），settle 与 `publish-audit` 读该路径提交历史的下界；已有记录写入的行以 `COALESCE(local_stored_at, updated_at)` 回填。新列 `local_pending_rename`（`TEXT`，可空，R8 D2）：本地提交之后尚未改名到 `local_path` 的临时文件，改名后清空，maintenance 完成崩溃留下的改名。数据（R7 L1，未发布时原地修订）：把可能进入过远端阶段、没有回执的远端模式记录全部隔离为 failed-unknown、无记录路径（"旧行"，只能由运维 `publish-audit` 确认）——(a) `stored_local`、带恢复标记、无记录路径 → `failed`、清 lease、保留标记；(b) `failed`、已本地落盘、有 `remote_target`、无 `remote_published_at`，不论最后的 kind → 恢复标记，`last_error` 前缀 `outcome unknown after upgrade`；(c) `stored_local`、有 `remote_target`、无记录路径，不论 kind 与 lease → `failed`、恢复标记、清 lease，`last_error` 前缀 `quarantined at upgrade`。down 删除两个新列、改回列名、只留集合的末项（按首次授权顺序：A、B、A 存为 `A,B`，留 B），数据部分不还原、待改名的文件被遗忘（有损）。两方言只在授权时刻列的类型上不同 |
 
 ### 7.2 migrate 子命令
 
@@ -355,6 +356,9 @@ sha 前 12 位）。仅该 kind 开放 superseded → active 复活（回滚 A�
 - `ai_raw_response` — LLM 原始响应
 
 写入由 `runtime/src/artifact.rs::ArtifactWriter` 完成。retention policy 控制写入时机与生命周期，详见 [./10-replay-and-backfill.md](./10-replay-and-backfill.md)。
+
+`content_encoding`：一律写 `utf-8`，例外是响应声明了可识别 charset 的 `feed_payload`，写 `charset=<规范名>`
+（如 `charset=GBK`，DR-S5），供 `replay --kind feed` 按线上同样的字符集解码；读取方只把 `charset=` 前缀的值当作 charset。
 
 ## 10. run_events
 

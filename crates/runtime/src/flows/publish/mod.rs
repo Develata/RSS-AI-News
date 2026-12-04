@@ -20,6 +20,7 @@ use crate::context::PublishDeps;
 use crate::events::RunEventEmitter;
 use crate::flows::maintenance::emit_maintenance_outcome;
 
+mod audit;
 mod dto;
 mod freeze;
 pub(crate) use freeze::published_since;
@@ -28,15 +29,25 @@ mod remote;
 mod render;
 mod report_date;
 mod rule_versions;
+mod settle;
 mod store_local;
 
+pub use audit::{
+    AuditAction, AuditConfirm, AuditConfirmation, AuditEvidence, AuditPlan, AuditRecord,
+    AuditRefusal, AuditRequest, CandidateSighting, PathEvidence, PreparedAudit,
+};
 pub use dto::*;
 pub use paths::{ReportPathSpec, check_report_path_collisions};
 pub use report_date::default_report_date;
 pub use rule_versions::{ForceRenderTrace, PublishRuleVersions, bootstrap_publish_rule_versions};
+pub use store_local::{PendingRenameLeft, RenameLeftReason};
 
 pub struct PublishFlow {
     ctx: Arc<PublishDeps>,
+    /// R8 P9: per target identity, when the settle may look again after a
+    /// rate limit — shared by every category of this flow (one top-level
+    /// run).
+    settle_cooldowns: std::sync::Mutex<std::collections::HashMap<String, time::OffsetDateTime>>,
 }
 
 /// `last_error_kind` of an article held by another active snapshot, shared by
@@ -91,7 +102,10 @@ fn rendered_timestamp(
 
 impl PublishFlow {
     pub fn new(ctx: Arc<PublishDeps>) -> Self {
-        Self { ctx }
+        Self {
+            ctx,
+            settle_cooldowns: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
     }
 
     pub fn build_idempotency_key(
@@ -145,12 +159,28 @@ impl PublishFlow {
         }
     }
 
+    /// R9 Q6: the publish maintenance (lease reclaim, exhausted sweep and
+    /// the pending local renames) for a caller that may run no stage
+    /// (`publish` / `publish-all` on a record already terminal): run first,
+    /// so a same-day rerun still completes the pending local renames.
+    pub async fn run_maintenance(&self) {
+        let emitter = RunEventEmitter {
+            run_id: &self.ctx.run.run_id,
+            stage: "publish",
+            repo: self.ctx.event_repo.as_ref(),
+        };
+        self.run_publish_maintenance(&emitter).await;
+    }
+
     /// W15 §5：publish_records 的启动期 maintenance（① reclaim + ② sweep，
     /// 顺序固定，best-effort）。publish CLI 支持断点续跑，freeze / render /
     /// store_local / publish_remote（单条与 batch）任一阶段都可能是本次 run
     /// 对 publish_records 的首次 claim，故每个阶段入口各执行一次（codex
     /// W15-P4 复审）。幂等、count=0 静默，同 run 内重复无害。
-    async fn run_publish_maintenance(&self, emitter: &RunEventEmitter<'_>) {
+    async fn run_publish_maintenance(
+        &self,
+        emitter: &RunEventEmitter<'_>,
+    ) -> store_local::RenamePass {
         let now = OffsetDateTime::now_utc();
         let reclaimed = self
             .ctx
@@ -163,6 +193,8 @@ impl PublishFlow {
             .terminalize_exhausted(self.ctx.retry.publish_max_attempts, now)
             .await;
         emit_maintenance_outcome(emitter, "publish_records", reclaimed, Some(swept)).await;
+        // R8 D2: local stores whose rename was cut off.
+        self.complete_pending_renames(emitter).await
     }
 
     /// Releases a claimed record after a stage failure, by classification:
@@ -211,6 +243,9 @@ impl PublishFlow {
                     owner,
                     &message,
                     error.error_kind(),
+                    // R6: candidates are kept; a non-empty set makes
+                    // the record failed-unknown (final-kind rule).
+                    rss_ai_news_storage::UnverifiedWriteUpdate::Keep,
                     now,
                 )
                 .await

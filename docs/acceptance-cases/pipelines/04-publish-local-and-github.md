@@ -48,7 +48,8 @@
 - 远端 429（及带限流信号的 403）→ `GithubRateLimit`，article 不晋升；该次尝试**不计预算**（退还 claim、state 保持 `stored_local`，
   最后一次预算也不转 `failed`，R3F-S12 / R4-4）；GitHub 要求的重试时刻（适用期限中最晚者，钳制 1 h）在未来时写入 `next_attempt_at`，
   到点前的运行 `NothingToClaim`；期限已到 / 已过（`Retry-After: 0`）时不写等待，下一次运行即可再领取
-- 远端 422 non-fast-forward：同一次尝试内重试一次；第二次 422 为永久错误 → record `failed`（`github_api_error`），文章不晋升
+- 远端 422 non-fast-forward：同一次尝试内重试一次；第二次 422 为永久错误 → record `failed`（事件 `github_api_error`），文章不晋升；
+  批量不删除候选，持久化 kind 为 `remote_write_unverified`（failed-unknown，文章在 settle 判定前继续被持有，R6）
 - 远端 5xx / 传输失败 / 远端超时 / 409 → retryable：保持 `StoredLocal`、计本阶段预算（耗尽 → `failed`）；
   写请求之后的 5xx / 传输失败 / 超时先走下面的歧义写入核对，只有"确认未落地"才按此计预算
 - 多报告批次重试：HEAD 已逐字节包含整批内容（上次 ref 更新落地、响应丢失）→ 不新建 commit，回执指向该 HEAD
@@ -63,17 +64,55 @@
     比对前的可重试失败（如准备超时）同样退还
   - **远端已有、回执未落库**（R5-1）：拿到回执后终态推进返回存储错误（可重试与否）→ 同上 deferred（保态、退还、写该 kind、
     归属保留，不留 lease 等 sweep）；下一次运行由恢复比对记回执、零写请求
-  - **恢复按记录的写入核对**（R5-2）：恢复比对查记录的最终路径与 blob（migration 0010），歧义写入之后改了
-    `github_path_prefix` / 路径模板也只查原路径、命中即记回执、零写请求；比对未出结论时保留记录，阶段推进清空，失败的尝试按 R5-6 保留或清空
-  - **写前闸**（R5-3 / R5-4 / R5-5）：确认缺失但目的地已变 → 不写、保留记录，恢复原配置后写入原路径；另一分类已发布于 / 未决于
-    同一确切路径 → 不写、`remote_path_conflict`，下一次运行仍不写；写请求之前先记录恢复标记与路径 / blob，写入后崩溃、改前缀，
-    下一次运行在原路径记回执、零写请求；批量重复 ID → 不领取、不发送
-  - **恢复标记不丢 / 原子登记 / 大小写 / 发送前复核**（R5-6…R5-9）：同路径恢复遇 429 → 标记与 claim 时的路径和 blob 原样保留
-    （本次渲染不同也不替换），改前缀后暂停、原 blob 晚到即记回执；新记录写前读取 503 → 不留登记；0010 之前的恢复行占用其目标的
-    所有路径；
-    两个分类并发争同一空路径 → 恰好一个登记、另一个被占用（两方言）；owner / repo 大小写不同仍视为同一目的地、非 ASCII 不折叠
-    （两方言一致）；闸口之后、PUT 之前被接手 → 不发 PUT；批量成员租约已失 → 整批不发；`WriteGuard` 在读取之后、PUT / PATCH 之前
-    （422 重建再问一次）
+  - **恢复按记录的写入核对**（R5-2 / R6）：恢复比对在固定 HEAD 上查记录的最终路径 P 与候选集合 C（migration 0010 / 0011），
+    P 处的 blob 属于 C 即记回执（包括晚到的较早候选），歧义写入之后改了 `github_path_prefix` / 路径模板也只查原路径、零写请求；
+    比对未出结论时 C 不变，阶段推进清空
+  - **写前检查**（R5-4 / R5-5）：确认缺失但目的地已变 → 不写、保留 P 与 C，恢复原配置后写入原路径；另一分类已发布于 / 未决于
+    同一确切路径（`stored_local` 或 failed-unknown）→ 不写、`remote_path_conflict`，下一次运行仍不写；批量中同一路径只发 id 最小者；
+    批量重复 ID → 不领取、不发送
+  - **发送授权**（R6）：每个 PUT / PATCH 之前（以及幂等命中报告回执之前）一个事务内复核租约、复核占用、把本次 blob 加入 C；
+    两个分类并发争同一空路径 → 恰好一个获授权（两方言）；授权之后 PUT 落地、进程"死亡"、改前缀 → 下一次运行在原路径记回执；
+    授权前被接手 → 不发 PUT；批量成员租约已失、授权时发现占用 → 整批不发；C 满 8 个 → `remote_candidates_full`、计预算、保留 C；
+    授权的存储错误 → 按未发出（可重试不计预算、不可重试计预算）；owner / repo 大小写不同仍视为同一目的地、非 ASCII 不折叠
+  - **释放决定**（R6）：未发出 → C0 为空清空、否则不变；单报告唯一一次获授权的 PUT 被明确拒绝（含 409，含响应体读取中断的 409）
+    且本次 blob 不在 C0 → 删掉它；其余已发出的结果（5xx、超时、批量 422 后重建失败……）一律保留；授权之前的超时不核对（R2）；
+    C 非空的永久失败 → failed-unknown，文章不可再选
+  - **settle**（B1；R7 / R8）：未决写入（failed-unknown，以及带标记、lease 已过期的 `stored_local`）在该分类下一次 freeze 选稿之前
+    只读查找：HEAD 上 P 是普通文件、blob 属于 C，或 P 自首次授权以来的前 10 个提交中**任一**在 P 处显示候选（报告落地后被编辑或
+    删除；历史截断不影响正匹配，R9 E3）→ `published_remote`、回执为找到它的提交、文章晋升；回执提交一律经 Trees 核对普通文件与候选
+    （历史里指向候选内容的 symlink 不算，R9 Q3）；没有找到 → **不判定缺失**（R8 D1）：failed-unknown 不变、文章持续被持有、
+    `operator_required`，`stored_local` 留给其远端阶段（`unsettled`）；历史超过 10 个提交而无匹配 → 同样交给运维（提示 `--commit`）；
+    出错 → 不变、刷新 `updated_at`；限流 → 写入等待（单调，不被普通刷新缩短）、本次顶层运行里所有分类都停止对该目标的 settle，
+    远端发送阶段也不 claim、不发送（`github_rate_limit`，R9 Q11）；其它目标身份 →
+    `skipped`；快照没有文章落在本次选稿时间窗 → 不处理（报告日期不论，旧 `--date` 带新文章照样处理）；只本地运行 → 不处理
+  - **旧行隔离与运维确认**（R7 L1–L3，R8 P4–P6、P10）：0011 把 v0.10.4 留下的、可能进入过远端阶段而无回执的记录全部隔离为
+    failed-unknown（最后一次 401 也不豁免、未清扫的过期 `stored_local` 也算；共享文章的两条记录都隔离，各自需要确认），它们从不自动
+    判定（每一条都报告 `operator_required`，超过 500 条报告未报数），文章持续被持有，直到 `publish-audit`：列出时一次固定的 HEAD、每项
+    标路径与提交、当前渲染路径的历史；`--found <ID>`（普通文件、有候选时属于候选或在历史中、目的地无他人持有；报告在另一仓库 / 分支
+    时 `--target` / `--path` / `--commit`）或 `--absent <ID>`（`stored_local` 随之终态）；带 `--category` 时拒绝其它分类；pretty 输出
+    在写入之前打印并 flush 证据，写不出则什么都不写；`--absent` 之后同日 `publish --date <D> --force` 让释放的文章进入新报告。
+    R9：取证之后记录被 claim / 再授权 / 释放 → 确认以 `Stale` 拒绝、不写（Q1）；手写 `--path` 不规范 → 读取之前拒绝，有候选的记录
+    只在记录的 P 上确认（Q2）；有候选的记录 `--found <ID>` 在 HEAD 之后查 P 的历史（P 在 HEAD 已删除也可），`--commit <H>` 不带
+    `--target` 核对历史之外的提交（Q4 / E2）；读取失败的条目显示 `unknown`、列出只读打开存储（不轮换配置）、判定把证据摘要写入
+    `last_error`、`--target` 等于配置目标时沿用固定的 HEAD（Q10）
+  - **failed-unknown 的归属**（R7 L4）：选稿、freeze 事务内复查与发送前归属检查都把它当作持有者——选稿后它才成为 failed-unknown
+    的竞态被 freeze 拒绝；升级前已冻结、与它共享文章的快照在它被判定之前不发送（不计预算）
+  - **批量原子性**（R6）：非原子目标的批量逐个成员走单报告路径（第一个成功推进，第二个 409 → 删掉其 blob）
+- 本地路径跨日期冲突（B2；R8 D2）：`{MM}/{DD}`（ai，1 月 2 日）与 `{DD}/{MM}`（math，2 月 1 日）都写 `01/02.md` → 第二个不写文件，
+  `failed`（`local_path_conflict`，终态），临时文件丢弃，消息含两个分类与 `{category_key}` 建议；同一分类在不同日期写同一路径照常覆盖
+- 本地写入顺序（R8 D2）：临时文件 → 一个事务（持有者检查、推进、晋升文章、记下待改名）→ 改名。提交之前死亡 → 目标路径上没有报告、
+  文章未发布、路径不被持有；提交之后改名失败（目标处有旧文件）→ 记录已推进、旧文件暂留，lease 之后下一次运行改名就位，文章不会再入选；
+  待改名的路径已被更晚提交的记录登记 → 丢弃临时文件。R9：目录 fsync 失败即不提交、改名后的目录 fsync 失败保留标记；临时文件不见且
+  目标不是提交的内容 → 保留标记并报告 `publish_local_file_missing`（Q5）；当天对已终态记录的普通 `publish` 也先完成改名（Q6）；
+  `superseded` 按提交顺序而不是 claim 时刻（Q7）；20 条永久失败的改名不饿死第 21 条（Q8）；临时文件提交之前保持 0600（Q9）
+- 只按 id 的入口（R21，W1：分类键、日期与路径不经人手）：`publish --from-record <ID>` 对未知 id、配置里没有的键（逐字节比较，
+  不退到唯一配置的分类；`ai` 后跟 NUL 也不是 `ai`）、不是 `YYYY-MM-DD` 的日期，在 maintenance 与 `--force` trace 之前拒绝（exit 1，
+  不新增发布记录、render 版本或事件；开库可能登记配置版本），同时给 `--category` / `--date` 在读配置之前拒绝（exit 2）；`rebuild-report --publish-id <ID>
+  --to-registered-path` 对没有登记路径或路径含控制字符的记录在渲染之前拒绝、什么都不写（exit 1，停下交接）；`report_missing`
+  的 hint 只含记录 id，settle 的列表命令写作 `--category='<key>'`
+- 远端目标给不出 blob（R7 N5）→ 任何发送之前 `invalid_path`；批量中只该成员失败
+- 错误状态已到而响应体挂起（R7 S-a）→ 在阶段 deadline 之前按状态分类：409 删掉本次 blob、429 保留其等待；422 不重建
+- 已收到 409 / 429 状态而响应体读取中断（R6）→ 按真实状态分类：409 是明确拒绝、429 是限流；2xx 响应体中断仍是歧义写入、先核对 HEAD
 - promote target article 已被其它流转推进 → `ArticleConflict`
 - 存量重复归属（0008 前两份未失败快照共享文章）：store_local / remote 写前拦截，已发布者或低 id 者胜出；败方不写外部产物、
   释放 lease、退还 claim、保持阶段态 → `ArticleConflict`（`article_owned_by_active_snapshot`）
@@ -154,7 +193,7 @@
 | `publish_many_creates_one_commit_for_multiple_reports` | `crates/publish/tests/github_target_tests.rs` | target 层 batch |
 | `publish_many_retries_once_after_non_fast_forward_then_succeeds` | 同上 | 422 重试 |
 | `publish_many_surfaces_422_after_max_retries` | 同上 | 422 超限 |
-| `publish_remote_batch_second_non_fast_forward_fails_the_records` | `crates/runtime/tests/publish_remote_tests.rs` | 第二次 422 → 记录 `failed`（持久状态断言），PATCH 恰 2 次 |
+| `publish_remote_batch_second_non_fast_forward_fails_the_records` | `crates/runtime/tests/publish_remote_tests.rs` | 第二次 422 → 记录 `failed` 且 kind 为 `remote_write_unverified`（failed-unknown，候选保留），文章保持 `ready_for_publish`，PATCH 恰 2 次 |
 | `retry_after_lost_ref_update_response_records_existing_head_without_new_commit` | `crates/publish/tests/github_batch_idempotency_tests.rs` | ref 更新已落地但响应丢失：重试不新建 commit，按 HEAD 记回执 |
 | `one_differing_blob_still_creates_a_commit` | 同上 | 任一 blob 不一致照常提交 |
 | `blob_lookup_error_is_not_treated_as_already_published` | 同上 | 查询出错不当作已发布 |
@@ -188,20 +227,120 @@
 | `unrecorded_receipt_is_found_at_its_recorded_path_after_a_prefix_change` | 同上 | R5-1 + R5-2：写入成功、回执未落库 → 记录回执的路径与 blob；改前缀后下一次运行按原路径记回执、零写请求 |
 | `batch_recovery_checks_each_recorded_write` | 同上 | 批量逐条按记录的写入（路径与 blob）比对：已落地者按记录路径记回执、不入批；路径对但 blob 不同且目的地已变者暂停（R5-4）；在原路径确认缺失者与普通记录随批写入 |
 | `recovery_confirmed_absent_at_a_changed_destination_holds_until_restored` | 同上 | R5-4：记录的路径上确认缺失、前缀已改 → 零写请求、保留记录、事件带两条路径；恢复原前缀后在记录的路径上 PUT |
-| `crash_after_a_landed_write_recovers_at_the_recorded_path_after_a_prefix_change` | 同上 | R5-3：PUT 落地后进程"死亡"、改前缀 → 下一次运行在原路径记回执、零写请求（写前已记录） |
+| `crash_after_a_landed_write_recovers_at_the_recorded_path_after_a_prefix_change` | 同上 | PUT 落地后进程"死亡"、改前缀 → 下一次运行在原路径记回执、零写请求（授权时已记录，R6） |
 | `write_to_a_path_another_category_holds_is_held` | 同上 | R5-5（批量，复审序列）：另一分类在本批恢复于同一路径 → 不写、`remote_path_conflict`、退还；之后单独再跑仍不写；占用者改为同分类后写同一路径（`dest/newcat.md`） |
 | `single_write_to_a_path_published_by_another_category_is_held` | 同上 | R5-5（单条，真实目标）：另一分类已发布于同一路径 → 零请求、`remote_path_conflict`、退还 |
 | `batch_with_a_repeated_record_id_claims_and_sends_nothing` | 同上 | 批量重复 ID：不领取、不发送 |
-| `sqlite_record_remote_write_records_the_write_and_keeps_the_lease` | `crates/storage/tests/publish_stage_recovery_tests.rs` | 写前登记保留 lease 与计数、带守卫，租约已失不登记；`owns_publish_records` 按 owner 判定 |
-| `sqlite_record_remote_write_is_held_by_another_categorys_destination` | 同上 | 占用者只认另一分类的已发布或同目标未决写入，或同目标、无记录路径的 0010 之前恢复行；owner / repo / 路径 ASCII 大小写折叠、中文与 `É` 不折叠；被占用时不登记（PG：`pg_record_remote_write_and_destination_holder`，同一组答案） |
-| `sqlite_concurrent_record_remote_write_clears_one_writer_per_destination` | 同上 | R5-7：两个分类被第三个连接的写锁挡住后同时争一条空路径 → 恰好一个 `Recorded`、败方被胜方占用且自己的行已回滚（PG：`pg_concurrent_record_remote_write_clears_one_writer_per_destination`，挡在 advisory lock 上） |
-| `rate_limited_same_path_recovery_keeps_the_mark_and_later_holds` | `crates/runtime/tests/publish_remote_recovery_tests.rs` | R5-6 复审序列：同路径恢复（本次渲染不同）在 PUT 前的读取遇 429 → kind 与 claim 时的路径、blob 原样保留、零写请求；改前缀后暂停、零写请求；原 blob 在原路径出现后记回执、零写请求 |
-| `failure_before_the_put_leaves_no_recovery_mark` | 同上 | R5-6：新记录写前读取 503（未发出）→ 不留恢复标记与登记、零写请求 |
-| `takeover_after_the_gate_sends_no_put` | 同上 | R5-9：闸口之后、PUT 之前租约易主 → `write_not_confirmed`、零 PUT，记录留给接手者 |
-| `batch_member_taken_over_at_its_gate_sends_nothing` | 同上 | R5-9 第一道线：批量一员闸口租约已失 → 整批不发，仍持有的成员不计预算、清空登记 |
-| `recovery_mark_is_kept_while_a_write_may_be_in_flight` | `crates/runtime/src/flows/publish/remote.rs` | R5-6 决策表：恢复中一律保留；新记录写后只有 4xx / 未发出才清空 |
+| `sqlite_authorize_checks_ownership_then_appends_deduplicated_capped_candidates` | `crates/storage/tests/publish_stage_recovery_tests.rs` | R6 发送授权：一条语句复核 owner 与 `stored_local`（全有或全无），再写恢复标记、说明与路径，把 blob 去重追加进候选集合（至多 8 个，满 → `CandidatesFull`），保留 lease 与计数；格式不合法的请求什么也不写（PG 同名 `pg_…`） |
+| `sqlite_authorize_is_held_by_another_categorys_destination` | 同上 | 占用者只认另一分类的已发布或同目标未决写入（`stored_local` 或 failed-unknown）；无记录路径的行不再占用；owner / repo / 路径 ASCII 大小写折叠、中文与 `É` 不折叠；被占用时整个授权回滚；只读的 `find_remote_destination_holder` 给出同一答案（PG：`pg_authorize_and_destination_holder`） |
+| `sqlite_concurrent_authorizations_clear_one_writer_per_destination` | 同上 | 两个分类被第三个连接的写锁挡住后同时争一条空路径 → 恰好一个 `Authorized`、败方被胜方占用，其 kind 与候选集合不变（PG：`pg_concurrent_authorizations_clear_one_writer_per_destination`，挡在 advisory lock 上） |
+| `rate_limited_same_path_recovery_keeps_the_mark_and_later_holds` | `crates/runtime/tests/publish_remote_recovery_tests.rs` | 复审序列（R6：未发出、C0 非空 → 不变）：同路径恢复（本次渲染不同）在 PUT 前的读取遇 429 → kind 与 claim 时的路径、blob 原样保留、零写请求；改前缀后暂停、零写请求；原 blob 在原路径出现后记回执、零写请求 |
+| `failure_before_the_put_leaves_no_recovery_mark` | 同上 | R6：新记录写前读取 503（未发出）→ 不留恢复标记与候选、零写请求 |
+| `takeover_after_the_gate_sends_no_put` | 同上 | 只读检查之后、PUT 之前租约易主 → 授权 `LeaseLost`、`write_not_confirmed`、零 PUT，记录留给接手者 |
+| `batch_member_taken_over_before_the_write_sends_nothing` | 同上 | 批量一员在写入前租约已失 → 整批不发，仍持有的成员不计预算、不留候选 |
+| `release_decision_follows_the_r6_table` | `crates/runtime/src/flows/publish/remote.rs` | R6 释放决定表：未发出 → C0 空则 `Clear`、否则 `Keep`；单报告明确拒绝且 B ∉ C0 → `Remove(B)`；批量与其它已发出情形 → `Keep`；持久化的 kind |
+| `storage_mark_kind_is_the_publish_recovery_kind` | 同上 | 存储层的恢复标记与 publish 的 `remote_write_unverified` 同一拼写 |
+| `timeout_before_the_authorisation_is_unsent`、`batch_timeout_before_the_authorisation_is_unsent` | `crates/runtime/tests/publish_remote_recovery_tests.rs` | R2：授权之前超时 → 不核对；新记录无标记、无候选，恢复中的记录 C 不变（单条与批量） |
+| `refused_single_put_removes_its_own_blob` | 同上 | 单报告唯一一次获授权的 PUT 被 409 拒绝 → 新记录：真实 kind、无候选；恢复中（本次 blob 不在 C0）→ 删掉本次 blob、C0 与标记保留 |
+| `refused_put_with_an_unreadable_body_removes_its_own_blob` | 同上 | R6：409 状态已收到、响应体中断（原始套接字服务器）→ 仍是明确拒绝，删掉本次 blob、真实 kind、计预算 |
+| `refused_batch_patch_then_failed_rebuild_keeps_every_candidate` | 同上 | 批量第一次 PATCH 422、重建的 HEAD 读取 503 → 恰 1 个 PATCH，每个成员保留候选（批量从不删除） |
+| `crash_around_the_authorisation_leaves_exactly_the_authorised_candidates` | 同上 | 崩溃模拟：授权前崩溃 → 接手者看到 C0；授权后崩溃 → 接手者看到 C0 ∪ {B} |
+| `storage_error_at_the_authorisation_is_unsent`、`non_retryable_storage_error_at_the_authorisation_is_charged` | 同上 | 授权提交后报存储错误 → 按未发出：新记录清空、恢复中保留，记录仍可恢复；可重试不计预算，不可重试计预算 |
+| `an_earlier_candidate_that_lands_late_settles_the_record` | 同上 | C = {A, B} 时 HEAD 出现 A → 以 A 的回执发布 |
+| `permanent_failure_with_candidates_is_failed_unknown_and_keeps_its_articles` | 同上 | C 非空的永久失败 → failed-unknown，文章不可再选；settle 判定缺失后同一查询可选中（正对照） |
+| `full_candidate_set_is_refused_and_charged` | 同上 | C 满 8 个 → 授权 `CandidatesFull`、零写请求、`remote_candidates_full` 计预算、C 不变 |
+| `hold_found_at_the_authorisation_aborts_the_batch` | 同上 | 授权时才发现的占用 → 整批不发送，被点名成员 `remote_path_conflict`，其余未发出 |
+| `batch_members_aimed_at_one_path_send_the_lowest_id` | 同上 | 批量两员同一路径 → 只发 id 最小者，另一个按占用释放 |
+| `receipt_for_content_already_there_is_authorised_before_it_is_reported` | 同上 | 幂等命中（内容已在）也先经授权再报告回执；回执未落库时这次 blob 已在 C 中 |
+| `non_atomic_target_publishes_a_batch_member_by_member` | 同上 | 非原子目标：批量逐个成员走单报告路径，第一个推进、第二个 409 删掉其 blob、不在 `stored_local` 的成员报告自己的 id，无批次 commit |
+| `settle_finds_a_recorded_write_and_publishes_the_record`、`settle_leaves_a_write_it_does_not_find_to_the_operator` | `crates/runtime/tests/publish_remote_recovery_tests.rs` | settle：找到 → `published_remote`、文章晋升；没有找到 → R8 D1：不判定缺失，记录与候选不变、文章持续被持有，`operator_required` 带 HEAD 与 `publish-audit` |
+| `settle_reports_a_legacy_record_as_operator_required` | 同上 | R7 L2：旧行不读远端、不改动，文章持续被持有，事件 `operator_required` 带 `publish-audit` 与当前路径 |
+| `settle_reports_why_a_legacy_current_path_is_missing` | 同上 | R7 L2：当前路径渲染不出（报告日期无法解析）时，`current_path` 为空，原因写入事件 `reason` |
+| `settle_finds_a_landed_report_that_was_edited_since`、`settle_finds_a_landed_report_that_was_deleted_since`、`settle_leaves_a_record_with_a_long_history_to_the_operator` | 同上 | R8 D1，DR3 #2：HEAD 上是编辑过的 blob（或文件已删），历史中的提交持有候选 → 找到、回执为该提交、文章不再释放；超过 10 个提交而无候选 → `operator_required`（"more than 10 commits"），只读 head 与 10 个提交 |
+| `settle_advances_a_dead_stored_local_record_it_finds_and_leaves_the_rest` | 同上 | R8 P4：lease 已过期的带标记 `stored_local`：找到 → `published_remote`；没找到 → 保持 `stored_local`（`unsettled`），从不发送；lease 仍有效 → 不查 |
+| `rate_limit_stops_the_settle_of_every_category_in_the_run` | 同上 | R8 P9：同一顶层运行中 ai 的 settle 限流后，ml 的 settle 不再查（`skipped`，"rate limited until"）；下一次运行再查 |
+| `settle_reports_every_legacy_record_and_counts_what_it_caps` | 同上 | R8 P10：61 条旧行逐条 `operator_required`（跨过一页 50 条）；521 条 → 500 条 + 一条 `not_reported = 21` |
+| `rate_limited_settle_stops_and_waits_for_the_reset` | 同上 | R7 S-b：限流 → 写入等待（约 1 h）、本次其余记录 `skipped` 不查；下一次运行（新的一次顶层运行）跳过等待中的记录 |
+| `settle_covers_an_old_report_date_holding_a_new_article` | 同上 | R7 N4：报告日期在十天前、文章是今天的 → 照样判定 |
+| `snapshot_sharing_an_article_with_a_quarantined_record_waits` | 同上 | R7 L4：与被隔离记录共享文章的快照不发送、退还、事件点名持有者；持有者判定缺失后照常发送 |
+| `batch_member_already_holding_the_path_keeps_it` | 同上 | R7 S-c：同一路径上已持有候选的较大 id 保留路径，较小 id 按占用释放 |
+| `a_refusal_after_two_authorisations_keeps_the_blob` | 同上 | R7 S-d：一次尝试授权两次后 409 → 候选保留、标记保留 |
+| `refused_put_with_a_hanging_body_is_still_a_refusal`、`rate_limit_with_a_hanging_body_keeps_its_wait` | 同上 | R7 S-a：409 / 429 状态已到、响应体挂起（原始套接字）→ 阶段 deadline 之前按状态处理：删掉 blob、计预算 / 不计预算并写入等待 |
+| `settle_error_touches_the_record_and_others_get_their_turn`、`settle_failure_does_not_block_the_freeze`、`settle_is_bounded_by_the_lease_budget` | 同上 | 出错 → 不变、刷新 `updated_at`、下次先试其它；列表失败不挡 freeze；deadline 之后其余 `skipped` |
+| `settle_skips_a_record_of_another_target_identity`、`settle_leaves_records_before_the_window_alone`、`local_only_run_settles_nothing` | 同上 | 其它目标身份 → `skipped` 事件、不改动；早于下限 → 不处理；只本地运行 → 不处理 |
+| `upgraded_overlapping_records_are_both_quarantined_and_each_needs_the_operator`、`absent_then_forced_publish_of_the_same_day_lands_the_released_articles` | `crates/runtime/tests/publish_settle_upgrade_tests.rs` | DR3 #1：昨天超时的 A 与今天死在 `stored_local` 的 B 共享文章 X，真实经过 0007 → 0011 后都被隔离；确认 A 缺失后 B 仍持有 X（`--force` 快照为空）；再确认 B，`publish --date <今天> --force` 的报告含 X 与 Y；同日普通 `publish` 遇到已失败的记录，`--force` 新记录把释放的文章写进报告 |
+| `upgraded_legacy_record_holds_its_articles_until_an_operator_confirms`、`upgraded_record_confirmed_absent_releases_its_articles_to_the_next_freeze`、`upgraded_record_confirmed_found_publishes_its_articles` | `crates/runtime/tests/publish_settle_upgrade_tests.rs` | v0.10.4 升级故事：用 v0.10.4 自己的迁移与 SQL 造出超时失败的行，0011 隔离为旧行；不确认 → 文章不进今天的报告、不发 GitHub 请求、`operator_required`；确认缺失 → 下一次 freeze 选中；确认找到 → 发布、文章晋升 |
+| `audit_pins_one_head_and_labels_every_path_with_its_commit`、`audit_without_a_remote_target_names_the_missing_evidence` | `crates/runtime/tests/publish_audit_tests.rs` | R8 P6：`publish-audit` 列出旧行与有记录的行；整个调用只读一次 HEAD（`expect(1)`），每项标目的地、路径与提交，当前路径与记录路径各自的树条目与历史，候选在何处看到；只读；无远端目标时证据错误按记录显示 |
+| `found_is_prepared_without_writing_then_recorded_at_the_pinned_head`、`found_refuses_anything_but_a_regular_file`、`found_on_a_recorded_write_needs_one_of_its_candidates`、`found_at_a_held_destination_is_refused`、`found_for_another_destination_is_refused` | 同上 | `--found`：准备阶段不写，提交时回执为固定的 HEAD、文章晋升；symlink / submodule / 无文件 → 拒绝；有候选时文件不是候选 → 拒绝，历史中出现过候选 → 回执为那个提交；他人持有（另一分类已发布，或同分类未决，R8 P1）/ 目标不符 → 拒绝、不写 |
+| `confirmations_refuse_a_record_of_another_category`、`found_at_another_destination_records_its_receipt` | 同上 | R8 P6：`--category ml` 对 ai 的记录 `--found` / `--absent` 都拒绝、不读不写；R8 P5：`--target archive/old:release --path … --commit …` 在该目的地只读核对普通文件、记该目的地的回执、`last_error` 保留原身份；目标格式错 / 提交 id 错 / 有记录写入的行用 `--target` → 拒绝 |
+| `absent_releases_the_articles_whatever_the_evidence`、`a_dead_stored_local_record_is_audited_and_absent_is_terminal` | 同上 | `--absent`：取证失败也照常释放，已不是未决写入 → 拒绝；R8 P4：lease 已过期的 `stored_local` 出现在列表中，`--absent` 使其成为终态 `failed` |
+| `publish_audit_lists_and_confirms_failed_unknown_records`、`publish_audit_binds_the_category_and_shows_the_evidence_first` | `crates/cli/tests/publish_cmd_tests.rs` | 命令层：列出（exit 0）、`--found` 无目标拒绝（exit 1）、`--absent`（exit 0）、重复或未知 id 拒绝；R8 P6：`--category ml` → `publish_audit_refused`；stdout 写不出 → `CliError::Io`、什么都不写；pretty 先打印证据与 "about to record"、最终摘要不重复；JSON 记录之前不输出、文档里带证据 |
+| `args_parsing_parses_publish_audit` | `crates/cli/tests/args_parsing_tests.rs` | `--found` / `--absent` 互斥，`--path` 只配 `--found`；`--target` 需 `--found` 与 `--path`，`--commit` 需 `--found`（R9 E2：`--found 7 --commit H` 不带 `--target` 可解析），`--absent` 不接受二者 |
+| `a_confirmation_prepared_before_a_new_send_is_refused_as_stale` | `crates/runtime/tests/publish_audit_tests.rs` | R9 Q1，审查 B1 的交错：`--absent` 取证 → 另一 worker claim、以同一 blob 授权、回执丢失释放 → 提交以 `Stale` 拒绝，记录不变（storage：`a_confirmation_at_another_row_version_writes_nothing`，PG：`pg_a_confirmation_at_another_row_version_writes_nothing`，计数或 `updated_at` 变了即 0 行，absent 的证据随状态写入） |
+| `found_refuses_a_manual_path_that_is_not_canonical`、`found_on_a_recorded_write_is_bound_to_its_recorded_path` | 同上 | R9 Q2：`reports//AI/…`、`/./`、首尾 `/` → 拒绝且零请求；有候选的记录 `--path` 指向另一处的同内容副本 → 拒绝（publish：`a_path_that_is_not_canonical_is_refused_before_any_read`、`canonical_remote_paths`） |
+| `found_does_not_accept_a_symlink_to_the_candidate_in_the_history`、`settle_does_not_accept_a_symlink_to_the_candidate_in_the_history` | 同上 | R9 Q3，审查 B3：HEAD 是另一普通文件、历史提交里 P 是指向候选内容的 symlink（Contents 答候选 blob）→ `--found` 拒绝、settle 不判找到 |
+| `found_when_the_recorded_path_was_deleted_at_head_uses_the_history`、`found_with_a_commit_beyond_the_history_on_the_recorded_path` | 同上 | R9 Q4 / E2：P 在 HEAD 已删除 → 回执取历史中的候选提交；落地提交早于 10 个历史提交 → `--commit` 在记录的目标与 P 上核对并记该提交 |
+| `evidence_that_could_not_be_read_is_not_shown_as_absent`、`a_confirmation_keeps_its_evidence_with_the_state_change`、`an_explicit_target_equal_to_the_configured_one_reuses_the_pinned_head` | 同上 | R9 Q10：树读取 503 → 条目 `None`（unknown），不是 `Absent`，候选查找失败为 `candidate_unknown`（命令层 `unread_evidence_is_shown_as_unknown`，`crates/cli/src/commands/publish_audit.rs`：JSON `entry = "unknown"`、`candidate_unknown = true`，pretty "unknown (could not check)"）；`--absent` 的 `last_error` 含 publish-audit、absent、HEAD、P、C；`--target` 等于配置目标时 ref 只读一次 |
+| `settle_finds_a_match_in_the_second_of_eleven_history_commits` | 同上 | R9 E3：HEAD 不匹配、11 个历史提交中第 2 个匹配 → 找到（截断不影响正匹配） |
+| `the_send_stage_honours_the_settle_rate_limit_of_the_run` | `crates/runtime/tests/publish_remote_recovery_tests.rs` | R9 Q11：同一次运行的 settle 遇限流后，批量发送不 claim、零写入，记录保持 `stored_local`、计数 0、无 lease |
+| `special_files_at_the_report_path_do_not_hang_the_maintenance`、`a_temp_that_cannot_be_checked_keeps_its_mark` | `crates/runtime/tests/publish_store_local_tests.rs` | R10-2：P 处是无写入者的 FIFO、被写入者占着的 FIFO、socket（临时文件已不在）→ maintenance 在时限内返回、各自保留标记并报告 `publish_local_file_missing`，下一条照常改名；查看临时文件的错误不是"不存在"（文件名过长）→ 即使 P 是提交的内容也保留标记、报告 `publish_local_rename_pending` |
+| `a_missing_temp_file_clears_the_mark_only_when_the_report_is_in_place`、`failing_pending_renames_do_not_starve_the_others`、`pending_renames_beyond_one_pass_are_counted` | `crates/runtime/tests/publish_store_local_tests.rs` | R9 Q5：改名失败后临时文件被删、P 仍是旧文件 → 标记保留、一条 `publish_local_file_missing`；P 写成提交的内容后清标记。R9 Q8：20 条更早的失败改名不挡第 21 条；502 条 → 一次取 500，一条 `publish_local_rename_pending`（`not_processed = 2`，不点名记录） |
+| `a_staged_file_whose_directory_cannot_be_synced_fails_the_stage`、`a_directory_created_for_the_report_is_synced_into_its_parent`、`an_output_root_created_for_the_report_is_synced_into_its_parent`、`a_rename_whose_directory_cannot_be_synced_is_an_error`、`a_staged_file_stays_private_until_its_commit` | `crates/publish/src/local.rs` | R9 Q5：目录（或为报告新建目录的父目录）不能 fsync → 暂存失败（不提交）；改名后目录不能 fsync → 报错（保留标记），再试时报告已在原位也先 fsync 目录才报 `AlreadyInPlace`；R9 Q9：暂存的临时文件提交之前是 0600 |
+| `the_last_local_commit_wins_whatever_the_stored_digits`、`a_local_store_is_timed_at_its_commit_not_by_its_caller` | `crates/storage/tests/publish_terminal_advance_tests.rs` | R10-1：SQLite 按 `julianday` 的整毫秒量化（四舍五入、上限 .999）比较；对 1851 个旧存储时刻（每毫秒配各位亚毫秒数字，秒 / 分 / 时 / 日 / 年末的 .xxx0–.xxx9、≥ .9995、九位、R9 之前的微秒值、`Z` / `+00:00`，时钟早于旧值），后提交者在 `LIST_PENDING_RENAMES` 中都不被判 superseded；提交时刻在锁之后取，不取调用方的时钟（PG：同名 `pg_…`） |
+| `superseded_follows_the_commit_order_not_the_claim_time`、`superseded_follows_the_commit_order_within_one_millisecond` | `crates/storage/tests/publish_terminal_advance_tests.rs` | R9 Q7，审查 B7：B 先提交（较晚的 claim 时刻）、A 后提交（较早的）→ A 是更新的存储，其待改名不被判 superseded（PG：`pg_superseded_follows_the_commit_order_not_the_claim_time`，另验 `count_pending_renames`） |
+| `publish_maintenance_completes_a_rename_keeping_the_replaced_mode`、`publish_maintenance_exits_1_while_a_report_is_not_in_place`、`publish_maintenance_lists_a_store_within_its_lease` | `crates/cli/tests/publish_cmd_tests.rs` | R10-3：`publish-maintenance` 经真实 CLI：提交、改名失败、旧 P 0644、一个 lease 之后 → exit 0、P 为新字节且权限 0644；临时文件已不在、P 为旧文件 → exit 1、`report_missing` 附 `rebuild-report --publish-id <id> --to-registered-path` 提示、标记保留，R21-3：这条提示按空白切分后原样解析执行，P 得到提交的字节，下一次 `publish-maintenance` exit 0、清标记；提交不到一个 lease → exit 1、`within_lease`、不动临时文件 |
+| `publish_maintenance_refuses_a_report_path_whose_link_was_repointed`、`publish_maintenance_refuses_a_repointed_link_with_the_temp_gone`、`publish_maintenance_lists_every_pending_rename` | `crates/cli/tests/publish_cmd_tests.rs` | R11-1：经 `AI → v1` 暂存、改名被打断，`AI` 改指 `v2`（有旧报告）→ exit 1、`failed` 写出两处目录、保留标记、`v2` 的报告与 `v1` 的临时文件不动；改回 `v1` → exit 0、P 为提交的字节；临时文件已不在时同样。R11-4：`local_path` 为空、`local_stored_at` 读不出、存于 9999-12-31T12:00 的行都列出、exit 1（storage：`every_pending_rename_is_inventoried`，PG 同名 `pg_…`） |
+| `a_report_replaced_by_a_publish_keeps_its_access_acl`、`a_report_replaced_atomically_keeps_its_access_acl`、`a_report_without_an_acl_gets_none`、`an_acl_that_cannot_be_read_or_copied_is_an_error` | `crates/publish/src/local.rs`（只在 Linux 上） | R12-1：替换带访问 ACL、属主与属组都与写入者相同的 P（发布路径与 `replace_file_atomically`）→ `system.posix_acl_access` 的字节与权限前后相同；没有 ACL 的仍没有（不支持 ACL 的文件系统上跳过，R13-1）；读不到或写不上 ACL → 报错、写明 P 与 errno |
+| `a_report_whose_group_differs_is_not_replaced`、`a_report_whose_owner_differs_is_not_replaced`、`a_link_to_a_report_with_an_acl_is_not_replaced`、`a_report_without_an_acl_does_not_inherit_one`、`a_refused_commit_keeps_the_staged_temp_private`、`a_size_that_keeps_changing_keeps_the_last_errno` | `crates/publish/src/local.rs`（只在 Linux 上；改属主、属组的需 root） | R13-1（J1）：带 ACL 的 P 属组 / 属主与写入者不同 → 拒绝，消息写明 `group <gid> ≠ <写入者 gid>` / `owner …` 与 "left as it is"，P 的字节、ACL、属组不变，没有遗留临时文件；P 是指向带 ACL 的 Q 的链接 → 拒绝（R15-4 起为 `the report path <P> is a symbolic link; replace or remove it by hand`），P 仍是链接、Q 不变（指向无 ACL 的 Q 同样拒绝，见 R15 行）；P 无 ACL、目录后加了带具名项的默认 ACL → 替换后 P 没有 ACL、权限不变；经暂存路径被拒 → 临时文件保留、0600、继承的掩码不给具名项权限；`ERANGE` 一直出现 → 4 次后报最后一次的 `ERANGE` |
+| `a_refused_acl_copy_keeps_the_mark_and_the_temp_private` | `crates/runtime/tests/publish_store_local_tests.rs`（只在 Linux 上；需 root 与 `setfacl`） | R13-1（J1）：经真实的 store_local（提交后改名）：旧 P 带 ACL、属组不同，目录有带具名项的默认 ACL → 提交照常（`PublishedLocal`），改名被拒：P 的字节、ACL、属组不变，标记保留，临时文件 0600 且 `mask::---`，一条 `publish_local_rename_pending` 写明 `group <gid> ≠ <写入者 gid>` |
+| `a_temp_that_is_not_a_regular_file_is_refused`、`a_reused_temp_is_made_private_before_a_refusal`、`an_installed_acl_is_the_last_permission_change` | `crates/publish/src/local.rs`（只在 Linux 上；切换用户读取与改属组的需 root） | R14-1（第 9 轮 K-a … K-e）：临时文件换成指向带 ACL 的 Q 的链接 / FIFO → 拒绝，消息写明 T 与 `is a symbolic link, not a regular file; nothing was renamed` / `is a FIFO`，Q 的 ACL、权限、字节不变，P 不变，T 不动；同一 T 两次提交（目录有带具名项的默认 ACL；第一次 P 处是目录、改名失败，T 留在 `0640`、具名项有效；之后 P 换成收紧为 0600、带 ACL、属组不同的报告）→ 第二次拒绝，T 先成为 0600、掩码不给具名项权限；P 带 ACL 且 setgid（`02640`）→ 新 P 的 ACL 字节相同、权限恰为 ACL 给的 `0640`（装 ACL 之后没有 chmod） |
+| `a_temp_replaced_by_a_link_keeps_its_mark_and_the_link_target` | `crates/runtime/tests/publish_store_local_tests.rs`（只在 Linux 上；需 `setfacl`） | R14-1（K-b），经 maintenance：保留标记所指的临时文件路径是指向另一份带 ACL 的报告 Q 的链接 → 改名被拒，Q 的 ACL、权限、字节不变，P 不变，链接不动，标记保留，一条 `publish_local_rename_pending` 写明 `is a symbolic link, not a regular file; nothing was renamed` 与 R15-5 的警告（"…; while the cause of a refusal remains the mark stays, unless a newer commit of the same path supersedes it"） |
+| `a_report_path_that_is_a_link_is_refused_at_the_stage`、`a_report_path_that_became_a_link_is_refused_at_the_commit` | `crates/publish/src/local.rs`（所有 Unix） | R15-4（L1 (1)）：P 是指向 Q 的末级链接 → `stage_local` 与 `publish` 都以 `invalid path: the report path <P> is a symbolic link; replace or remove it by hand` 拒绝，没有临时文件，P 仍是链接，Q 不变；暂存之后 P 才变成链接 → 提交以同一消息拒绝，临时文件保留，Linux 上它先被收紧为 0600（即使上一次尝试已把它设成 `0644`，R15-5） |
+| `a_link_to_a_report_without_an_acl_is_not_replaced`、`a_temp_with_another_link_is_refused`、`a_commit_that_loses_the_race_leaves_the_report_alone`、`a_commit_waits_for_another_commit_of_the_same_temp`、`an_acl_that_changes_while_it_is_read_is_refused`、`a_failed_acl_copy_makes_the_temp_private_again` | `crates/publish/src/local.rs`（只在 Linux 上；竞态与 ACL 变化用 `cfg(test)` 暂停点） | R15：指向无 ACL 的 Q 的链接（目录有默认 ACL）→ 拒绝，Q 不变；T 是带 ACL 的 Q 的硬链接 → `has 2 links` 拒绝，Q 的权限、ACL、字节不变；同一 T 两次提交，A 在加锁前暂停、B 改名 → A 是 `AlreadyInPlace`、B 是 `Renamed`，P 保持 `0644`（不是 A 收紧的 `0600`）；A 持锁暂停在改名前 → 另一个描述符的 `flock(LOCK_EX \| LOCK_NB)` 得 `EWOULDBLOCK`（R16-2），B 同时开始 → B 等锁，A `Renamed`、B `AlreadyInPlace`；两次 ACL 读取之间 P 得到 ACL → `changed while it was read` 拒绝，P 不变、没有遗留临时文件；`fsetxattr` 失败 → 消息写明 `made private again`，T 为 0600 |
+| `a_report_path_that_is_a_link_is_refused_before_the_commit` | `crates/runtime/tests/publish_store_local_tests.rs`（Unix） | R15-4：经 store_local，P 是末级链接 → `Failed { invalid_path }`，没有待改名标记、没有提交时刻，文章仍是 `ready_for_publish`，P 仍是链接，Q 不变，没有临时文件 |
+| `a_temp_is_opened_read_only`、`a_temp_its_owner_cannot_write_still_commits` | `crates/publish/src/local.rs`（只在 Linux 上；后者以非 root 的 uid 10001 运行，root 时跳过） | R17-1（P1，撤回 R16-1）：0600 的 T 的描述符以 `O_RDONLY` 打开，内容不被截断；`0444` 的 T（属主不能写）在本地文件系统上照常提交（`Renamed`，P 为新字节、权限 `0644`），描述符 `O_RDONLY`，加锁之后收紧为 0600 |
+| `a_temp_removed_after_its_open_is_refused_as_removed` | `crates/publish/src/local.rs`（只在 Linux 上；`cfg(test)` 的 `after_open` 暂停点） | R17-2：T 在打开与 `fstat` 之间被删除（链接数 0）→ 拒绝，消息为 `the temp file <T> was removed after it was opened (it has no other name); nothing was renamed`，不再提"另一个名字"，P 不变 |
+| `a_temp_that_does_not_hold_its_report_is_not_renamed`、`a_temp_whose_name_records_no_blob_is_not_renamed` | `crates/publish/src/local.rs`（所有平台） | R18-1（S2，第 12 轮 X4 / E3）：暂存之后 T 的字节被换成别的内容 → 拒绝，消息为 `the temp file <T> does not hold the report its name records (blob <want>, found <got>); nothing was renamed`，P 与 T 的字节不变；换回正确字节后同一 T 照常提交（`Renamed`，守卫）；名字里没有 blob id → `has no blob id in its name, so what it holds cannot be checked; nothing was renamed`，什么都没改名 |
+| `a_temp_that_does_not_hold_its_report_keeps_its_mark` | `crates/runtime/tests/publish_store_local_tests.rs` | R18-1：经 maintenance，有标记的 T 的字节与名字不符 → 标记保留，P 与 T 不变，一条 `publish_local_rename_pending` 写明两个 blob id |
+| `the_streamed_blob_id_is_git_blob_sha`、`a_temp_that_cannot_be_read_or_changes_size_is_refused` | `crates/publish/src/local.rs`（后者在 Unix 上） | R19-1（第 14 轮 B3）：流式的 blob id 在空、短、CRLF、含 NUL 与跨多个 64 KiB 块的内容上都等于 `git_blob_sha`（短内容另与 `git hash-object` 对照），reader 每次只给几个字节时也一样；R19-2（N3）：读取返回 `EIO` → 消息 3 `cannot read the temp file <T> to check what it holds: <EIO>; nothing was renamed`；内容比元数据短或长 → `changed size while it was checked (<len> bytes by its metadata, <read> read); nothing was renamed` |
+| `a_temp_refused_for_its_content_keeps_its_mode` | `crates/publish/src/local.rs`（只在 Linux 上） | R19-2（N3）：保留的 T 为 `0640`（属主可读）、字节与名字不符 → 拒绝之后仍是 `0640`，内容核对在第一次 `fchmod(0600)` 之前 |
+| `publish_from_record_publishes_the_records_own_category_and_date` | `crates/cli/tests/publish_cmd_tests.rs` | R21-1（Y1）：键 `123` 与 `'123'`、同一日期各一条记录；`publish --from-record <123 的记录> --force` → 只新建一条 `123` 记录（`forced`、`from_record` 为该 id），`'123'` 的记录行与目录不变；pretty 多一行 `Record:   from publish record <ID>: category "123", date "<日期>"`；不带 `--force` 的 `--from-record <'123' 的记录>` 就是那条记录，`123` 不变 |
+| `publish_from_record_refuses_an_unknown_record_or_an_unconfigured_category`、`publish_from_record_refused_runs_no_maintenance`、`publish_from_record_refuses_a_given_category_or_date`、`publish_from_record_conflict_is_refused_before_the_log_file` | `crates/cli/tests/publish_cmd_tests.rs` | R21-1：只配置 `ai`；`--force` 下未知 id、`math`、`ai` 后跟 NUL、带换行的日期 → exit 1、消息原文（键与日期转义），`publish_records` / `rule_versions` / `run_events` 行数与报告字节都不变；崩溃留下的临时文件（提交已超过一个 lease）与 P 处的旧报告在被拒的 `--from-record` 之后原样、标记保留（拒绝在 maintenance 之前）；同时给 `--category` 或 `--date` → exit 2、`publish_from_record_conflict`，在读配置之前（配置目录不存在）；R22-2：经 `run_with` 带 `--log-file <dir>/x.log` 时 exit 2、`<dir>` 未被创建 |
+| `rebuild_report_to_the_registered_path_writes_exactly_there`、`rebuild_report_to_the_registered_path_refuses_what_it_cannot_write`、`rebuild_report_to_a_registered_symlink_is_refused_naming_the_flag` | `crates/cli/tests/publish_cmd_tests.rs`（Unix 上） | R21-2（Y3）：登记路径含 `"`、`'`、`$`、`\`、空格与 `é` → 该路径上的旧文件被替换为提交的字节，`output_path` 为该路径，目录里没有别的文件；没有登记路径（或为空串）、路径含 Tab → exit 1、`rebuild_registered_path_unusable`、消息原文（路径转义）、什么都不写；登记路径是链接 → `rebuild_output_not_a_regular_file`，消息写 `rebuild-report --to-registered-path <P>: it is a symlink, …`，链接与目标不变、目录里没有别的文件 |
+| `args_parsing_parses_the_id_only_flags` | `crates/cli/tests/args_parsing_tests.rs` | R21-1 / R21-2 / R21-3：`publish --from-record 12 --force` 解析；与 `--date` 冲突；`publish-all --from-record` 是未知参数；`rebuild-report --to-registered-path` 需要 `--publish-id`、与 `--output` / `--date` 冲突、不接受 `--dry-run`；`--category=-x'y` 读作值，`--category -x'y` 被拒 |
+| `the_rebuild_hint_names_only_the_record`、`a_shell_word_is_read_back_as_itself` | `crates/runtime/src/flows/publish/store_local.rs` | R21-3：普通路径、含 `'`、`$`、反引号、`"`、`\` 的路径与含 Tab 的路径，hint 都是 `rss-ai-news rebuild-report --publish-id 7 --to-registered-path`，没有路径时没有 hint；Z8：`/bin/sh` 对每个 shell 单词（含空串）读出 `$# = 1` 与原值 |
+| `the_sqlite_token_is_the_configured_files_identity`、`a_database_section_inside_a_template_does_not_move_the_identity`、`a_non_empty_database_url_wins_over_sqlite_path`、`an_empty_database_url_falls_back_to_sqlite_path` | `crates/cli/tests/database_identity_cmd_tests.rs`（Unix 上） | R22（X1）：`database-identity` 的标记是 `sqlite\|<st_dev>\|<st_ino>\|UTF-8`，等于所配文件的 `std::fs::metadata`，pretty 只有这一行，JSON 带 `driver`、`path`、`dev`、`ino`、`encoding`；多行 `report_template` 里的 `[database]` 与 `sqlite_path = "<archive>"` 不改变它（AA1）；非空的 `DATABASE_URL` 优先，设了但为空时用 `sqlite_path` |
+| `a_missing_database_is_refused_and_not_created`、`a_database_without_a_regular_file_is_refused`、`an_older_schema_is_reported_and_left_unchanged`、`a_utf16_database_reports_its_encoding`、`database_identity_accepts_dry_run` | `crates/cli/tests/database_identity_cmd_tests.rs`（Unix 上） | R22（X1）：所配文件不存在 → exit 1，文件与 `-wal` / `-shm` 都不建；`:memory:` 与 `/dev/null` → exit 1、`database_identity_refused`、消息原文；有待执行迁移的库照常报告，库文件字节与迁移历史不变；UTF-16 库报告 `UTF-16le`；接受 `--dry-run` |
+| `a_hard_linked_database_is_refused_until_it_has_one_name` | `crates/cli/tests/database_identity_cmd_tests.rs`（Unix 上） | R23（DB2，AC1）：库文件有第二个名字（硬链接）→ exit 1、`database_identity_refused`、消息原文（`has 2 names (hard links)`），目录里不多任何文件（回滚日志模式）；删去第二个名字后同一个文件照常报告标记 |
+| `the_postgres_token_is_the_identity_sql_and_names_the_database` | `crates/storage/tests/database_identity_pg_tests.rs`（ignored，PG 容器） | R22（X1）：只读连接上的标记等于直接执行 `POSTGRES_IDENTITY_SQL` 的结果，前缀为 `postgres\|<库名 hex>\|<oid>\|`，`rule_versions` 与 `_sqlx_migrations` 行数不变；同一服务器上另一个库的标记不同 |
+| `a_missing_report_with_a_control_character_in_its_path_is_shown_escaped` | `crates/runtime/tests/publish_store_local_tests.rs` | R21-3：登记的 P 含 Tab（T2 之前登记的）、临时文件已不在 → `publish_local_file_missing` 的消息全文：P 以转义形式出现、不含原始控制字符，命令为 `rss-ai-news rebuild-report --publish-id <id> --to-registered-path`；标记保留 |
+| `the_audit_command_reads_back_as_three_words`、`upgraded_legacy_record_holds_its_articles_until_an_operator_confirms` | `crates/runtime/src/flows/publish/settle.rs`；`crates/runtime/tests/publish_settle_upgrade_tests.rs` | R21-3（Z5 / Z8）：键 `ai`、`-x'y`、`L'équipe $5`、`'123'` 的列表命令经 `/bin/sh` 读回恰好三个词，第二个为 `--category=<键>`；含 Tab 的键给 `rss-ai-news publish-audit`；旧行的 settle 理由全文为 ``…confirm with `rss-ai-news --category='ai' publish-audit` and `publish-audit --found <id>` or `--absent <id>` `` |
+| `publish_maintenance_does_not_rename_a_store_without_a_commit_time` | `crates/cli/tests/publish_cmd_tests.rs` | R12-2：`local_stored_at` 为空、临时文件仍可改名的旧记录与同一 P 上更新的提交 → exit 1、旧记录 `failed`、P 保留更新的字节、标记保留（storage：`a_pending_rename_without_a_commit_time_is_not_due`，PG 同名 `pg_…`） |
+| `a_report_directory_spelled_in_another_case_is_the_same_directory` | `crates/publish/src/local.rs` | R11-1：大小写不敏感的卷上，配置写法 `AI` 与磁盘上的 `ai` 是同一目录（两边都取规范形式），照常改名 |
+| `a_refusal_before_any_read_shows_the_candidates_as_unknown`、`rebuild_report_refuses_an_output_that_is_a_symlink`、`rebuild_report_refuses_an_output_that_is_a_fifo`、`rebuild_report_replaces_a_regular_output_atomically_keeping_its_mode` | `crates/cli/tests/publish_cmd_tests.rs` | R11-3：读取之前即被拒绝的 `--found` 显示的候选状态为 unknown。R11-5：`--output` 是指向 Q 的链接 / 无读者的 FIFO → 拒绝（exit 1）、Q 不变、不等待；普通 0640 文件 → 原子替换（旧硬链接保留旧字节）、权限 0640、内容正确 |
+| `a_candidate_not_looked_for_is_unknown` | `crates/runtime/tests/publish_audit_tests.rs` | R10-4：HEAD 读取 503（或没有远端目标）→ 有候选的记录候选状态为 unknown，`--absent` 保存的证据摘要为 "candidate unknown (not checked)"；查找完成而没看到 → not seen |
+| `a_same_day_plain_publish_completes_a_pending_local_rename`、`a_missing_report_rebuilt_in_place_clears_its_pending_rename`、`publish_audit_listing_writes_nothing`、`audit_absent_then_forced_publish_puts_the_released_article_in_the_new_report` | `crates/cli/tests/publish_cmd_tests.rs` | R9 Q6：提交、改名失败（P 为旧文件）、一个 lease 之后同日普通 `publish`（以及 `publish-all`）→ P 为新内容；R9 Q5：临时文件不见、P 为旧文件 → 标记保留、`publish_local_file_missing`，`rebuild-report --publish-id <id> --output <P>` 写回提交的字节后下一次运行清标记；R9 Q10：无参数列出不新增 config 版本行；R9 Q12：真实 CLI `--absent` → `publish --date D --force`（生产的 pending render 路径）→ 释放的文章 id 在新报告中 |
+| `a_store_that_dies_before_its_commit_leaves_no_report_at_the_path`、`a_rename_that_fails_after_the_commit_is_completed_by_the_next_run`、`a_superseded_pending_rename_is_discarded` | `crates/runtime/tests/publish_store_local_tests.rs` | R8 D2：暂存之后、提交之前死亡 → 目标路径没有文件、记录仍 `rendered`、文章未发布，另一分类随后可用该路径、本记录重试被拒；提交之后改名失败、目标处有旧文件 → 已推进、文章已发布、旧文件与临时文件都在，lease 内不动，lease 之后改名就位、标记清空；已被更晚的记录登记同一路径 → 临时文件丢弃，不覆盖新报告 |
+| `single_write_without_a_recorded_blob_is_refused_before_sending`、`batch_member_without_a_recorded_blob_fails_alone_before_sending` | `crates/runtime/tests/publish_remote_tests.rs` | R7 N5：无 blob → `invalid_path`、零写入；批量中只该成员失败 |
+| `sqlite_0011_converts_released_rows_and_rolls_back_to_one_blob` | `crates/storage/tests/publish_candidates_migration_tests.rs` | 0011 (a) / (b) 转换、能证明未写入的 kind 不动、down 改回列名只留集合末项（PG 同名 `pg_…`） |
+| `sqlite_releases_apply_the_candidate_update_and_the_final_kind_rule` | `crates/storage/tests/publish_stage_recovery_tests.rs` | `Keep` / `Remove` / `Clear` 与最终 kind 规则：deferred、计预算、永久、耗尽 sweep（PG 同名 `pg_…`） |
+| `failed_unknown_owner_holds_its_articles_everywhere_a_new_send_could_reuse_them` | `crates/storage/tests/publish_freeze_tests.rs` | R7 L4：failed-unknown 在两条选稿与 freeze 复查中都是持有者；`remote_write_absent` / 普通失败不是 |
+| `freeze_after_the_owner_became_failed_unknown_since_selection_is_refused` | 同上 | R7 N1 审查交错：B 选稿 → A 冻结并成为 failed-unknown → B 冻结被拒，只有一个快照持有文章（PG：`pg_freeze_refuses_an_article_of_a_failed_unknown_owner`） |
+| `pre_upgrade_frozen_snapshot_waits_for_its_failed_unknown_owner` | 同上 | R7 L4 / DR2 #4：升级前冻结的较小 id 快照被 failed-unknown 持有者挡住；缺失后放行，找到后已发布者胜出（PG：`pg_snapshot_ownership_conflict_prefers_published_then_lowest_id`） |
+| `settle_candidates_are_scoped_by_the_selection_window_and_least_recently_touched_first`、`settle_skipped_lists_failed_unknown_records_of_other_destinations`、`settle_found_and_absent_are_guarded_by_failed_unknown` | 同上 | settle 列表：按快照文章的时间窗（不看报告日期）、目标身份、有记录写入、等待已过、`updated_at` 顺序与上限；旧行另列；其它目标身份另列；found / absent 只作用于 failed-unknown（PG：`pg_settle_found_and_absent_are_guarded_by_failed_unknown`） |
+| `operator_confirmation_rechecks_the_destination_holder`、`failed_unknown_records_are_listed_for_the_audit` | 同上 | R7 L3 / 审查 #5：运维确认复查目的地持有者（未决或已发布 → 拒绝），确认后该记录持有目的地；审计列表（PG：`pg_operator_confirmation_rechecks_the_destination_holder`） |
+| `find_remote_blobs_reads_one_head_then_the_recorded_path`、`inspect_remote_path_walks_the_trees_to_the_entry_mode`、`head_commit_and_blob_at_a_commit_are_single_reads`、`path_history_lists_the_commits_of_a_path_from_a_pinned_commit`、`for_destination_targets_another_repository_and_branch` | `crates/publish/tests/github_target_tests.rs` | 候选核对：一次 HEAD 读取，再读该 commit 上记录的路径；R8 P6：Trees API 逐级查到条目，按 mode 区分普通文件 / symlink / submodule / 目录，截断的列表 → 错误；历史从固定提交读、多请求一个判断截断；R8 P5：另一目的地的目标保留凭据与前缀，畸形身份 → 无 |
+| `hanging_error_body_keeps_the_status_within_the_deadline`、`hanging_422_body_is_not_a_non_fast_forward` | `crates/publish/tests/github_write_once_tests.rs` | R7 S-a：响应体挂起时在调用方 deadline 之前按状态分类；422 不重建 |
+| `the_budget_is_five_seconds_or_less_before_the_deadline` | `crates/publish/src/deadline.rs` | 错误响应体读取时限 = min(5 s, deadline − 250 ms) |
+| `content_already_there_is_reported_only_after_the_guard` | `crates/publish/tests/github_write_guard_tests.rs` | 单报告幂等命中：先问 guard 再报告回执 |
+| `unreadable_refusal_body_keeps_the_status`、`unreadable_success_body_stays_ambiguous` | `crates/publish/tests/github_write_once_tests.rs` | R6：409 / 429 响应体中断 → 明确拒绝 / 限流（`retry-after` 期限保留）、不核对；2xx 响应体中断 → 歧义，先核对 HEAD |
+| `store_local_refuses_a_path_another_category_stored_on_another_date` | `crates/runtime/tests/publish_store_local_tests.rs` | B2：`{MM}/{DD}`（ai，01-02）与 `{DD}/{MM}`（math，02-01）→ 第二个不写文件、`failed`、`local_path_conflict`，消息与事件点名两个分类 |
+| `store_local_lets_a_category_replace_its_own_file` | 同上 | B2 只拦其它分类：同一分类在两个日期写同一路径照常覆盖 |
+| `local_store_commit_checks_other_categories_then_advances_and_promotes`、`pending_renames_are_listed_until_cleared_and_marked_superseded` | `crates/storage/tests/publish_terminal_advance_tests.rs` | R8 D2：本地提交的持有者为其它分类、任何状态、id 最小者、按存储的拼写比较，被持有 / 租约已失 / 文章已不 ready → 什么都不写；提交写下路径与待改名并晋升文章；待改名按提交时刻列出、被更晚的同路径提交标为 superseded、清除后不再列出（PG：`pg_local_store_commit_checks_other_categories_then_advances`） |
+| `every_write_pool_connection_is_wal_with_synchronous_full` | `crates/storage/tests/sqlite_write_pool_tests.rs` | R8 P7：写池的每条连接 WAL + `synchronous = FULL`（PG：`pg_authorisation_and_local_commit_wait_for_a_durable_commit`，连接默认 `off` 时授权与本地提交仍以 `on` 执行） |
+| `legacy_records_page_by_id_and_count_the_rest` | `crates/storage/tests/publish_freeze_tests.rs` | R8 P10：旧行按 id 分页、计数之后的行 |
+| `pg_unsettled_write_holds_its_destination_against_the_same_category`、`pg_authorisation_time_is_the_first_of_the_current_set` | `crates/storage/tests/publish_record_pg_tests.rs` | R8 P1：未决写入对同分类也占用，同分类已发布不占用（SQLite：`sqlite_authorize_is_held_by_another_categorys_destination` 的同分类行）；R8 D1：第二次授权保留首次授权时刻（SQLite：`sqlite_authorize_checks_ownership_then_appends_deduplicated_capped_candidates`） |
 | `refused_guard_sends_no_contents_put`、`confirmed_guard_lets_the_contents_put_through`、`refused_guard_sends_no_ref_patch`、`rebuild_after_a_non_fast_forward_asks_the_guard_again` | `crates/publish/tests/github_write_guard_tests.rs` | `WriteGuard` 的位置：单报告在内容读取之后、PUT 之前；批量在建好 commit 之后、PATCH 之前；422 重建再问一次，拒绝即不发 |
-| `sqlite_deferred_retry_records_keeps_and_clears_the_unverified_write` | `crates/storage/tests/publish_stage_recovery_tests.rs` | `Record` 写入、`Keep` 保留、两类 claim 投影带回、`Record(None)` / 计预算释放 / 阶段推进清空（PG 同名 `pg_…`，`publish_record_pg_tests.rs`） |
 | `git_blob_sha_matches_git_hash_object` | `crates/publish/src/github.rs` | blob sha 与 `git hash-object` 一致（含中文） |
 | `auth_failure_maps_to_github_auth_failed` | 同上 | 401 映射 |
 | `chinese_path_leaves_the_client_percent_encoded_on_get_and_put` | `crates/publish/tests/github_contents_path_tests.rs` | 中文路径请求行按段编码（原始字节） |

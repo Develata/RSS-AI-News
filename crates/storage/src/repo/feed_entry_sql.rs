@@ -319,10 +319,16 @@ WHERE state = 'pending_fetch'
        OR COALESCE(julianday(lease_expires_at) < julianday($3), lease_expires_at < $3))
 "#;
 
+/// `backfill --target extract` window statements (this one and the reset /
+/// recover / discovered-count ones below) take an optional category
+/// (DR-S7b): `NULL` = every category, else entries whose source belongs to
+/// it (`feed_entries.source_id → feed_sources.category_key`).
 pub(super) const COUNT_FEED_ENTRIES_IN_WINDOW_SQL: &str = r#"
 SELECT COUNT(*) FROM feed_entries
 WHERE ($1 IS NULL OR created_at >= $1)
   AND ($2 IS NULL OR created_at < $2)
+  AND ($3::TEXT IS NULL
+       OR source_id IN (SELECT fs.id FROM feed_sources fs WHERE fs.category_key = $3))
 "#;
 
 // 重置目标必须是 'pending_fetch'：extract 的 claim 只认 'pending_fetch'
@@ -342,6 +348,8 @@ SET state = 'pending_fetch',
 WHERE state = 'failed'
   AND ($1 IS NULL OR created_at >= $1)
   AND ($2 IS NULL OR created_at < $2)
+  AND ($4::TEXT IS NULL
+       OR source_id IN (SELECT fs.id FROM feed_sources fs WHERE fs.category_key = $4))
 "#;
 
 // SQLite stores `created_at` as TEXT: rows get `CURRENT_TIMESTAMP`
@@ -353,6 +361,8 @@ pub(super) const COUNT_FEED_ENTRIES_IN_WINDOW_SQLITE_SQL: &str = r#"
 SELECT COUNT(*) FROM feed_entries
 WHERE ($1 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') >= $1)
   AND ($2 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') < $2)
+  AND ($3 IS NULL
+       OR source_id IN (SELECT fs.id FROM feed_sources fs WHERE fs.category_key = $3))
 "#;
 
 pub(super) const RESET_FAILED_IN_WINDOW_SQLITE_SQL: &str = r#"
@@ -368,6 +378,98 @@ SET state = 'pending_fetch',
 WHERE state = 'failed'
   AND ($1 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') >= $1)
   AND ($2 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') < $2)
+  AND ($4 IS NULL
+       OR source_id IN (SELECT fs.id FROM feed_sources fs WHERE fs.category_key = $4))
+"#;
+
+// DR-S4: `reset_failed_in_window` up to v0.5.2 reset `failed` rows to
+// 'discovered', which nothing consumes, so a database that ran
+// `backfill --target extract` on those releases still holds such rows. The
+// same backfill moves them to 'pending_fetch' when asked to
+// (`--include-legacy-discovered`, `ResetFailedFilter::include_legacy_discovered`),
+// and only rows the extract claim may safely take: no article (`article_id`, or an article
+// originating in the row), no lease, the canonical row of its link
+// (`link_dedup_shadow = FALSE`), and no other row of the same link already
+// holding an article, by `article_id` or as an article's origin (DR-S4b:
+// v0.10.4 inserted the article before pointing its entry at it, so a crash
+// could leave only `articles.origin_feed_entry_id`). Every other
+// 'discovered' row is left as it is and counted
+// (`COUNT_DISCOVERED_IN_WINDOW_*`).
+pub(super) const RECOVER_DISCOVERED_IN_WINDOW_SQL: &str = r#"
+UPDATE feed_entries
+SET state = 'pending_fetch',
+    attempt_count = 0,
+    last_error = NULL,
+    last_error_kind = NULL,
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    next_attempt_at = NULL,
+    updated_at = $3
+WHERE state = 'discovered'
+  AND article_id IS NULL
+  AND lease_owner IS NULL
+  AND link_dedup_shadow = FALSE
+  AND NOT EXISTS (SELECT 1 FROM articles a WHERE a.origin_feed_entry_id = feed_entries.id)
+  AND NOT EXISTS (
+      SELECT 1 FROM feed_entries other
+      WHERE other.link_hash = feed_entries.link_hash
+        AND other.id <> feed_entries.id
+        AND (other.article_id IS NOT NULL
+             OR EXISTS (SELECT 1 FROM articles sa WHERE sa.origin_feed_entry_id = other.id))
+  )
+  AND ($1 IS NULL OR created_at >= $1)
+  AND ($2 IS NULL OR created_at < $2)
+  AND ($4::TEXT IS NULL
+       OR source_id IN (SELECT fs.id FROM feed_sources fs WHERE fs.category_key = $4))
+"#;
+
+/// SQLite window variant of [`RECOVER_DISCOVERED_IN_WINDOW_SQL`] (TEXT
+/// `created_at`, as [`RESET_FAILED_IN_WINDOW_SQLITE_SQL`]).
+pub(super) const RECOVER_DISCOVERED_IN_WINDOW_SQLITE_SQL: &str = r#"
+UPDATE feed_entries
+SET state = 'pending_fetch',
+    attempt_count = 0,
+    last_error = NULL,
+    last_error_kind = NULL,
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    next_attempt_at = NULL,
+    updated_at = $3
+WHERE state = 'discovered'
+  AND article_id IS NULL
+  AND lease_owner IS NULL
+  AND link_dedup_shadow = FALSE
+  AND NOT EXISTS (SELECT 1 FROM articles a WHERE a.origin_feed_entry_id = feed_entries.id)
+  AND NOT EXISTS (
+      SELECT 1 FROM feed_entries other
+      WHERE other.link_hash = feed_entries.link_hash
+        AND other.id <> feed_entries.id
+        AND (other.article_id IS NOT NULL
+             OR EXISTS (SELECT 1 FROM articles sa WHERE sa.origin_feed_entry_id = other.id))
+  )
+  AND ($1 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') >= $1)
+  AND ($2 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') < $2)
+  AND ($4 IS NULL
+       OR source_id IN (SELECT fs.id FROM feed_sources fs WHERE fs.category_key = $4))
+"#;
+
+/// 'discovered' rows left in the window (after the recovery: the guarded-out ones).
+pub(super) const COUNT_DISCOVERED_IN_WINDOW_SQL: &str = r#"
+SELECT COUNT(*) FROM feed_entries
+WHERE state = 'discovered'
+  AND ($1 IS NULL OR created_at >= $1)
+  AND ($2 IS NULL OR created_at < $2)
+  AND ($3::TEXT IS NULL
+       OR source_id IN (SELECT fs.id FROM feed_sources fs WHERE fs.category_key = $3))
+"#;
+
+pub(super) const COUNT_DISCOVERED_IN_WINDOW_SQLITE_SQL: &str = r#"
+SELECT COUNT(*) FROM feed_entries
+WHERE state = 'discovered'
+  AND ($1 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') >= $1)
+  AND ($2 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') < $2)
+  AND ($3 IS NULL
+       OR source_id IN (SELECT fs.id FROM feed_sources fs WHERE fs.category_key = $3))
 "#;
 
 pub(super) const LIST_FOR_LINK_HASH_REINDEX_SQL: &str = r#"

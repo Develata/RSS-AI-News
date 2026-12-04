@@ -29,6 +29,11 @@ docker run -d --name rss-pg \
 
 生产建议：托管 PG（RDS / Cloud SQL / Supabase 等）+ TLS + 备份策略。
 
+库必须是 **UTF-8 编码**（官方 `postgres:16` 镜像默认建出的库就是；自己建库时写 `CREATE DATABASE … ENCODING 'UTF8'`，需要时配
+`TEMPLATE template0`）。核对：`SELECT pg_encoding_to_char(encoding) FROM pg_database WHERE datname = current_database();` 显示
+`UTF8`。迁移 0001 里有 EUC_JP 这类编码存不下的字符，在这样的库上第一次迁移就失败（PostgreSQL 16 实测：`character with byte
+sequence 0xe8 0xaf 0x91 in encoding "UTF8" has no equivalent in encoding "EUC_JP"`，DR-R21-2）。
+
 ### 2. 设置 env
 
 ```env
@@ -69,7 +74,7 @@ cargo run -- migrate run
 docker run --rm --env-file .env \
   -v "$(pwd)/configs:/app/configs:ro" \
   -v "$(pwd)/data:/app/data" \
-  ghcr.io/develata/rss-ai-news:0.10.4 \
+  ghcr.io/develata/rss-ai-news:0.11.0 \
   --config-dir /app/configs migrate run
 ```
 

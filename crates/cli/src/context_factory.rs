@@ -14,27 +14,50 @@ use rss_ai_news_runtime::{
 };
 use rss_ai_news_storage::{
     ArticleAiResultRepo, ArticleRepo, ConfigRotation, DecisionExecution, DecisionResultRepo,
-    FeedEntryRepo, FeedSourceRepo, PublishItemRepo, PublishRecordRepo, RawArtifactRepo,
-    ReindexJobRepo, RuleVersionRepo, RuleVersionRepository, RunEventRepo, StoragePool,
-    applied_migration_versions, ensure_migration_state_exact, pending_migration_versions,
-    run_migrations,
+    FeedEntryRepo, FeedSourceRepo, MigrationHistory, PublishItemRepo, PublishRecordRepo,
+    RawArtifactRepo, ReindexJobRepo, RuleVersionRepo, RuleVersionRepository, RunEventRepo,
+    StorageError, StoragePool, ensure_migration_state_exact, migration_history, run_migrations,
 };
 use std::{sync::Arc, time::Duration};
 use time::OffsetDateTime;
 
 /// Only write commands migrate and rotate the active configuration.
+///
+/// Pending migrations are applied through `commands::migrate::migrate_for_write`:
+/// refused, schema untouched, while a reindex job is `pending` / `running`
+/// (DR-S3), exactly as an explicit `migrate run` refuses.
 pub async fn open_write_storage(loaded: &LoadedConfig) -> Result<StoragePool, CliError> {
+    let pool = build_write_pool(loaded).await?;
+    crate::commands::migrate::migrate_for_write(&pool).await?;
+    ensure_active_config_version(&pool, &loaded.config_sha256).await?;
+    Ok(pool)
+}
+
+/// `reindex --abort` (DR-S3). Aborting the job is the remedy the write gate
+/// of [`open_write_storage`] names, so this opener is not gated: with
+/// migrations pending it applies none and does not rotate the config — the
+/// abort changes one `reindex_jobs` row (table present since 0002) on the
+/// schema as it is, and the next write command migrates. With nothing
+/// pending it is [`open_write_storage`] (drift is still rejected).
+pub async fn open_reindex_abort_storage(loaded: &LoadedConfig) -> Result<StoragePool, CliError> {
+    let pool = build_write_pool(loaded).await?;
+    if crate::commands::migrate::has_pending_migrations(&pool).await? {
+        return Ok(pool);
+    }
+    run_migrations(&pool).await?;
+    ensure_active_config_version(&pool, &loaded.config_sha256).await?;
+    Ok(pool)
+}
+
+async fn build_write_pool(loaded: &LoadedConfig) -> Result<StoragePool, CliError> {
     let app = &loaded.app;
     let url = resolve_storage_url(loaded)?;
-    let pool = StoragePool::build(
+    Ok(StoragePool::build(
         &url,
         app.database.max_connections,
         u32::try_from(app.database.busy_timeout_ms).unwrap_or(u32::MAX),
     )
-    .await?;
-    run_migrations(&pool).await?;
-    ensure_active_config_version(&pool, &loaded.config_sha256).await?;
-    Ok(pool)
+    .await?)
 }
 
 pub async fn open_read_storage(loaded: &LoadedConfig) -> Result<StoragePool, CliError> {
@@ -284,18 +307,17 @@ pub async fn build_recent_entries_flow(
         .await
         .map_err(CliError::Storage)?;
 
-    let applied = applied_migration_versions(&pool)
-        .await
-        .map_err(CliError::Storage)?;
-    let pending = pending_migration_versions(&pool, &applied);
-    if !pending.is_empty() {
-        return Err(CliError::RecentEntriesMigrationPending { pending });
-    }
-    ensure_migration_state_exact(&pool).await.map_err(|error| {
-        CliError::RecentEntriesMigrationDrift {
-            detail: error.to_string(),
+    // DR-R8-1: drift is decided before pending, as in `migrate check`.
+    match migration_history(&pool).await {
+        Ok(MigrationHistory::Current { .. }) => {}
+        Ok(MigrationHistory::Pending { pending, .. }) => {
+            return Err(CliError::RecentEntriesMigrationPending { pending });
         }
-    })?;
+        Err(StorageError::Migration(detail)) => {
+            return Err(CliError::RecentEntriesMigrationDrift { detail });
+        }
+        Err(other) => return Err(CliError::Storage(other)),
+    }
 
     Ok(RecentEntriesFlow::new(
         Arc::new(FeedSourceRepo::new_with_storage(pool.clone())),

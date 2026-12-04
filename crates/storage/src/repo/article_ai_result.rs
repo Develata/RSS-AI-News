@@ -77,6 +77,30 @@ pub enum AiCompleteArticleAdvance {
     NoChange,
 }
 
+/// DR-S6b: scope and threshold of [`ArticleAiResultRepository::repair_publish_skipped`].
+#[derive(Debug, Clone)]
+pub struct RepairPublishSkippedRequest {
+    /// Articles of this category (by their origin entry's source).
+    pub category_key: String,
+    /// `articles.created_at` window, `[date_from, date_to)`.
+    pub date_from: Option<OffsetDateTime>,
+    pub date_to: Option<OffsetDateTime>,
+    /// The category's effective `min_importance_score`.
+    pub min_importance_score: i32,
+    pub now: OffsetDateTime,
+}
+
+/// DR-S6b: what the repair found and changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepairPublishSkippedOutcome {
+    /// `publish_skipped` articles in scope before the repair.
+    pub examined: u32,
+    /// Moved to `ready_for_publish` (best kept score >= threshold).
+    pub to_ready_for_publish: u32,
+    /// Moved to `ai_done` (a kept result below the threshold).
+    pub to_ai_done: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct ReleaseSuccessOutcome {
     pub released: bool,
@@ -200,6 +224,15 @@ pub trait ArticleAiResultRepository: Send + Sync {
         min_importance_score: i32,
         now: OffsetDateTime,
     ) -> Result<ReleaseSuccessOutcome, StorageError>;
+
+    /// DR-S6b one-time repair: re-derive historical `publish_skipped`
+    /// articles that already have a `succeeded` kept result, in one
+    /// transaction. Only `publish_skipped` rows in scope change; see
+    /// `REPAIR_PUBLISH_SKIPPED_*` for the rule.
+    async fn repair_publish_skipped(
+        &self,
+        request: &RepairPublishSkippedRequest,
+    ) -> Result<RepairPublishSkippedOutcome, StorageError>;
 }
 
 /// C9 publish window of one selection: an article is fresh when

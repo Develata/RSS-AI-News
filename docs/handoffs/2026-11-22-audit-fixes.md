@@ -207,3 +207,177 @@ Develata 批准的"数据库持久检查"实现）。第二轮（`cb5f562..4e4fb
   `destination_changed`、`gate_remote_write`、`mark_after`、`LeaseGuard`）；`crates/storage/src/repo/publish_record_impl.rs`
   （`record_remote_write`）；`crates/publish/src/github.rs`（`publish_with` / `publish_many_with` 中的 guard 位置）。
 - 写前闸顺序（单条与批量相同）：恢复比对 → R5-4 → [R5-5 + R5-3 同一事务] → R5-9 复核 → 发送；批量中闸口在逐条处理之后。
+
+## 2026-12-04 追加：R6–R24 —— v0.11.0 发布门槛（第 1–20 轮独立评审）与修复
+
+- 作者 / Agent：Claude Code（协调者；实现者 A 负责代码与 ADR，实现者 B 负责运维手册与证明）+ Codex（每轮一份代码审查与一份发布
+  dry run；只有第 20 轮的记录写明模型与 effort：`gpt-6.2-astra`，max）
+- 分支：`fix/v0.11-blockers`（基于 `origin/main` `7da74bb`，即 PR #12 合并后）；运维手册在 `fix/v0.11-ops-and-pipeline` 上写，
+  合并回来（ops → blockers 的合并提交：`2dbb476`、`17e09e2`、`8415f09`、`8d09ff0`、`1486763`、`e39db3c`）
+- 相关 commit：`7da74bb..HEAD`；实现者 A 的提交以 `[Rk-n]` 标注，实现者 B 的以 `[DR-Rk-n]` 标注；协调者的记录提交不带标注
+  （例如 `bf8d070`、`aa0a576`）。发版准备：`a14101f`（`chore(release): prepare v0.11.0`）
+- 相关 tag / release：`v0.11.0` 已准备（`docs/reports/releases/v0.11.0.md`），未打 tag、未推送
+- 状态：第 20 轮两份评审都是 PASS（固定提交 `e88a152`）；Develata 于 2026-12-04 签认 ADR 0012 §3 的全部残留（D3）
+
+规格与评审报告在仓库之外的评审目录（`RSS-AI-News.worktrees/reviews/`：`r6-design.md`、`r7-spec.md`…`r24-spec.md`、
+`r12-triage.md`、`r13-triage.md`、`2026-*-review.md`、`2026-*-v0.11.0-dryrunN.md`、`d3-signoff-2026-12-04.md`）。下面的 SHA、结论与
+数字都取自这些文件或 `git log`。
+
+### 工作摘要
+
+R5 之后（PR #12，`7da74bb`），v0.11.0 的发布门槛是"每轮一份独立代码审查 + 一份发布 dry run，都不判 BLOCKER"。实现轮次 Rk 回应第
+k−5 轮评审的发现（R6 回应第 1 轮，R24 回应第 19 轮）。从 R8 起（D3），评审只拿"本版本引入或承诺修复而未修复"的问题阻断，既有问题
+写进 ADR 0012 §3 的残留清单，由 Develata 签认。第 1–19 轮每轮至少一份 BLOCKER；第 20 轮（`e88a152`）两份都是 PASS。
+
+主线：
+- R6–R11：发布记录的候选集合与迁移 0011、v0.10.4 遗留行的隔离与 `publish-audit`、本地报告先提交后改名、`publish-maintenance`、
+  升级 / 回滚清单与回滚脚本。
+- R12–R19：本地报告替换的权限与 ACL（Linux 上经临时文件的一个描述符完成）、支持的威胁模型（L2 / M1 / P1）、NFS 不受支持、
+  二进制核对临时文件的 blob id。
+- R20–R24：运维不再手打安全查询里的值（T1）、报告路径禁止控制字符（T2）、只按记录 id 的 CLI 入口（W1）、`database-identity`
+  （X1）、宿主路径操作进服务容器（X2）、数据库部署条件 6（DB1）。
+
+### 轮次对照
+
+| 评审轮 | 固定提交 | 代码审查 | dry run | 回应的实现轮 |
+|---:|---|---|---|---|
+| 1 | `7da74bb`（代码审查为 R5-10 `2f36cc9`） | BLOCKER | BLOCKER | R6 |
+| 2 | `2dbb476` | BLOCKER（"未达到发布门槛"） | BLOCKER | R7 |
+| 3 | `80b53ef` | BLOCKER（10 项） | BLOCKER（5 项） | R8 |
+| 4 | `ba2850a` | BLOCKER | BLOCKER | R9 |
+| 5 | `e32581d` | BLOCKER | BLOCKER | R10 |
+| 6 | `fadc52f` | BLOCKER | BLOCKER | R11 |
+| 7 | `845b331` | BLOCKER | BLOCKER | R12 |
+| 8 | `489cf90` | BLOCKER（3 项） | BLOCKER（4 项） | R13 |
+| 9 | `9e5ccbc` | BLOCKER（5 项） | BLOCKER（1 项） | R14 |
+| 10 | `b94d676` | BLOCKER（4 项） | BLOCKER（5 项） | R15 |
+| 11 | `8666289` | BLOCKER | BLOCKER | R16 |
+| 12 | `b6b554b` | BLOCKER | BLOCKER | R17 |
+| 13 | `f821e64` | **PASS** | BLOCKER（3 项） | R18 |
+| 14 | `562bb09` | BLOCKER（2 项） | BLOCKER（3 项） | R19 |
+| 15 | `1dcae76` | BLOCKER（1 项） | BLOCKER（2 项） | R20 |
+| 16 | `11b706a` | BLOCKER（3 项） | BLOCKER（4 项） | R21 |
+| 17 | `dddfd1f` | BLOCKER（4 项） | BLOCKER（5 项） | R22 |
+| 18 | `be64f3a` | BLOCKER（3 项） | BLOCKER（4 项） | R23 |
+| 19 | `9c379aa` | **PASS** | BLOCKER（1 项） | R24 |
+| 20 | `e88a152` | **PASS** | **PASS** | —（发版） |
+
+模型与 effort：第 8–13 轮的规格规定"Codex，max"；第 20 轮记作 Codex `gpt-6.2-astra`、max（`d3-signoff-2026-12-04.md`）；其余各轮的
+报告与规格都没有写，不推测。第 11 轮的代码审查第一次运行被模型服务的分类器拒绝，改写提示后重跑（`r16-spec.md`）。
+
+### 关键变更与决定（按轮次分段）
+
+决定都是 Develata 的，日期为规格所记。编号沿用各轮规格（R7 规格里的 L1–L4 是任务名，不是决定；决定 L1–L2 在 R15）。
+
+**R6–R8（2026-11-24 至 11-25）**
+- R6（`f6ba412`..`6f5f3cd`）：候选集合 C（`unverified_write_blob_shas`，至多 8 个）与迁移 0011；发送授权一个事务完成；超时只在
+  `guard.sent` 时核对；B1 settle 先于选稿；B2 跨分类拒绝同一 `local_path`（`local_path_conflict`）。决定（2026-11-24）：改为持久候选
+  集合、新增 0011、缺失就释放文章；A6"全部同意"（B2 终态拒绝与三个新 kind）。
+- R7（`af7956c`..`80b53ef`）：迁移 0011 就地修订，隔离 v0.10.4 所有可能进入过远端阶段而无回执的行（旧行）；旧行从不自动判定，报
+  `operator_required`；新命令 `publish-audit`；failed-unknown 在 freeze 复查与发送前归属检查里都算持有者。决定（2026-11-25）：v0.10.4
+  遗留行改为"隔离 + 运维确认"。
+- R8（`ed217bf`..`ba2850a`；B 到 `fa59938`）：未决写入对同一分类也占用目的地；settle 读至多 10 个历史提交；`publish-audit --found --target --commit`；
+  授权时 SQLite `synchronous = FULL`；本地写入顺序"预留 → 临时文件 → 事务 → 改名"；`migrate check` 先校验历史；backfill flag 校验；
+  回滚清单（恢复前导出、新空库、恢复后标记已发布）。决定（2026-11-25）：D1 缺失只由运维判定，settle 只认找到；D2 本地顺序"临时文件 →
+  一个事务 → 改名"；D3 评审只拿本版本引入或承诺修复而未修复的问题阻断，既有问题进 ADR 残留、由 Develata 签认；D4 签认 P1、P5 的
+  `--target` / `--commit`、P4 只读、O3；D5 回滚的两项保守扩展；D6 签认 D2 的实现差异（下一次运行由 maintenance 把临时文件改名就位，
+  不从快照重渲染）。
+
+**R9–R11（2026-11-25 至 11-26）**
+- R9（`649490c`..`c03df6a`；B 到 `e32581d`）：`--absent` / `--found` 按行版本捕获；拒绝不规范的 `--path`；一次 Trees 核对（mode 与
+  blob 属于 C）；提交前 fsync 目录；`publish` / `publish-all` 开头跑待改名 maintenance；superseded 按提交顺序；一次至多 500 条；
+  提交前保持 0600；回滚标记脚本用 v0.10.4 的 active render 键。迁移 0001–0011 自此固定为与 `ba2850a` 逐字节相同。决定
+  （2026-11-25）：E1 回滚范围（B10 列为残留）、E2 `--found --commit <H>`、E3 D1 的措辞、E4 第 5 轮为收尾审查。
+- R10（`506a6f5`..`4aea209`；B 到 `fadc52f`）：SQLite 毫秒并列的提交时刻改为串行；P 处的 FIFO / 特殊文件；新命令
+  `publish-maintenance`（仍有待改名记录即 exit 1）；候选状态初始为 `unknown`。决定（2026-11-26）：F1 未发布构建迁移过的数据库不受
+  支持、F2 回滚的文件处置移进二进制（`publish-maintenance`，导出失败关闭）、F3 第 6 轮为收尾审查、F4 三项部分修复；之后 G1、G2
+  （回滚第 3 步对 `report_missing` 保留手工出口）。
+- R11（`be09161`..`c89750a`；B 到 `845b331`）：改名前比较规范化的父目录与暂存目录；Windows 只读句柄不 `sync_all`；最终盘点列出所有
+  `local_pending_rename`；`rebuild-report --output` 原子写入、拒绝非普通文件。决定（2026-11-26）：H1 范围、H2 第 7 轮为收尾审查。
+  同日 #15（`reasoning_effort`）经 `5b207c8` 合入 main 并进入本分支。
+
+**R12–R15（2026-11-26 至 11-28）**
+- R12（`fa4d4ea`..`6a39f50`；B 到 `489cf90`）：Linux 上替换时复制 P 的 POSIX 访问 ACL，失败关闭；`local_stored_at` 为 NULL 的行不算
+  到期。决定（2026-11-26）：I1 复制 ACL、I2 不改指链接、I3 范围、I4 第 8 轮为收尾审查（Codex，max）；DR-R12-4：升级起点只支持 v0.10.4。
+- R13（`d11dc5d`..`aab4517`；B 到 `9e5ccbc`）：`commit_temp` 的 ACL 顺序（属主、属组都与临时文件相同才复制，否则拒绝；P 没有 ACL 时
+  移除继承的 ACL）。决定（2026-11-27）：J1（ACL 只对同 uid / gid 的普通文件复制）、J2（R11-1 的不一致与解析不出的暂存目录在回滚时
+  停下，撤回 I2 的扩大）、J3 第 9 轮为收尾审查。
+- R14（`50e55db`..`b94d676`；B 到 `c94b3db`）：ACL 步骤在一个描述符上按固定顺序完成（`O_NOFOLLOW` 打开、fstat、先 `fchmod 0600`、`fsetxattr` 最后）。
+  没有新决定（K-a..K-e 是 J1 的实现缺陷）。
+- R15（`117620c`..`905ecef`；B 到 `8666289`）：拒绝 `nlink ≠ 1` 的临时文件；按临时文件 `flock` 并复核 (dev, ino)；ACL 读两次；所有平台
+  拒绝 P 处的末级符号链接；先收紧临时文件。决定（2026-11-27）：L1 修四项、umask 列为残留；L2 第 11 轮为收尾审查，写明支持的威胁模型。
+
+**R16–R19（2026-11-28 至 12-01）**
+- R16（`87a5210`..`187c71e`；B 到 `b6b554b`）：临时文件以读写打开、`EACCES` 回退只读（后被 P1 撤回）；确定性的锁测试。决定
+  （2026-11-28）：M1（发布期间只有服务帐号写输出树）、M2、M3（支持带服务端锁的 NFS，后被 P1 取代）、M4 第 12 轮为收尾审查。
+- R17（`d684319`..`940a5e7`；B 到 `f821e64`）：撤回读写打开，临时文件只读打开；NFS 上以 `EBADF` 失败关闭。决定（2026-11-29）：P1 输出
+  树必须在本地文件系统上（取代 M3）、P2 运维的手工改动限于 runbook 指示的、P3 第 12 轮的非阻断项一并修。
+- R18（`88c5717`..`126b0e6`；B 到 `562bb09`）：提交前经描述符核对临时文件的 blob id，不符即拒绝。决定（2026-11-30）：S1 从 NFS 移到本地
+  只给要求与交接、不给命令；S2 二进制核对 blob id；S3 条件文字加一句（留下不受支持状态的 runbook 步骤按它对本地树的影响来审）。
+- R19（`b287492`..`bd28742`；B 到 `1dcae76`）：流式计算 blob id；手册改用交互式 `psql` 会话、S1 清单覆盖整棵树。没有新决定。
+
+**R20–R24（2026-12-01 至 12-04）**
+- R20（`5f64d73`..`fefe23b`；B 到 `11b706a`）：路径模板、分类键、输出根拒绝控制字符；ID 键控的占用、同日、G2 查询。决定（2026-12-01）：
+  T1 安全查询不用运维手打的值，T2 报告路径不含控制字符。
+- R21（`137b096`..`87ac996`；B 到 `7c45af6`，协调者 `dddfd1f`）：`publish --from-record <ID>`、`rebuild-report --publish-id <ID>
+  --to-registered-path`，提示只含记录 id。决定（2026-12-02）：W1 分类键、日期与路径从不从显示复制进命令。
+- R22（`42de82e`..`0ea6a59`；B 到 `99294d2`）：`--from-record` 的冲突检查移到建日志文件之前；新命令 `database-identity`；手册删去
+  Perl 探针与宿主 URL 推导，宿主路径操作改在服务容器里做。决定（2026-12-03）：X1 二进制报告它打开的库，X2 宿主路径操作进服务
+  容器、ACL 的查看与修改停下交接，X3 不阻断的发现只做删除或一行修正，其余进残留与发布说明。
+- R23（`240fe9b`..`af652d3`；B 到 `383a7c4`）：`database-identity` 拒绝有不止一个名字的 SQLite 文件；ADR §3 加条件 6；手册恢复 URL
+  查询串含 `+` 即停与回滚的 `/app/data/rss-ai-news.db` 路径核对。决定（2026-12-03）：DB1 数据库部署条件（条件 6）、DB2 恢复 R22 删掉的
+  两条守卫（部分进二进制）、DB3 接受 WAL 旁路文件（措辞为"不新建库文件"；2026-12-04 删去"属服务用户"一句，R24 / AE1）。
+- R24（协调者 `5da6e0c`、`e88a152`，没有 `[R24-n]` 提交）：第 19 轮的发现按 X3 只做删除或一行修正（AE1–AE6）；AE9（verify-r20 里
+  一次 `SnapshotEmpty` 的测试失败）分析为 SQLite 上 freeze 按文本比较时间，列为残留。没有新决定。
+- 评审之后：`bf8d070`（条件 6 指向回滚的挂载要求；freeze 文本比较的残留）、`aa0a576`（D3 签认，第 20 轮未改项列入残留）。
+
+### 验证与验收
+
+各轮规格引用的协调者核验（同一 SHA 上的数字照录；未列出的轮次规格里没有数字）：
+- `fadc52f`：`cargo test --workspace --locked --no-fail-fast` 158 个测试二进制，1651 passed / 0 failed / 139 ignored。
+- `845b331`：workspace 全量 exit 0；lane 中只在 macOS 上出现已知的 `octocrab build: Other`（2 个）。
+- `b94d676`、`1dcae76`：fmt、clippy、rustdoc、PG、docker lane 都 exit 0；macOS workspace 85 个失败，全部 `octocrab build: Other`。
+- `11b706a`：同上，workspace 在 3600 s 上限处 exit 124。
+- `dddfd1f`：全部 lane exit 0；macOS workspace 1694 passed / 0 failed（冷构建，`octocrab` 失败消失）。
+- `be64f3a`：全部 lane exit 0；macOS workspace 1705 passed / 0 failed；storage `--ignored` 135 passed。
+- `9c379aa`：除 macOS workspace（1705 passed / 1 failed，`freeze_with_ai_off_passthrough_promotes_persisted_articles_in_same_tx` 一次
+  `SnapshotEmpty`，见 AE9 与 ADR 残留"SQLite 上 freeze 按文本比较来源时间与窗口边界"）外全部 exit 0。
+- `e88a152`（verify-r21）：迁移差异 0、swallowed-error 0、fmt / clippy / rustdoc 0、workspace 0（1706 passed / 0 failed / 142 ignored）、
+  main / PG / docker lane 0、storage PG 0。
+- 实现者 A 的测试、变异检查与 Linux 容器运行，以及实现者 B 的手册证明，按轮记在 ADR 0012 的 R6–R23 段落里，这里不重抄。
+- 发版准备（`a14101f`）：`cargo test -p rss-ai-news-acceptance --locked repository_` 通过；`sh .github/scripts/release-github.sh notes
+  0.11.0 docs/reports/releases/v0.11.0.md` exit 0；发布说明的标记段由脚本核对包含条件 6、`database-identity`、`--from-record`、
+  `--to-registered-path`、`reasoning_effort`、NFS 与 §3 的全部 60 条残留；`rss-ai-news --version` 为 `0.11.0`。带
+  `--expected-version 0.11.0` 的完整验收尚未在最终 SHA 上运行。
+
+### 风险与后续事项
+
+- **残留**：ADR 0012 §3"残留"一节共 60 条，Develata 已于 2026-12-04 全部签认（D3）；发布说明逐条列出。
+- **第 20 轮未改项（发布后补丁）**，取自 `d3-signoff-2026-12-04.md` §二，Develata 决定按已评审的手册发布、发布后单独修：
+  1. 上一次回滚留下的 `data-upgraded/` 还在时，第 6 步 `mv data data-upgraded` 把当前库目录移成 `data-upgraded/data/`，手册说
+     升级后的库留在 `data-upgraded`，会让人看错那一代（`data-upgraded/data` 已存在时 `mv` 报错、`&&` 停下）。
+  2. 宿主上的 `data` 本身是挂载点时，第 6 步第一条 `mv` 报 `EBUSY`（`&&` 跳过第二条，什么都没移动）。
+  3. `COMPOSE_STATUS_STDOUT=1` 时 Compose 的进度进 stdout，身份核对打印 `STOP`（误停，不会误放行）。
+  4. T:1017–1019 的 `migrate check` 说明：有 sidecar 时旧版 `migrate check` 不一定 exit 0（只是诊断说明，第 5 步的写事务仍把关）。
+  5. T:229"显示一行 URL"没说只数 stdout（Compose 进度在 stderr；偏保守，可能多一次交接）。
+  6. 测试 `a_hard_linked_database_is_refused_until_it_has_one_name` 读环境里的 `DATABASE_URL`，本地设了该变量时单独跑会失败（CI 跑
+     CLI 测试的 job 不设这个变量）。
+- **D2 的差异**：Develata 已于 2026-11-25 批准（`r8-spec.md` 的 D6：下一次运行由 maintenance 把临时文件改名就位，不从快照重渲染）；
+  ADR 0012 第 819 行原先仍写"待 Develata 签认"，发版准备时改为"Develata 2026-11-25 批准，D6"。
+- **发版准备里改的其余版本引用**：照 v0.10.4 的 `f3855ee`，`docs/operations/docker-and-scheduler.md:52`（"当前 `0.11.0`"）、
+  `docs/operations/acceptance-matrix.md` 的四条示例命令（`--expected-version 0.11.0`）与 `docs/operations/ci-and-release.md` 的 release
+  表（加 v0.11.0 一行）也改了；这些只是版本引用，运维步骤没有动。
+
+### 给下一位 Agent 的备注
+
+- 入口：ADR 0012 §3（R6–R24 各段、"支持的威胁模型"含条件 6、"残留"）；运维：`docs/operations/troubleshooting.md` 的升级 / 回滚清单、
+  `docs/operations/cli-reference.md`（`publish-audit`、`publish-maintenance`、`publish --from-record`、`rebuild-report
+  --to-registered-path`、`database-identity`）、`docs/operations/rollback/`；代码：`crates/publish/src/local.rs`（`commit_temp` /
+  `prepare_temp_blocking`）、`crates/runtime/src/flows/publish/`（settle、store_local、remote）、`crates/cli/src/commands/
+  database_identity.rs`。
+- 发布剩下的步骤：协调者在要推送的 SHA 上跑带 `--expected-version 0.11.0` 的完整验证，并核对它与 `e88a152` 相比 `docs/operations`
+  只差版本引用、`migrations` 不变、`crates` 只差版本号；推送分支、开 PR；合并与打 tag 前再问 Develata；tag 之后另起提交回填
+  `docs/reports/releases/v0.11.0.md` 的发布证据（与 v0.10.4 的 `6c26373` 一样）。
+- 发布后的补丁：上面"第 20 轮未改项"六条与三处版本引用；改了运维手册就要重跑 B 的相关证明。
+- 迁移 0001–0011 自 R9 起固定为与 `ba2850a` 逐字节相同；之后任何改动都要新迁移。
+- 各轮规格的硬规则延续：每次长运行都带硬超时，"hung" 与 "failed" 分开报告；提交只用本地身份、不加署名，只 stage 确切路径。

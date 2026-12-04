@@ -15,15 +15,17 @@ use super::{sqlite_instant_cutoff, sqlite_stored_deadline, sqlite_window_bounds}
 use super::article_ai_result::{
     AiCompleteArticleAdvance, AiSuccessOutcome, ArticleAiResultRepo, ArticleAiResultRepository,
     ClaimedAiResult, FreshWindow, InsertPendingOutcome, NewAiResult, ReleaseSuccessOutcome,
-    ShareMark, ShareSide, ShareStage,
+    RepairPublishSkippedOutcome, RepairPublishSkippedRequest, ShareMark, ShareSide, ShareStage,
 };
 use super::article_ai_result_sql::{
     ADVANCE_ARTICLE_FROM_AI_PHASE_SQL, ADVANCE_ARTICLE_TO_AI_PENDING_SQL,
     ADVANCE_PERSISTED_ARTICLE_SQL, BEST_OTHER_KEPT_SCORE_SQL, CLAIM_AI_BY_ID_SQL,
-    CLAIM_AI_PENDING_PG_SQL, CLAIM_AI_PENDING_SQLITE_SQL, INSERT_AI_PENDING_SQL,
-    OTHER_SUCCEEDED_AI_EXISTS_SQL, RECLAIM_AI_LEASES_SQL, RECLAIM_AI_LEASES_SQLITE_SQL,
-    RELEASE_AI_FAILURE_SQL, RELEASE_AI_RETRYABLE_FAILURE_SQL, RELEASE_AI_SUCCESS_SQL,
-    SELECT_AI_IDENTITY_ROW_PG_SQL, SELECT_AI_IDENTITY_ROW_SQLITE_SQL, SELECT_ARTICLE_STATE_SQL,
+    CLAIM_AI_PENDING_PG_SQL, CLAIM_AI_PENDING_SQLITE_SQL, COUNT_PUBLISH_SKIPPED_PG_SQL,
+    COUNT_PUBLISH_SKIPPED_SQLITE_SQL, INSERT_AI_PENDING_SQL, OTHER_SUCCEEDED_AI_EXISTS_SQL,
+    RECLAIM_AI_LEASES_SQL, RECLAIM_AI_LEASES_SQLITE_SQL, RELEASE_AI_FAILURE_SQL,
+    RELEASE_AI_RETRYABLE_FAILURE_SQL, RELEASE_AI_SUCCESS_SQL, REPAIR_PUBLISH_SKIPPED_PG_SQL,
+    REPAIR_PUBLISH_SKIPPED_SQLITE_SQL, SELECT_AI_IDENTITY_ROW_PG_SQL,
+    SELECT_AI_IDENTITY_ROW_SQLITE_SQL, SELECT_ARTICLE_STATE_SQL,
     SELECT_BACKLOG_CLAIM_CANDIDATES_PG_SQL, SELECT_BACKLOG_CLAIM_CANDIDATES_SQLITE_SQL,
     SELECT_FRESH_CLAIM_CANDIDATES_PG_SQL, SELECT_FRESH_CLAIM_CANDIDATES_SQLITE_SQL,
     SELECT_SHARE_SIDE_SQL, TERMINALIZE_EXHAUSTED_AI_SQL, TERMINALIZE_EXHAUSTED_AI_SQLITE_SQL,
@@ -68,16 +70,53 @@ fn conflict_target(row: Option<IdentityRow>, min_importance_score: Option<i32>) 
     }
 }
 
-/// The post-AI state a kept result with score `best` implies (`None`: no
-/// kept result, leave the article).
-fn advance_from_kept_score(
-    best: Option<i32>,
+/// The post-AI state a kept result with `score` implies (DR-R8-3):
+/// `ready_for_publish` only when a score reaches the threshold. A kept
+/// result without a score stays `ai_done`: selection never picks a NULL
+/// score, so promoting it would leave an article that is ready but can never
+/// be published.
+fn advance_for_kept_score(
+    score: Option<i32>,
     min_importance_score: i32,
 ) -> AiCompleteArticleAdvance {
-    match best {
+    match score {
         Some(score) if score >= min_importance_score => AiCompleteArticleAdvance::ReadyForPublish,
-        Some(_) => AiCompleteArticleAdvance::AiDone,
-        None => AiCompleteArticleAdvance::NoChange,
+        _ => AiCompleteArticleAdvance::AiDone,
+    }
+}
+
+/// The post-AI state the article's *other* kept results imply (R2-S3
+/// reconcile): none → leave the article; otherwise as
+/// [`advance_for_kept_score`] of their best score (`None` when none of them
+/// has a score).
+fn advance_from_other_kept(
+    (kept, best): (i64, Option<i32>),
+    min_importance_score: i32,
+) -> AiCompleteArticleAdvance {
+    if kept == 0 {
+        AiCompleteArticleAdvance::NoChange
+    } else {
+        advance_for_kept_score(best, min_importance_score)
+    }
+}
+
+/// The state a still-`persisted` article is reconciled to from a finished
+/// identity (R2-S3) and the article's other kept results (`other_kept` =
+/// their count and best non-NULL score). DR-R9-8: a kept identity is not the
+/// only evidence either: the best non-NULL score over **all** succeeded kept
+/// results decides, as the `--repair-publish-skipped` repair does, so a kept
+/// NULL next to a kept 90 is ready and a lone NULL stays `ai_done`. A
+/// filtering identity derives from the other kept results alone.
+fn reconcile_from_kept(
+    keep_decision: Option<bool>,
+    own_score: Option<i32>,
+    other_kept: (i64, Option<i32>),
+    min_importance_score: i32,
+) -> AiCompleteArticleAdvance {
+    if keep_decision == Some(true) {
+        advance_for_kept_score(own_score.max(other_kept.1), min_importance_score)
+    } else {
+        advance_from_other_kept(other_kept, min_importance_score)
     }
 }
 
@@ -190,6 +229,16 @@ impl SharedClaimPlan {
 
 #[async_trait]
 impl ArticleAiResultRepository for ArticleAiResultRepo {
+    async fn repair_publish_skipped(
+        &self,
+        request: &RepairPublishSkippedRequest,
+    ) -> Result<RepairPublishSkippedOutcome, StorageError> {
+        match &self.pool {
+            StoragePool::Sqlite(p) => sqlite_repair_publish_skipped(p, request).await,
+            StoragePool::Postgres(p) => pg_repair_publish_skipped(p, request).await,
+        }
+    }
+
     async fn insert_pending(&self, item: &NewAiResult) -> Result<Option<i64>, StorageError> {
         match &self.pool {
             StoragePool::Sqlite(p) => sqlite_insert_pending(p, item).await,
@@ -758,18 +807,25 @@ async fn sqlite_reconcile_conflict(
             // succeeded. A success release leaves the article where that
             // success put it (`NoChange`); a still-`persisted` article was
             // never put anywhere, so derive the state from the kept result.
-            let advance =
-                if advance == AiCompleteArticleAdvance::NoChange && keep_decision == Some(false) {
-                    let best = sqlx::query_scalar::<_, Option<i32>>(BEST_OTHER_KEPT_SCORE_SQL)
-                        .bind(item.article_id)
-                        .bind(id)
-                        .fetch_one(&mut **tx)
-                        .await
-                        .map_err(StorageError::from)?;
-                    advance_from_kept_score(best, min_importance_score)
-                } else {
-                    advance
-                };
+            // DR-R9-8: a kept identity reads the other kept results too.
+            let advance = if keep_decision == Some(true)
+                || (advance == AiCompleteArticleAdvance::NoChange && keep_decision == Some(false))
+            {
+                let other_kept = sqlx::query_as::<_, (i64, Option<i32>)>(BEST_OTHER_KEPT_SCORE_SQL)
+                    .bind(item.article_id)
+                    .bind(id)
+                    .fetch_one(&mut **tx)
+                    .await
+                    .map_err(StorageError::from)?;
+                reconcile_from_kept(
+                    keep_decision,
+                    importance_score,
+                    other_kept,
+                    min_importance_score,
+                )
+            } else {
+                advance
+            };
             advance.as_article_state_str()
         }
         ConflictTarget::Leave => None,
@@ -880,19 +936,27 @@ async fn sqlite_release_success_and_advance(
         .await
         .map_err(StorageError::from)?;
 
-    let mut article_advance = match current_article_state.as_deref() {
-        Some("ai_pending") | Some("ai_done") => {
-            sqlite_compute_article_advance(
-                &mut tx,
-                id,
-                article_id,
-                keep_decision,
-                importance_score,
-                min_importance_score,
-            )
-            .await?
-        }
-        _ => AiCompleteArticleAdvance::NoChange,
+    // DR-S6: besides the AI phase, a kept result may arrive after the
+    // article's filtering result already made it `publish_skipped`; it then
+    // decides the state as if it had completed first. Published, retired and
+    // ready articles are not re-derived.
+    let may_advance = match current_article_state.as_deref() {
+        Some("ai_pending") | Some("ai_done") => true,
+        Some("publish_skipped") => keep_decision == Some(true),
+        _ => false,
+    };
+    let mut article_advance = if may_advance {
+        sqlite_compute_article_advance(
+            &mut tx,
+            id,
+            article_id,
+            keep_decision,
+            importance_score,
+            min_importance_score,
+        )
+        .await?
+    } else {
+        AiCompleteArticleAdvance::NoChange
     };
 
     if let Some(next_state) = article_advance.as_article_state_str() {
@@ -924,14 +988,10 @@ async fn sqlite_compute_article_advance(
     min_importance_score: i32,
 ) -> Result<AiCompleteArticleAdvance, StorageError> {
     match keep_decision {
-        Some(true) => {
-            let score = importance_score.unwrap_or(0);
-            if score >= min_importance_score {
-                Ok(AiCompleteArticleAdvance::ReadyForPublish)
-            } else {
-                Ok(AiCompleteArticleAdvance::AiDone)
-            }
-        }
+        Some(true) => Ok(advance_for_kept_score(
+            importance_score,
+            min_importance_score,
+        )),
         Some(false) => {
             let other_succeeded = sqlx::query_scalar::<_, i32>(OTHER_SUCCEEDED_AI_EXISTS_SQL)
                 .bind(article_id)
@@ -1270,18 +1330,25 @@ async fn pg_reconcile_conflict(
             // succeeded. A success release leaves the article where that
             // success put it (`NoChange`); a still-`persisted` article was
             // never put anywhere, so derive the state from the kept result.
-            let advance =
-                if advance == AiCompleteArticleAdvance::NoChange && keep_decision == Some(false) {
-                    let best = sqlx::query_scalar::<_, Option<i32>>(BEST_OTHER_KEPT_SCORE_SQL)
-                        .bind(item.article_id)
-                        .bind(id)
-                        .fetch_one(&mut **tx)
-                        .await
-                        .map_err(StorageError::from)?;
-                    advance_from_kept_score(best, min_importance_score)
-                } else {
-                    advance
-                };
+            // DR-R9-8: a kept identity reads the other kept results too.
+            let advance = if keep_decision == Some(true)
+                || (advance == AiCompleteArticleAdvance::NoChange && keep_decision == Some(false))
+            {
+                let other_kept = sqlx::query_as::<_, (i64, Option<i32>)>(BEST_OTHER_KEPT_SCORE_SQL)
+                    .bind(item.article_id)
+                    .bind(id)
+                    .fetch_one(&mut **tx)
+                    .await
+                    .map_err(StorageError::from)?;
+                reconcile_from_kept(
+                    keep_decision,
+                    importance_score,
+                    other_kept,
+                    min_importance_score,
+                )
+            } else {
+                advance
+            };
             advance.as_article_state_str()
         }
         ConflictTarget::Leave => None,
@@ -1392,19 +1459,27 @@ async fn pg_release_success_and_advance(
         .await
         .map_err(StorageError::from)?;
 
-    let mut article_advance = match current_article_state.as_deref() {
-        Some("ai_pending") | Some("ai_done") => {
-            pg_compute_article_advance(
-                &mut tx,
-                id,
-                article_id,
-                keep_decision,
-                importance_score,
-                min_importance_score,
-            )
-            .await?
-        }
-        _ => AiCompleteArticleAdvance::NoChange,
+    // DR-S6: besides the AI phase, a kept result may arrive after the
+    // article's filtering result already made it `publish_skipped`; it then
+    // decides the state as if it had completed first. Published, retired and
+    // ready articles are not re-derived.
+    let may_advance = match current_article_state.as_deref() {
+        Some("ai_pending") | Some("ai_done") => true,
+        Some("publish_skipped") => keep_decision == Some(true),
+        _ => false,
+    };
+    let mut article_advance = if may_advance {
+        pg_compute_article_advance(
+            &mut tx,
+            id,
+            article_id,
+            keep_decision,
+            importance_score,
+            min_importance_score,
+        )
+        .await?
+    } else {
+        AiCompleteArticleAdvance::NoChange
     };
 
     if let Some(next_state) = article_advance.as_article_state_str() {
@@ -1436,14 +1511,10 @@ async fn pg_compute_article_advance(
     min_importance_score: i32,
 ) -> Result<AiCompleteArticleAdvance, StorageError> {
     match keep_decision {
-        Some(true) => {
-            let score = importance_score.unwrap_or(0);
-            if score >= min_importance_score {
-                Ok(AiCompleteArticleAdvance::ReadyForPublish)
-            } else {
-                Ok(AiCompleteArticleAdvance::AiDone)
-            }
-        }
+        Some(true) => Ok(advance_for_kept_score(
+            importance_score,
+            min_importance_score,
+        )),
         Some(false) => {
             let other_succeeded = sqlx::query_scalar::<_, i32>(OTHER_SUCCEEDED_AI_EXISTS_SQL)
                 .bind(article_id)
@@ -1461,6 +1532,71 @@ async fn pg_compute_article_advance(
         None => Ok(AiCompleteArticleAdvance::NoChange),
     }
 }
+// ── DR-S6b repair ──────────────────────────────────────────────────────
+
+fn repair_outcome(examined: i64, states: &[String]) -> RepairPublishSkippedOutcome {
+    let count = |wanted: &str| {
+        u32::try_from(states.iter().filter(|state| *state == wanted).count()).unwrap_or(u32::MAX)
+    };
+    RepairPublishSkippedOutcome {
+        examined: u32::try_from(examined).unwrap_or(u32::MAX),
+        to_ready_for_publish: count("ready_for_publish"),
+        to_ai_done: count("ai_done"),
+    }
+}
+
+async fn sqlite_repair_publish_skipped(
+    pool: &SqlitePool,
+    request: &RepairPublishSkippedRequest,
+) -> Result<RepairPublishSkippedOutcome, StorageError> {
+    let from = request.date_from.map(super::sqlite_utc_seconds);
+    let to = request.date_to.map(super::sqlite_utc_seconds);
+    let mut tx = pool.begin().await.map_err(StorageError::from)?;
+    let examined = sqlx::query_scalar::<_, i64>(COUNT_PUBLISH_SKIPPED_SQLITE_SQL)
+        .bind(&request.category_key)
+        .bind(&from)
+        .bind(&to)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(StorageError::from)?;
+    let states = sqlx::query_scalar::<_, String>(REPAIR_PUBLISH_SKIPPED_SQLITE_SQL)
+        .bind(&request.category_key)
+        .bind(&from)
+        .bind(&to)
+        .bind(request.min_importance_score)
+        .bind(request.now)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(StorageError::from)?;
+    tx.commit().await.map_err(StorageError::from)?;
+    Ok(repair_outcome(examined, &states))
+}
+
+async fn pg_repair_publish_skipped(
+    pool: &PgPool,
+    request: &RepairPublishSkippedRequest,
+) -> Result<RepairPublishSkippedOutcome, StorageError> {
+    let mut tx = pool.begin().await.map_err(StorageError::from)?;
+    let examined = sqlx::query_scalar::<_, i64>(COUNT_PUBLISH_SKIPPED_PG_SQL)
+        .bind(&request.category_key)
+        .bind(request.date_from)
+        .bind(request.date_to)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(StorageError::from)?;
+    let states = sqlx::query_scalar::<_, String>(REPAIR_PUBLISH_SKIPPED_PG_SQL)
+        .bind(&request.category_key)
+        .bind(request.date_from)
+        .bind(request.date_to)
+        .bind(request.min_importance_score)
+        .bind(request.now)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(StorageError::from)?;
+    tx.commit().await.map_err(StorageError::from)?;
+    Ok(repair_outcome(examined, &states))
+}
+
 #[cfg(test)]
 mod tests {
     use super::SharedClaimPlan;

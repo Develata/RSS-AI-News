@@ -335,12 +335,25 @@ workflow 发布 GHCR images 并创建 GitHub Release（自 github-release job �
 
 ## 镜像版本提升
 
-部署侧：
+部署侧：完整的升级清单与回滚步骤以 [troubleshooting.md §升级 / 回滚清单](./troubleshooting.md#升级--回滚清单) 为准，
+下面只给命令骨架。升到 v0.11.0 的起点只支持 v0.10.4（v0.10.0–v0.10.3 先按 v0.10.4 自己的发布说明升到 v0.10.4），回滚目标也是
+v0.10.4（DR-R12-4）。回滚就是恢复第 4 步的备份，跨 minor 回滚是重大事件：先停掉所有 writer、等满一个发布 lease，在 compose 目录用
+升级后的镜像跑 `publish-maintenance`（第一次运行之前先跑清单开头的全库闸门，查出含控制字符的记录就停下，DR-R21-1），exit 0 之后（仍有待改名的本地报告时导出拒绝，DR-R10-1）再从升级后的库导出升级以来发布过的记录和文章，把备份恢复到
+**新的空库**（`createdb -T template0` 后 `pg_restore --exit-on-error`；恢复库的 URL 由操作员写出，`pg_restore` 之前用同一个 URL
+在服务器上比较 `current_database()` 与恢复库的名字，只接受查询成功、输出 `t`，不是就停下，DR-R21-1、DR-R23-2）或**空目录**（SQLite 整个备份集，目录继承原数据目录的
+属主、组、权限和 ACL，`PRAGMA integrity_check` 为 `ok`，切换前用旧镜像以 uid 10001 对它做一次写事务，DR-R9-5；那次写事务的未来
+窗口必须没有条目：它实际重置的是窗口 `[2099-01-01 00:00:00, 2099-01-02 00:00:00)` 里 `failed` 的条目，按 v0.10.4 的规范化比较
+`created_at`，DR-R11-4、DR-R12-2），校验后再切换，启动旧版 writer 前用 [rollback/](./rollback/) 的脚本标记；不要用 `pg_restore --clean` 恢复进升级后的库，
+也不要把 SQLite 备份放回当前 `-wal` / `-shm` 旁边（DR-R8-4）。**逐条执行，任何一步失败就停下**，不要整段粘贴（前一条失败后后面照样会跑）；写成脚本时以 `set -e` 开头，
+并按清单第 6 步用 `if` 包住可能正常非零退出的 `migrate check`。
 
 ```bash
-# 1. 在 .env 里把 RSS_AI_NEWS_VERSION 改成新版本（compose 对版本、挂载、网络只有这一处选择）
+# 1. 在 .env 里把 RSS_AI_NEWS_VERSION 改成新版本（compose 对版本、挂载、网络只有这一处选择）。
+#    宿主 shell 里 export 过的 RSS_AI_NEWS_VERSION 会盖过 .env，下一条显示的才是实际生效的镜像
+docker compose -f docker-compose.scheduler.yml config --images
 # 2. 拉新版
 docker compose -f docker-compose.scheduler.yml pull
+# 2a. 核对实际挂载的 crontab（清单第 2 步）：多分类的每日推送必须是 publish-all，单分类写 --category <KEY> publish
 
 # 3. 停 scheduler：迁移窗口内 cron 不再触发旧二进制（旧二进制遇到它不认识的已应用迁移会拒绝运行，
 #    正在跑的旧 run 也不应与迁移并发），与 troubleshooting.md 的升级清单一致。supercronic 收到 SIGTERM 后不再调度、
@@ -348,12 +361,62 @@ docker compose -f docker-compose.scheduler.yml pull
 #    `stop -t <秒>` 给足时间；`stop` 返回成功后再迁移
 docker compose -f docker-compose.scheduler.yml stop rss-ai-news-scheduler
 
-# 4. 若有 schema 变化，用同一服务一次性 migrate；entrypoint 换成 CLI，版本与随后启动的 scheduler 相同
+# 4. 备份数据库（回滚只能靠它；清单第 5 步）：备份服务实际用的库（先做清单开头的身份核对：database-identity 与宿主一侧
+#    比对，不一致或报错就停下，DR-R21-1、DR-R22-4）。SQLite 把核对过的库文件及 -wal/-shm 整组复制到单独目录，PostgreSQL 用
+#    pg_dump 连刚核对过的同一个服务 URL（不用宿主 shell 的 $DATABASE_URL）
+
+# 5. 预检，再用同一服务一次性 migrate；entrypoint 换成 CLI，版本与随后启动的 scheduler 相同。
+#    migrate check：exit 0 = 无待应用迁移，跳过 migrate run；migrate_check_pending 且待应用集合恰为本次的
+#    （v0.10.4 → v0.11.0：pending: [8, 9, 10, 11], applied: 7）= 继续；其它一律停下（清单第 6 步，DR-R9-7）
+expected='pending: [8, 9, 10, 11], applied: 7'
+if out=$(docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
+  --entrypoint /usr/local/bin/rss-ai-news \
+  rss-ai-news-scheduler --config-dir /app/configs --output-format json migrate check); then
+  echo "no pending migration"
+else
+  case "$out" in
+    *'"kind":"migrate_check_pending"'*"$expected"*)
+      docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
+        --entrypoint /usr/local/bin/rss-ai-news \
+        rss-ai-news-scheduler --config-dir /app/configs migrate run ;;
+    *) echo "$out" >&2; exit 1 ;;
+  esac
+fi
+# 5a. 迁移之后 migrate check 必须 exit 0（不包 if，set -e 下失败即停）
 docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
   --entrypoint /usr/local/bin/rss-ai-news \
-  rss-ai-news-scheduler --config-dir /app/configs migrate run
+  rss-ai-news-scheduler --config-dir /app/configs migrate check
 
-# 5. 以新版启动 scheduler
+# 6. 从 v0.10.4 升级时（清单第 8 步）：先只读列出结果未知的发布记录（failed-unknown 与带标记、lease 已过期的
+#    stored_local；自动核对从不释放文章）。列表只读打开数据库，必须在 5/5a 之后跑：迁移未完成时它 exit 1、不迁移。
+#    确认只在 scheduler 与所有写者停着时做（第 3 步），每条确认之前重新列一次、在新列表上决定，再 --found <ID> /
+#    --absent <ID>，每条一次调用；写者运行时的列表只供观察（DR-R10-3）。--found 要求普通文件、有候选时文件属于候选
+#    （或候选在该路径的历史中）且只确认记录的路径；已知落地提交 H 不在最近历史里时 --found <ID> --commit <H>；记录了
+#    路径却没有候选的行 --found 一律被拒绝；legacy 报告在另一仓库或分支时
+#    --found <ID> --target='<owner/repo:branch>' --path='<P>' [--commit <40 位 SHA>]（操作员自己给的证据，值写在单引号里，' 写成 '\''，
+#    与选项名用 = 连写，以 - 开头的路径也不会被当成选项，DR-R21-2、DR-R22-2）。
+#    unknown 证据项不是"不在"；
+#    "changed after its evidence was gathered" 要重新列出。优先处理文章仍在窗口内或与待发快照重叠的记录
+docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
+  --entrypoint /usr/local/bin/rss-ai-news \
+  rss-ai-news-scheduler --config-dir /app/configs publish-audit
+# 6a. 对今天（或接近窗口下沿的昨天）的记录 --absent 后：以这条 --absent 记录的 id 作 <ID>，在数据库的交互式会话里跑
+#     清单第 8 步的同日守卫（锚行查询，DR-R20-1；只看有没有行、o.id 是否为空，不从结果里抄值）。一行都没有：<ID> 不对或
+#     连错了库，停下。只有锚行、o.id 为空：确认后立即补发，分类与日期由程序从这条记录取（DR-R21-2）：
+#     ... rss-ai-news-scheduler --config-dir /app/configs publish --from-record <ID> --force
+#     它被拒（exit 非 0：记录不存在、分类不在当前配置里、日期不对，或多写了 --category / --date）就停下，不改用
+#     --category / --date 重打；消息原文见 troubleshooting.md §升级 / 回滚清单的"这两条命令的回答"
+#     有 o.id 不为空的行（这一天已有已发布、已确认找到或仍未决的记录）：不要 --force（会覆盖当天已发布的报告），释放的
+#     文章留给之后的日报（必要时调大 candidate_window_hours）。两种情况都按第 8 步比较文章 id 集合（DR-R9-6；按文章 id
+#     关联，不按记录 id 先后）。两种情况下，以及当天任何 --found 确认过的记录：第 7 步之前用这条记录（--absent 或 --found
+#     的那条）的 <ID> 按第 8 步查这一天的 active 键记录，一行都没有就停下；p.id 为空或不是终态（published_local /
+#     published_remote / failed）时，这个分类的普通发布（scheduler、宿主 cron、手工 publish / publish-all / run）停到这一天
+#     在 target_timezone 里过去，否则普通发布会新建记录、覆盖确认过或补发的报告（DR-R10-2）
+# 6b. 按清单第 8 步的查询决定：<词> backfill --target ai --repair-publish-skipped（<词> 是清单第 8 步那条查询生成的
+#     --category='<键>'，原样粘贴，DR-R21-2）；
+#     backfill --target extract --include-legacy-discovered（同时重置窗内 failed 条目，用 --category / --date-from 限定）
+
+# 7. 以新版启动 scheduler
 docker compose -f docker-compose.scheduler.yml up -d --force-recreate
 ```
 
@@ -386,6 +449,7 @@ docker compose -f docker-compose.scheduler.yml up -d --force-recreate
 | v0.10.2 | 2026-11-17 | [../reports/releases/v0.10.2.md](../reports/releases/v0.10.2.md) |
 | v0.10.3 | 2026-11-18 | [../reports/releases/v0.10.3.md](../reports/releases/v0.10.3.md) |
 | v0.10.4 | 2026-11-21 | [../reports/releases/v0.10.4.md](../reports/releases/v0.10.4.md) |
+| v0.11.0 | 2026-12-04 | [../reports/releases/v0.11.0.md](../reports/releases/v0.11.0.md) |
 
 > 当前约定：每个 tag 都写 report，含 `release-notes` 标记段：release lane 的 `release-notes` 步骤要求它存在，
 > github-release job 用它作 GitHub Release 正文（此前"纯 bugfix patch 可不写"的约定随该 job 废止）。

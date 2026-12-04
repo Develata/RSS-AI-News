@@ -99,7 +99,7 @@ rss-ai-news replay --kind feed   --id 678
 
 | kind | 解析路径 | 输出 |
 |---|---|---|
-| `feed` | `rss_ai_news_feed::parse_feed(bytes, FeedKind::Rss)` | `parsed = { "entry_count": N, "entries": [{ "uid", "title", "link" }, …] }`（前 5 条，`REPLAY_FEED_SAMPLE_LIMIT`） |
+| `feed` | `rss_ai_news_feed::parse_feed_with_charset(bytes, detect_feed_kind(bytes), charset)`：artifact 不记来源的 kind，按内容判断（DR-S5b，JSON 不转码）；`charset` 读自 artifact 的 `content_encoding`（见下，只对 XML 生效） | `parsed = { "entry_count": N, "entries": [{ "uid", "title", "link" }, …] }`（前 5 条，`REPLAY_FEED_SAMPLE_LIMIT`） |
 | `html` | 线上同一条策略链：`extractor.strategy_order` 启用的 HTML 策略（当前只有 Readability），由 `context_factory::configured_html_strategies` 为 extract 与 replay 共同构造；base URI 见下 | 抽取出的 title / word_count / content_quality / body_preview，以及所用 `base_uri` |
 | `ai` | `rss_ai_news_ai::parse_response(raw)` | 解析后的 `ParsedResponse`（含 schema 校验） |
 
@@ -123,6 +123,12 @@ replay 因此不换用别的策略解析，而是在读取任何 artifact 之前
 不保存响应的 Content-Type，所以 replay 只能按 BOM → `<meta charset>` / http-equiv 预扫描 → UTF-8 判定；只在 HTTP 头里声明
 charset 的非 UTF-8 页面在 replay 中可能解码失败或与线上不同（已知限制）。锁定测试：
 `flows::replay::tests::html_replay_decodes_a_meta_declared_gbk_page`（meta 声明 GBK 的页面标题解码为中文）。
+
+`feed` 的字符集（DR-S5，2026-11-24）：ingest 把响应 `Content-Type` 里识别出的 charset 记在 `raw_artifacts.content_encoding`
+（`charset=<规范名>`，例如 `charset=GBK`），replay 用它按与线上相同的 RFC 7303 先后（BOM → 该 charset → XML 声明 → UTF-8）
+解码留档字节。没有可用 header charset 的 payload 与 DR-S5 之前写入的 artifact 是旧值 `utf-8`，不当作 charset，replay 按
+BOM → 声明 → UTF-8，与当时线上一致（只在 header 里声明 charset 的旧 artifact 仍可能与线上不同）。锁定测试：
+`flows::replay::tests::feed_replay_decodes_by_the_recorded_transport_charset`。
 
 `html` 的标题回退（R3-18）：策略在页面没有标题时用 `task.title_raw`。有对应 feed entry 时 replay 传该 entry 的
 `title_raw`（线上抽取传的就是它），否则传占位 `(replay)`（`REPLAY_PLACEHOLDER_TITLE`）；只读 projection 一并返回该列。
@@ -157,11 +163,28 @@ rss-ai-news --category ai backfill --target ai --date-from 2026-05-01 \
 
 - 范围：`created_at >= date_from 00:00 UTC` 且 `< date_to 次日 00:00 UTC`（两端日期都**含**，按 UTC 日历日）
   且当前 state = `failed`（`fallback_persisted` 不重置）
+- 分类（DR-S7b，2026-11-24）：给了全局 `--category` 时只取该分类的条目（`feed_entries.source_id → feed_sources.category_key`，
+  与 `--target ai` 的文章映射同源：文章经 `origin_feed_entry_id` 落到同一条目）；分类须已配置，否则报错。不给 `--category`
+  时仍覆盖全部分类。计数（`examined`、`discovered_skipped`）与重置、遗留恢复都用同一条件
 - 动作：state 重置回 `PendingFetch`，清理 `lease_*` 与 `attempt_count`
 - 不动 `Persisted` 行（已成功的不重做）
 - 不写新 `articles`/`raw_artifacts`
+- **旧版遗留的 `discovered` 行（DR-S4，2026-11-24）**：v0.1.0–v0.5.2 的这条 backfill 把 `failed` 重置成 `discovered`，
+  而 extract claim（只认 `pending_fetch`）、lease 回收（只认 `fetching` / `extracting`）与本 backfill 都不认它，这些行
+  升级后永远不会被消费；生产 INSERT 从 v0.1.0 起就显式写 `pending_fetch`，没有别的写入点。只有显式给出
+  `--include-legacy-discovered`（`BackfillExtractOptions.include_legacy_discovered` / `ResetFailedFilter.include_legacy_discovered`）时，
+  同一窗口内的 `discovered` 行才重置回 `pending_fetch`（Develata 2026-11-24 决定：例行的 extract backfill 不碰这些行，避免一次
+  不带窗口的 backfill 把大量旧链接重新抓取并送进 AI）。恢复同样清 lease / 错误 / `attempt_count` / `next_attempt_at`，且只限 extract
+  可以安全领取的行：
+  `article_id IS NULL`、没有以它为 `origin_feed_entry_id` 的文章、`lease_owner IS NULL`、是该链接的 canonical 行
+  （`link_dedup_shadow = FALSE`），且同 `link_hash` 的其它行都没有文章——既看其它行的 `article_id`，也看是否有文章以它为
+  `origin_feed_entry_id`（DR-S4b：v0.10.4 先插文章、后回写条目，崩溃可能只留下后者）。其余 `discovered` 行（shadow、已有文章、持有 lease、
+  同链接已入库）原样保留并计数，由运维人工判断。两方言同一谓词；与 `failed` 的重置一样受时间窗与 `--category` 约束
 
-`BackfillExtractSummary { examined, reset }` 返回审计计数。
+`BackfillExtractSummary { examined, reset, discovered_reset, discovered_skipped }` 返回审计计数：`reset` 为重置回
+`pending_fetch` 的总数（`failed` + 恢复的 `discovered`），后两项为遗留 `discovered` 行的恢复数与窗内保留数
+（CLI summary 的 `feed_entries_discovered_reset` / `feed_entries_discovered_skipped`）。不带 flag 时恢复数恒为 0，保留数为
+窗内全部 `discovered` 行，pretty 输出提示可用 `--include-legacy-discovered` 恢复。
 后续 `ingest` 或 `extract` run 会把这些 entry 重新走一遍状态机。
 
 ### 5.2 `--target ai`
@@ -172,8 +195,10 @@ rss-ai-news --category ai backfill --target ai --date-from 2026-05-01 \
 2. **prompt 版本行**：`rule_versions.get_or_create(kind='prompt', tag, description, sha)`。tag 默认
    `backfill-<unix-ts>`；sha 由所选分类的生效模板（省略 / 空串 = 内置默认模板）派生，不含 model。
    已有 active 的 `prompt` 行时新行为 `pending`，backfill 不激活它；同 tag 已存在则复用。
-3. **扫描**：窗内（`created_at`，与 §5.1 相同的 UTC 日历日窗口，两端日期都含）全部非 `retired` article，
-   按 id 分页；**不按分类过滤**。
+3. **扫描**：窗内（`created_at`，与 §5.1 相同的 UTC 日历日窗口，两端日期都含）**所选分类**的非 `retired` article，
+   按 id 分页。文章按来源条目归属分类（`articles.origin_feed_entry_id → feed_entries.source_id → feed_sources.category_key`，与 AI claim
+   同一映射；其它分类被 dedup 到该文章上的条目不算）。2026-11-24 前不按分类过滤（DR-S7），与 CLI 契约
+   「`--category` 仅处理该分类」不符；现按 CLI 契约收窄。
 4. **插入**：每篇插入 `pending` 的 `article_ai_results`（新 prompt_version、当前 v1 schema、
    `model_id = --model` 或全局 `[ai].model`）；`(article_id, prompt_version, output_schema_version, model_id)`
    冲突跳过并计数。同一事务内，仍为 `persisted` 的 article 推进到 `ai_pending`（新插入，或冲突的
@@ -184,17 +209,20 @@ rss-ai-news --category ai backfill --target ai --date-from 2026-05-01 \
 
 返回 `BackfillAiSummary { new_prompt_version_id, articles_scanned, ai_tasks_inserted, ai_tasks_conflict }`。
 
-后续各分类的 `ai-run` 按 `feed_sources.category_key` claim 这些行，使用该分类**当前**的模板
-与凭证，链首模型为行内 `model_id`。不覆盖已有结果；成功后只推进处于 `ai_pending` / `ai_done`
-的 article，已发布文章不回退。
+`--repair-publish-skipped` 是 `--target ai` 的另一种模式：不执行上面的步骤 2–4，只按已有结果修复所选分类、窗内的历史
+`publish_skipped` 文章，见 [./03-ai.md](./03-ai.md) §8.1（DR-S6b）。
+
+后续该分类的 `ai-run` 按 `feed_sources.category_key` claim 这些行，使用该分类**当前**的模板
+与凭证，链首模型为行内 `model_id`。不覆盖已有结果；成功后推进处于 `ai_pending` / `ai_done` 的 article，
+以及原结果已把它过滤成 `publish_skipped`、而本次是保留结果的 article（只向上，DR-S6，见 [./03-ai.md](./03-ai.md) §5.3）；
+已就绪、已发布与 retired 的文章不回退。
 
 **已知限制（2026-10-16 登记，生产未使用，暂不修复）**：
-- 扫描不按分类过滤：`--category` 只决定版本行的 sha，其它分类的文章同样入队。
 - `model_id` 取全局模型而非分类有效模型：自带 `base_url` / 模型的分类会用全局模型名调用
   自己的 endpoint，可能触发 `ModelUnavailable` 后走该分类的 fallback 链。
 - 版本行描述的模板（sha）未必等于 ai-run 实际使用的模板。
 
-需要用于生产前，先补分类过滤、模型来源与版本语义的设计说明再改实现。
+分类过滤已在 2026-11-24 补上（DR-S7，见上文步骤 3）；需要用于生产前，仍先补模型来源与版本语义的设计说明再改实现。
 
 ### 5.3 与 reindex 的边界
 

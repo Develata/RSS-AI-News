@@ -46,6 +46,8 @@
 - mark_failed 时保留 pending 新 rule_version + 不降级旧 active（避免读路径丢 active）
 - abort 终态任务 → idempotent noop
 - abort 缺失任务 → `NotFound` outcome（exit 1）
+- 有待应用迁移且存在 `pending` / `running` 的 reindex job → 普通写命令拒绝迁移（exit 1，
+  `pending_migrations_blocked_by_running_reindex`，schema 不变）；`reindex --abort` 不受阻、不迁移；abort 后写命令完成迁移（DR-S3）
 - `--category` 与任何reindex target/abort组合 → 在读取配置或打开数据库前报参数错误（exit 2）。
   reindex升级全局规则；过滤后的配置不能作为全库source归档的依据，hash重算也不支持分类范围。
 
@@ -71,6 +73,8 @@
 | `reindex_content_hash_skips_unique_conflict` | 同上 | unique conflict 跳过 |
 | `categories_reindex_resumes_only_under_the_same_rule_fingerprint` | `crates/cli/tests/reindex_cmd_tests.rs` | R2-S17 同配置续跑、配置变化拒绝续跑 |
 | `rule_fingerprint_follows_algorithm_inputs_only` | `crates/cli/src/commands/reindex.rs` | R2-S17 指纹输入 |
+| `pending_migrations_wait_for_an_active_reindex_job_and_abort_unblocks_them` | `crates/cli/tests/reindex_cmd_tests.rs` | DR-S3 写命令受互斥约束、abort 解锁、随后迁移 |
+| `an_active_reindex_job_does_not_block_writers_when_nothing_is_pending` | 同上 | DR-S3 无待应用迁移时不设门 |
 | `link_hash_reindex_resumes_when_only_the_reserved_normalizer_version_changes` | `crates/cli/tests/reindex_cmd_tests.rs` | R3E-S17 只改保留字段 `link_normalizer_version` 仍续跑 |
 | `pg_content_hash_race_after_the_precheck_is_a_row_conflict` | `crates/storage/tests/reindex_job_pg_tests.rs` | R2-S16 预检后并发提交 → 行级 conflict |
 | `pg_content_hash_batch_propagates_a_non_target_unique_violation` | 同上 | R3E-S16 非目标约束的 23505 使整批失败 |

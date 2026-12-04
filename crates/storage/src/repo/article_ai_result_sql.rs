@@ -321,10 +321,34 @@ SET state = $1, updated_at = $2
 WHERE id = $3 AND state = 'persisted'
 "#;
 
+/// Success-release article transition (both dialects), DR-S6. The guard is
+/// the transition table, so it holds against the row as committed when the
+/// UPDATE runs, not as the transaction read it earlier:
+///
+/// | from                           | `$1` allowed                      |
+/// |--------------------------------|-----------------------------------|
+/// | `ai_pending`                   | any derived state                 |
+/// | `ai_done`, `publish_skipped`   | `ai_done`, `ready_for_publish`    |
+///
+/// The derived state (`*_compute_article_advance`): a kept result →
+/// `ready_for_publish` when its score reaches the threshold, else `ai_done`,
+/// also when it has no score (DR-R8-3: selection never picks a NULL score);
+/// a filtering result → `publish_skipped` unless another result succeeded.
+///
+/// So a kept result that completes after the article's filtering result
+/// corrects the filter-first `publish_skipped` (plan/08 §5.2: any kept
+/// result → at least `ai_done`), and `publish_skipped` is entered only from
+/// `ai_pending`: an `ai_done` article always has a succeeded result, so a
+/// filtering result that read `ai_pending` before a concurrent kept result
+/// committed (PostgreSQL READ COMMITTED re-evaluates this WHERE on the new
+/// row) matches nothing instead of overwriting it. `ready_for_publish`,
+/// `published` and `retired` never match.
 pub(super) const ADVANCE_ARTICLE_FROM_AI_PHASE_SQL: &str = r#"
 UPDATE articles
 SET state = $1, updated_at = $2
-WHERE id = $3 AND state IN ('ai_pending', 'ai_done')
+WHERE id = $3
+  AND (state = 'ai_pending'
+       OR (state IN ('ai_done', 'publish_skipped') AND $1 IN ('ai_done', 'ready_for_publish')))
 "#;
 
 pub(super) const OTHER_SUCCEEDED_AI_EXISTS_SQL: &str = r#"
@@ -335,11 +359,102 @@ SELECT CASE WHEN EXISTS (
 ) THEN 1 ELSE 0 END
 "#;
 
-/// R2-S3 reconcile: the best score among the article's *other* kept
-/// (`succeeded`, `keep_decision = 1`) results; NULL when there is none. A
-/// missing score counts as 0, as in a success release.
+/// R2-S3 reconcile: how many *other* kept (`succeeded`, `keep_decision =
+/// 1`) results the article has, and their best score (NULL when none has
+/// one). DR-R8-3: a missing score is not counted as 0; a kept result without
+/// a score makes the article `ai_done`, never `ready_for_publish`.
 pub(super) const BEST_OTHER_KEPT_SCORE_SQL: &str = r#"
-SELECT MAX(COALESCE(importance_score, 0))
+SELECT COUNT(*), MAX(importance_score)
 FROM article_ai_results
 WHERE article_id = $1 AND state = 'succeeded' AND keep_decision = 1 AND id != $2
+"#;
+
+// ── DR-S6b: one-time repair of historical `publish_skipped` ───────────
+// Before DR-S6 a filtering result that completed first made the article
+// `publish_skipped`, and a kept result completing later could not lift it.
+// The repair re-derives exactly what the success release now derives
+// (plan/08 §5.2): an article of the category (by its origin entry's source),
+// created in the window, still `publish_skipped`, with at least one
+// `succeeded` kept result (`keep_decision = 1`) becomes `ready_for_publish`
+// when the best kept score reaches the category's effective threshold `$4`,
+// else `ai_done` (DR-R8-3: a missing score is not a score; kept results
+// without one leave `MAX` NULL and the article `ai_done`, as in a release,
+// since selection never picks a NULL score). Articles
+// without a kept result keep `publish_skipped`; `published`, `retired` and
+// every other state never match. Binds: `$1` category, `$2` / `$3` window
+// (SQLite: `sqlite_utc_seconds` text), `$4` threshold, `$5` now.
+
+pub(super) const REPAIR_PUBLISH_SKIPPED_PG_SQL: &str = r#"
+UPDATE articles
+SET state = CASE
+        WHEN (SELECT MAX(r.importance_score) FROM article_ai_results r
+              WHERE r.article_id = articles.id AND r.state = 'succeeded'
+                AND r.keep_decision = 1) >= $4
+        THEN 'ready_for_publish'
+        ELSE 'ai_done'
+    END,
+    updated_at = $5
+WHERE state = 'publish_skipped'
+  AND EXISTS (SELECT 1 FROM article_ai_results r
+              WHERE r.article_id = articles.id AND r.state = 'succeeded' AND r.keep_decision = 1)
+  AND id IN (
+      SELECT a.id FROM articles a
+      JOIN feed_entries fe ON fe.id = a.origin_feed_entry_id
+      JOIN feed_sources fs ON fs.id = fe.source_id
+      WHERE fs.category_key = $1
+  )
+  AND ($2 IS NULL OR created_at >= $2)
+  AND ($3 IS NULL OR created_at < $3)
+RETURNING state
+"#;
+
+pub(super) const REPAIR_PUBLISH_SKIPPED_SQLITE_SQL: &str = r#"
+UPDATE articles
+SET state = CASE
+        WHEN (SELECT MAX(r.importance_score) FROM article_ai_results r
+              WHERE r.article_id = articles.id AND r.state = 'succeeded'
+                AND r.keep_decision = 1) >= $4
+        THEN 'ready_for_publish'
+        ELSE 'ai_done'
+    END,
+    updated_at = $5
+WHERE state = 'publish_skipped'
+  AND EXISTS (SELECT 1 FROM article_ai_results r
+              WHERE r.article_id = articles.id AND r.state = 'succeeded' AND r.keep_decision = 1)
+  AND id IN (
+      SELECT a.id FROM articles a
+      JOIN feed_entries fe ON fe.id = a.origin_feed_entry_id
+      JOIN feed_sources fs ON fs.id = fe.source_id
+      WHERE fs.category_key = $1
+  )
+  AND ($2 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') >= $2)
+  AND ($3 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') < $3)
+RETURNING state
+"#;
+
+/// `publish_skipped` articles in the repair's scope (same `$1`..`$3`).
+pub(super) const COUNT_PUBLISH_SKIPPED_PG_SQL: &str = r#"
+SELECT COUNT(*) FROM articles
+WHERE state = 'publish_skipped'
+  AND id IN (
+      SELECT a.id FROM articles a
+      JOIN feed_entries fe ON fe.id = a.origin_feed_entry_id
+      JOIN feed_sources fs ON fs.id = fe.source_id
+      WHERE fs.category_key = $1
+  )
+  AND ($2 IS NULL OR created_at >= $2)
+  AND ($3 IS NULL OR created_at < $3)
+"#;
+
+pub(super) const COUNT_PUBLISH_SKIPPED_SQLITE_SQL: &str = r#"
+SELECT COUNT(*) FROM articles
+WHERE state = 'publish_skipped'
+  AND id IN (
+      SELECT a.id FROM articles a
+      JOIN feed_entries fe ON fe.id = a.origin_feed_entry_id
+      JOIN feed_sources fs ON fs.id = fe.source_id
+      WHERE fs.category_key = $1
+  )
+  AND ($2 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') >= $2)
+  AND ($3 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') < $3)
 "#;

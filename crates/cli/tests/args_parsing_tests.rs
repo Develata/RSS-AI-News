@@ -73,9 +73,10 @@ async fn args_parsing_parses_publish_with_local_only_and_force() {
     .expect("parse");
     match cli.command {
         Command::Publish(args) => {
-            assert_eq!(args.date.as_deref(), Some("2026-04-30"));
-            assert!(args.local_only);
-            assert!(args.force);
+            assert_eq!(args.shared.date.as_deref(), Some("2026-04-30"));
+            assert!(args.shared.local_only);
+            assert!(args.shared.force);
+            assert_eq!(args.from_record, None);
         }
         other => panic!("unexpected command: {other:?}"),
     }
@@ -165,7 +166,48 @@ async fn args_parsing_parses_backfill_with_target_extract() {
         Command::Backfill(args) => {
             assert_eq!(args.target, BackfillTarget::Extract);
             assert_eq!(args.batch_size, 50);
+            assert!(
+                !args.include_legacy_discovered,
+                "DR-S4: legacy recovery is opt-in"
+            );
         }
+        other => panic!("unexpected command: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn args_parsing_backfill_repair_publish_skipped_flag() {
+    // DR-S6b: opt-in repair mode of `--target ai`, off by default.
+    let off = Cli::try_parse_from(["rss-ai-news", "backfill", "--target", "ai"]).expect("parse");
+    let on = Cli::try_parse_from([
+        "rss-ai-news",
+        "backfill",
+        "--target",
+        "ai",
+        "--repair-publish-skipped",
+    ])
+    .expect("parse");
+    match (off.command, on.command) {
+        (Command::Backfill(off), Command::Backfill(on)) => {
+            assert!(!off.repair_publish_skipped);
+            assert!(on.repair_publish_skipped);
+        }
+        other => panic!("unexpected commands: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn args_parsing_backfill_include_legacy_discovered_flag() {
+    let cli = Cli::try_parse_from([
+        "rss-ai-news",
+        "backfill",
+        "--target",
+        "extract",
+        "--include-legacy-discovered",
+    ])
+    .expect("parse");
+    match cli.command {
+        Command::Backfill(args) => assert!(args.include_legacy_discovered),
         other => panic!("unexpected command: {other:?}"),
     }
 }
@@ -586,5 +628,416 @@ fn processing_batch_sizes_have_explicit_bounds() {
         for size in ["1", "10000"] {
             assert!(Cli::try_parse_from(["rss-ai-news", command, flag, size]).is_ok());
         }
+    }
+}
+
+/// R21-1 / R21-2 (W1): the ID-only flags. `publish --from-record <ID>`
+/// parses, refuses `--date` and is unknown to `publish-all`;
+/// `rebuild-report --to-registered-path` needs `--publish-id`, refuses
+/// `--output` and does not take `--dry-run` (it writes). The top-level
+/// `--category` is beyond clap's conflicts (`publish` refuses it itself).
+/// R21-3 (Z5): `--category=<v>` takes a value with a leading `-`, which
+/// `--category <v>` does not.
+#[tokio::test]
+async fn args_parsing_parses_the_id_only_flags() {
+    let cli = Cli::try_parse_from(["rss-ai-news", "publish", "--from-record", "12", "--force"])
+        .expect("parse");
+    match cli.command {
+        Command::Publish(args) => {
+            assert_eq!(args.from_record, Some(12));
+            assert_eq!(args.shared.date, None);
+            assert!(args.shared.force);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+    let error = Cli::try_parse_from([
+        "rss-ai-news",
+        "publish",
+        "--from-record",
+        "12",
+        "--date",
+        "2026-05-18",
+    ])
+    .expect_err("conflict");
+    assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{error}");
+    let error = Cli::try_parse_from(["rss-ai-news", "publish-all", "--from-record", "12"])
+        .expect_err("unknown to publish-all");
+    assert_eq!(error.kind(), ErrorKind::UnknownArgument, "{error}");
+
+    let cli = Cli::try_parse_from([
+        "rss-ai-news",
+        "rebuild-report",
+        "--publish-id",
+        "12",
+        "--to-registered-path",
+    ])
+    .expect("parse");
+    match &cli.command {
+        Command::RebuildReport(args) => {
+            assert_eq!(
+                (
+                    args.publish_id,
+                    args.to_registered_path,
+                    args.output.as_deref()
+                ),
+                (Some(12), true, None)
+            );
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+    assert!(!cli.command.accepts_dry_run());
+    for argv in [
+        vec![
+            "rss-ai-news",
+            "rebuild-report",
+            "--publish-id",
+            "12",
+            "--to-registered-path",
+            "--output",
+            "p.md",
+        ],
+        vec!["rss-ai-news", "rebuild-report", "--to-registered-path"],
+        vec![
+            "rss-ai-news",
+            "--category",
+            "ai",
+            "rebuild-report",
+            "--date",
+            "2026-05-18",
+            "--to-registered-path",
+        ],
+    ] {
+        let error = Cli::try_parse_from(&argv).expect_err("rejected");
+        assert!(
+            matches!(
+                error.kind(),
+                ErrorKind::ArgumentConflict | ErrorKind::MissingRequiredArgument
+            ),
+            "{argv:?}: {error}"
+        );
+    }
+
+    let cli =
+        Cli::try_parse_from(["rss-ai-news", "--category=-x'y", "publish-audit"]).expect("parse");
+    assert_eq!(cli.category.as_deref(), Some("-x'y"));
+    assert!(Cli::try_parse_from(["rss-ai-news", "--category", "-x'y", "publish-audit"]).is_err());
+}
+
+/// R7 L3: `publish-audit` lists without a flag; `--found` and `--absent`
+/// exclude each other; `--path` goes with `--found` only.
+#[tokio::test]
+async fn args_parsing_parses_publish_audit() {
+    let cli = Cli::try_parse_from(["rss-ai-news", "publish-audit"]).expect("parse");
+    match cli.command {
+        Command::PublishAudit(args) => {
+            assert_eq!((args.found, args.absent, args.path), (None, None, None));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+    let cli = Cli::try_parse_from([
+        "rss-ai-news",
+        "publish-audit",
+        "--found",
+        "7",
+        "--path",
+        "reports/a.md",
+    ])
+    .expect("parse");
+    match cli.command {
+        Command::PublishAudit(args) => {
+            assert_eq!(args.found, Some(7));
+            assert_eq!(args.path.as_deref(), Some("reports/a.md"));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+    for argv in [
+        vec![
+            "rss-ai-news",
+            "publish-audit",
+            "--found",
+            "1",
+            "--absent",
+            "2",
+        ],
+        vec![
+            "rss-ai-news",
+            "publish-audit",
+            "--absent",
+            "1",
+            "--path",
+            "p.md",
+        ],
+    ] {
+        let error = Cli::try_parse_from(&argv).expect_err("rejected");
+        assert!(
+            matches!(
+                error.kind(),
+                ErrorKind::ArgumentConflict | ErrorKind::MissingRequiredArgument
+            ),
+            "{argv:?}: {error}"
+        );
+    }
+    assert!(!Command::PublishAudit(Default::default()).accepts_dry_run());
+    // R9 Q4 (E2): --commit without --target, for a record with candidates.
+    let cli = Cli::try_parse_from([
+        "rss-ai-news",
+        "publish-audit",
+        "--found",
+        "7",
+        "--commit",
+        "2222222222222222222222222222222222222222",
+    ])
+    .expect("--found --commit parses without --target");
+    match cli.command {
+        Command::PublishAudit(args) => {
+            assert_eq!((args.found, args.target.as_deref()), (Some(7), None));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+    // R8 P5: --target needs --found and --path; --commit needs --target.
+    let cli = Cli::try_parse_from([
+        "rss-ai-news",
+        "publish-audit",
+        "--found",
+        "7",
+        "--path",
+        "old/ai.md",
+        "--target",
+        "archive/old:release",
+        "--commit",
+        "2222222222222222222222222222222222222222",
+    ])
+    .expect("parse");
+    match cli.command {
+        Command::PublishAudit(args) => {
+            assert_eq!(args.target.as_deref(), Some("archive/old:release"));
+            assert_eq!(
+                args.commit.as_deref(),
+                Some("2222222222222222222222222222222222222222")
+            );
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+    for argv in [
+        vec![
+            "rss-ai-news",
+            "publish-audit",
+            "--found",
+            "7",
+            "--target",
+            "a/b:main",
+        ],
+        vec![
+            "rss-ai-news",
+            "publish-audit",
+            "--target",
+            "a/b:main",
+            "--path",
+            "p.md",
+        ],
+        // R9 E2: `--commit` needs `--found` (no longer `--target`).
+        vec!["rss-ai-news", "publish-audit", "--commit", "abc"],
+        vec![
+            "rss-ai-news",
+            "publish-audit",
+            "--absent",
+            "7",
+            "--target",
+            "a/b:main",
+        ],
+    ] {
+        let error = Cli::try_parse_from(&argv).expect_err("rejected");
+        assert!(
+            matches!(
+                error.kind(),
+                ErrorKind::ArgumentConflict | ErrorKind::MissingRequiredArgument
+            ),
+            "{argv:?}: {error}"
+        );
+    }
+}
+
+/// DR-R8-6: every command the upgrade and rollback checklists give
+/// (troubleshooting.md §升级 / 回滚清单 steps 6-8 and the rollback steps;
+/// docker-and-scheduler.md step 6; ci-and-release.md §镜像版本提升 step 6),
+/// with the placeholders filled in, parses against this CLI.
+#[test]
+fn runbook_commands_parse() {
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+    let runbook: &[&[&str]] = &[
+        &[
+            "--config-dir",
+            "/app/configs",
+            "--output-format",
+            "json",
+            "migrate",
+            "check",
+        ],
+        &["--config-dir", "/app/configs", "migrate", "run"],
+        &["--config-dir", "/app/configs", "publish-audit"],
+        // R10-3: the rollback's maintenance step.
+        &["--config-dir", "/app/configs", "publish-maintenance"],
+        // DR-R14-1: the rollback stop checklist's JSON form (the global flag before the subcommand).
+        &[
+            "--config-dir",
+            "/app/configs",
+            "--output-format",
+            "json",
+            "publish-maintenance",
+        ],
+        &[
+            "--config-dir",
+            "/app/configs",
+            "publish-audit",
+            "--found",
+            "7",
+        ],
+        &[
+            "--config-dir",
+            "/app/configs",
+            "publish-audit",
+            "--found",
+            "7",
+            "--path",
+            "archive/ai/2026/20261125.md",
+        ],
+        &[
+            "--config-dir",
+            "/app/configs",
+            "publish-audit",
+            "--found",
+            "7",
+            "--target",
+            "owner/repo:branch",
+            "--path",
+            "archive/ai/2026/20261125.md",
+        ],
+        &[
+            "--config-dir",
+            "/app/configs",
+            "publish-audit",
+            "--found",
+            "7",
+            "--target",
+            "owner/repo:branch",
+            "--path",
+            "archive/ai/2026/20261125.md",
+            "--commit",
+            SHA,
+        ],
+        // R9 E2: a record with candidates, its landing commit named.
+        &[
+            "--config-dir",
+            "/app/configs",
+            "publish-audit",
+            "--found",
+            "7",
+            "--commit",
+            SHA,
+        ],
+        &[
+            "--config-dir",
+            "/app/configs",
+            "publish-audit",
+            "--absent",
+            "7",
+        ],
+        &[
+            "--config-dir",
+            "/app/configs",
+            "--category",
+            "ai",
+            "publish",
+            "--date",
+            "2026-11-25",
+            "--force",
+        ],
+        // DR-R10-4: the plain same-date rerun that sends a record left by a rate-limit wait.
+        &[
+            "--config-dir",
+            "/app/configs",
+            "--category",
+            "ai",
+            "publish",
+            "--date",
+            "2026-11-25",
+        ],
+        &[
+            "--config-dir",
+            "/app/configs",
+            "--category",
+            "ai",
+            "backfill",
+            "--target",
+            "ai",
+            "--repair-publish-skipped",
+        ],
+        &[
+            "--config-dir",
+            "/app/configs",
+            "--category",
+            "ai",
+            "backfill",
+            "--target",
+            "ai",
+            "--repair-publish-skipped",
+            "--date-from",
+            "2026-11-01",
+            "--date-to",
+            "2026-11-25",
+        ],
+        &[
+            "--config-dir",
+            "/app/configs",
+            "backfill",
+            "--target",
+            "extract",
+            "--include-legacy-discovered",
+        ],
+        &[
+            "--config-dir",
+            "/app/configs",
+            "--category",
+            "ai",
+            "backfill",
+            "--target",
+            "extract",
+            "--include-legacy-discovered",
+            "--date-from",
+            "2026-11-01",
+        ],
+        &["--config-dir", "/app/configs", "ingest"],
+        &["--config-dir", "/app/configs", "publish-all"],
+        &["--config-dir", "/app/configs", "doctor", "--deep"],
+        // DR-R9-9: the remedy `publish_local_file_missing` names (step 8).
+        &[
+            "--config-dir",
+            "/app/configs",
+            "rebuild-report",
+            "--publish-id",
+            "42",
+            "--output",
+            "output/ai/2026/20261125.md",
+        ],
+        // DR-R9-5: the rollback's write probe (run with the old image; also parses here).
+        &[
+            "--config-dir",
+            "/app/configs",
+            "--db-path",
+            "/app/data-restored/rss-ai-news.db",
+            "backfill",
+            "--target",
+            "extract",
+            "--date-from",
+            "2099-01-01",
+            "--date-to",
+            "2099-01-01",
+        ],
+    ];
+    for args in runbook {
+        let argv: Vec<&str> = std::iter::once("rss-ai-news")
+            .chain(args.iter().copied())
+            .collect();
+        Cli::try_parse_from(&argv).unwrap_or_else(|error| panic!("{argv:?}: {error}"));
     }
 }

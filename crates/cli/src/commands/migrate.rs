@@ -2,8 +2,9 @@ use std::io::{self, Write};
 
 use rss_ai_news_config as config;
 use rss_ai_news_storage::{
-    ReindexJobRepo, ReindexJobRepository, StorageError, StoragePool, applied_migration_versions,
-    pending_migration_versions, run_migrations,
+    MigrationHistory, ReindexJobRepo, ReindexJobRepository, StorageError, StoragePool,
+    applied_migration_versions, migration_history, pending_migration_versions, run_migrations,
+    table_exists,
 };
 use serde::Serialize;
 
@@ -72,24 +73,84 @@ pub async fn check(cli: &Cli) -> Result<MigrateCommandSummary, CliError> {
     // 改：对比 embedded vs applied，任一 embedded 版本未 applied 即视为
     // pending drift，返 `CliError::MigrateCheckPending`（exit code 1，CI
     // 可据此分类）。
-    let result = summary("check", &pool).await?;
-    let pending = pending_migration_versions(&pool, &result.applied_versions);
-    if !pending.is_empty() {
-        return Err(CliError::MigrateCheckPending {
+    check_pool(&pool).await
+}
+
+/// `migrate check` on an open pool (DR-S1). Exit 0 only when the database
+/// history is exactly the embedded one, the same rule writers (sqlx) and
+/// `doctor` apply, through [`migration_history`] (DR-R8-1):
+/// 1. the applied history is validated first — a failed row, a version this
+///    build does not know, a checksum mismatch or a gap →
+///    [`CliError::MigrateCheckDrift`], even when versions are also missing;
+/// 2. only a valid prefix reports the embedded **up** versions after it →
+///    [`CliError::MigrateCheckPending`] (each once, ascending);
+/// 3. otherwise the history is exact: exit 0.
+///
+/// Read-only: nothing is written.
+pub(crate) async fn check_pool(pool: &StoragePool) -> Result<MigrateCommandSummary, CliError> {
+    match migration_history(pool).await {
+        Ok(MigrationHistory::Current { applied }) => Ok(MigrateCommandSummary {
+            action: "check".to_string(),
+            current_version: applied.iter().copied().max(),
+            applied_versions: applied,
+        }),
+        Ok(MigrationHistory::Pending { applied, pending }) => Err(CliError::MigrateCheckPending {
             pending,
-            applied_count: result.applied_versions.len(),
-        });
+            applied_count: applied.len(),
+        }),
+        Err(StorageError::Migration(detail)) => Err(CliError::MigrateCheckDrift { detail }),
+        Err(other) => Err(CliError::Storage(other)),
     }
-    Ok(result)
+}
+
+/// The migration step every write command takes when it opens the database
+/// (`open_write_storage`, DR-S3).
+///
+/// When embedded migrations are pending it applies the same reindex
+/// exclusion as an explicit `migrate run` (F15-11): with a `pending` /
+/// `running` reindex job the schema is left as it is and the command fails
+/// with [`CliError::PendingMigrationsBlockedByRunningReindex`]; otherwise a
+/// cron-triggered `run` would change the schema the explicit command just
+/// refused to. With nothing pending there is no schema change and no gate.
+///
+/// `run_migrations` is called in every other case, also when nothing is
+/// pending, so sqlx's rejection of a drifted history (checksum mismatch,
+/// unknown version) still stops every writer.
+pub(crate) async fn migrate_for_write(pool: &StoragePool) -> Result<(), CliError> {
+    let applied = applied_migration_versions(pool).await?;
+    let pending = pending_migration_versions(pool, &applied);
+    if !pending.is_empty() {
+        match assert_no_running_reindex(pool).await {
+            Ok(()) => {}
+            Err(CliError::MigrateBlockedByRunningReindex { job_ids, .. }) => {
+                return Err(CliError::PendingMigrationsBlockedByRunningReindex {
+                    pending,
+                    job_ids,
+                });
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    run_migrations(pool).await?;
+    Ok(())
+}
+
+/// Whether the embedded migrations are all applied (read-only, no gate).
+/// `reindex --abort` uses it to stay usable while the write gate above
+/// blocks: aborting the job is the remedy that gate names.
+pub(crate) async fn has_pending_migrations(pool: &StoragePool) -> Result<bool, CliError> {
+    let applied = applied_migration_versions(pool).await?;
+    Ok(!pending_migration_versions(pool, &applied).is_empty())
 }
 
 /// `migrate run` 阻塞门（F15-11）。若有 `pending`/`running` 状态的
 /// reindex_jobs，返回 [`CliError::MigrateBlockedByRunningReindex`]。
 ///
-/// **新库容错**：reindex_jobs 表由 migration 0002 创建；若调用方在 0002
-/// 之前的 schema 上调用 list_running，sqlx 会返 "no such table" 错误。
-/// 此时视为 0 active job 放行（新库 + 首次 migrate run 不存在 active
-/// reindex_job 的物理可能性）；其它 StorageError 透传。
+/// **新库容错**：reindex_jobs 表由 migration 0002 创建；0002 之前的 schema
+/// 上没有这张表，视为 0 active job 放行（新库 + 首次 migrate run 不存在
+/// active reindex_job 的物理可能性）。DR-R8-1：表是否存在问 catalog
+/// （[`table_exists`]），不再按错误文本猜；表存在时 list_running 的任何错误
+/// （含权限错误）都透传，闸门不因此放行。
 pub(crate) async fn assert_no_running_reindex(pool: &StoragePool) -> Result<(), CliError> {
     // codex P4 评审 HIGH-2 修复：P3-C-2 已让 ReindexJobRepo PG 分支实装，
     // P4-C 让 `cli reindex` 端到端走 PG，PG 库当然可能存在 pending/running
@@ -97,16 +158,12 @@ pub(crate) async fn assert_no_running_reindex(pool: &StoragePool) -> Result<(), 
     // reindex 进行中也照样跑 schema migration，违反 F15-11 阻塞门契约。
     //
     // 改：跨方言 list_running()；新库容错保留（reindex_jobs 表不存在 →
-    // 0 active job 放行）。PG 错误 message 文本不同，所以容错改成同时识别
-    // SQLite "no such table" 与 PG "relation ... does not exist"。
+    // 0 active job 放行），按 catalog 判断（DR-R8-1）。
+    if !table_exists(pool, "reindex_jobs").await? {
+        return Ok(());
+    }
     let repo = ReindexJobRepo::new_with_storage(pool.clone());
-    let rows = match repo.list_running().await {
-        Ok(rows) => rows,
-        Err(StorageError::Sqlx(error)) if is_missing_reindex_jobs_table_error(&error) => {
-            return Ok(());
-        }
-        Err(error) => return Err(CliError::Storage(error)),
-    };
+    let rows = repo.list_running().await.map_err(CliError::Storage)?;
     if rows.is_empty() {
         return Ok(());
     }
@@ -115,13 +172,6 @@ pub(crate) async fn assert_no_running_reindex(pool: &StoragePool) -> Result<(), 
         count: job_ids.len(),
         job_ids,
     })
-}
-
-/// 识别"reindex_jobs 表不存在"错误的跨方言文本。SQLite 报
-/// `no such table: reindex_jobs`；PG 报 `relation "reindex_jobs" does not exist`。
-fn is_missing_reindex_jobs_table_error(error: &sqlx::Error) -> bool {
-    let msg = error.to_string();
-    msg.contains("no such table") || msg.contains("does not exist")
 }
 
 /// W11-P3-A-fix1.H1：按 `loaded.app.database.driver` + `loaded.env.database_url`
@@ -226,6 +276,38 @@ mod tests {
         assert_no_running_reindex(&StoragePool::Sqlite(pool.clone()))
             .await
             .expect("no active job → Ok");
+    }
+
+    /// Before migration 0002 there is no `reindex_jobs` table: no job can be
+    /// active, the gate passes (decided by the catalog, DR-R8-1).
+    #[tokio::test]
+    async fn a_database_without_reindex_jobs_passes_gate() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pool = build_sqlite_pool(&dir.path().join("fresh.sqlite"), 1, 5_000)
+            .await
+            .expect("pool");
+        assert_no_running_reindex(&StoragePool::Sqlite(pool))
+            .await
+            .expect("no reindex_jobs table → Ok");
+    }
+
+    /// DR-R8-1: when the table exists, a failing query is an error, never
+    /// "no active job". (The old text match folded any PostgreSQL message
+    /// containing "does not exist", e.g. a missing column, into a pass.)
+    #[tokio::test]
+    async fn a_failing_reindex_jobs_query_does_not_pass_gate() {
+        let (_dir, pool) = make_test_pool().await;
+        sqlx::raw_sql(
+            "ALTER TABLE reindex_jobs RENAME TO reindex_jobs_moved; \
+             CREATE TABLE reindex_jobs (id INTEGER PRIMARY KEY);",
+        )
+        .execute(&pool)
+        .await
+        .expect("replace reindex_jobs");
+        let error = assert_no_running_reindex(&StoragePool::Sqlite(pool))
+            .await
+            .expect_err("a broken table must not pass the gate");
+        assert!(matches!(error, CliError::Storage(_)), "{error:?}");
     }
 
     #[tokio::test]
@@ -346,6 +428,147 @@ mod tests {
                 assert_eq!(sorted, expected);
             }
             other => panic!("expected block, got {other:?}"),
+        }
+    }
+
+    // ── DR-S1: `migrate check` exactness ──────────────────────────────
+    // Versions are derived from the embedded up scripts, never hard-coded,
+    // so a later migration does not invalidate these tests.
+
+    fn embedded_up_versions() -> Vec<i64> {
+        sqlx::migrate!("../../migrations/sqlite")
+            .iter()
+            .filter(|migration| migration.migration_type.is_up_migration())
+            .map(|migration| migration.version)
+            .collect()
+    }
+
+    /// A database migrated up to `target` (inclusive) only.
+    async fn make_pool_up_to(target: i64) -> (tempfile::TempDir, sqlx::SqlitePool) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pool = build_sqlite_pool(&dir.path().join("partial.sqlite"), 1, 5_000)
+            .await
+            .expect("pool");
+        sqlx::migrate!("../../migrations/sqlite")
+            .run_to(target, &pool)
+            .await
+            .expect("partial migrations");
+        (dir, pool)
+    }
+
+    #[tokio::test]
+    async fn check_passes_on_the_exact_embedded_history() {
+        let (_dir, pool) = make_test_pool().await;
+        let summary = check_pool(&StoragePool::Sqlite(pool))
+            .await
+            .expect("exact history → Ok");
+        assert_eq!(summary.applied_versions, embedded_up_versions());
+        assert_eq!(
+            summary.current_version,
+            embedded_up_versions().last().copied()
+        );
+    }
+
+    #[tokio::test]
+    async fn check_lists_each_pending_version_once() {
+        let versions = embedded_up_versions();
+        let latest = *versions.last().expect("embedded migrations");
+        let previous = versions[versions.len() - 2];
+        let (_dir, pool) = make_pool_up_to(previous).await;
+
+        let error = check_pool(&StoragePool::Sqlite(pool))
+            .await
+            .expect_err("one migration pending");
+        match error {
+            CliError::MigrateCheckPending {
+                pending,
+                applied_count,
+            } => {
+                // Up and down scripts share a version; it is listed once.
+                assert_eq!(pending, vec![latest]);
+                assert_eq!(applied_count, versions.len() - 1);
+            }
+            other => panic!("expected MigrateCheckPending, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn check_rejects_a_checksum_mismatch() {
+        let (_dir, pool) = make_test_pool().await;
+        let first = embedded_up_versions()[0];
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = X'00' WHERE version = ?")
+            .bind(first)
+            .execute(&pool)
+            .await
+            .expect("tamper checksum");
+
+        let error = check_pool(&StoragePool::Sqlite(pool))
+            .await
+            .expect_err("checksum drift must not exit 0");
+        assert_eq!(error.error_kind(), "migrate_check_drift");
+        assert!(matches!(
+            error.exit_code(),
+            crate::exit_code::ExitCode::RuntimeError
+        ));
+        assert!(
+            error.display_user().contains("checksum mismatch"),
+            "{}",
+            error.display_user()
+        );
+    }
+
+    #[tokio::test]
+    async fn check_rejects_an_unknown_extra_version() {
+        let (_dir, pool) = make_test_pool().await;
+        let extra = embedded_up_versions().last().copied().expect("embedded") + 1;
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+             VALUES (?, 'from a newer build', TRUE, X'00', 0)",
+        )
+        .bind(extra)
+        .execute(&pool)
+        .await
+        .expect("extra version row");
+
+        let error = check_pool(&StoragePool::Sqlite(pool))
+            .await
+            .expect_err("a version this build does not know must not exit 0");
+        assert_eq!(error.error_kind(), "migrate_check_drift");
+        assert_eq!(error.command_name(), "migrate");
+    }
+
+    /// DR-R8-1: drift and pending together report drift. Before, a database
+    /// one migration behind with a tampered or failed earlier row reported
+    /// `migrate_check_pending` and the operator ran `migrate run`.
+    #[tokio::test]
+    async fn check_reports_drift_before_pending() {
+        let versions = embedded_up_versions();
+        let previous = versions[versions.len() - 2];
+        for (tamper, needle) in [
+            (
+                "UPDATE _sqlx_migrations SET checksum = X'00' WHERE version = ?",
+                "checksum mismatch",
+            ),
+            (
+                "UPDATE _sqlx_migrations SET success = FALSE WHERE version = ?",
+                "recorded as failed",
+            ),
+        ] {
+            let (_dir, pool) = make_pool_up_to(previous).await;
+            sqlx::query(tamper)
+                .bind(versions[0])
+                .execute(&pool)
+                .await
+                .expect("tamper");
+            let error = check_pool(&StoragePool::Sqlite(pool))
+                .await
+                .expect_err("drift + pending must not pass");
+            assert_eq!(error.error_kind(), "migrate_check_drift", "{tamper}");
+            assert!(
+                error.display_user().contains(needle),
+                "{tamper}: {}",
+                error.display_user()
+            );
         }
     }
 }

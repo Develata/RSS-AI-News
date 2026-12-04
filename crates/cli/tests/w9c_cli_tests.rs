@@ -464,6 +464,7 @@ fn publish_summary() -> PublishCommandSummary {
             verdict: StageVerdict::Ok,
         }],
         forced: false,
+        from_record: None,
     }
 }
 
@@ -559,6 +560,10 @@ fn backfill_summary() -> BackfillCommandSummary {
         date_to: None,
         feed_entries_examined: 0,
         feed_entries_reset: 0,
+        feed_entries_discovered_reset: 0,
+        feed_entries_discovered_skipped: 0,
+        include_legacy_discovered: false,
+        publish_skipped_repair: None,
         new_prompt_version_id: Some(9),
         new_prompt_version_tag: Some("backfill-1700000000".to_string()),
         model_id: Some("gpt-4o-mini".to_string()),

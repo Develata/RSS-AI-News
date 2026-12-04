@@ -3,7 +3,10 @@ use std::fs;
 use clap::Parser;
 use rss_ai_news_cli::{
     args::{Cli, Command},
-    commands::reindex::{self, ReindexMode},
+    commands::{
+        backfill::{self, BackfillCommandSummary},
+        reindex::{self, ReindexMode},
+    },
 };
 use rss_ai_news_storage::{StoragePool, build_sqlite_pool, run_migrations};
 use tempfile::TempDir;
@@ -404,5 +407,146 @@ async fn link_hash_reindex_resumes_when_only_the_reserved_normalizer_version_cha
         .expect("an unchanged algorithm resumes");
 
     assert_eq!(summary.per_target[0].reindex_job_id, crashed);
+    pool.close().await;
+}
+
+// ── DR-S3: the reindex exclusion covers every write entry ─────────────
+// Versions come from the embedded migrator (never hard-coded), so a later
+// migration does not invalidate these tests.
+
+fn embedded_up_versions() -> Vec<i64> {
+    sqlx::migrate!("../../migrations/sqlite")
+        .iter()
+        .filter(|migration| migration.migration_type.is_up_migration())
+        .map(|migration| migration.version)
+        .collect()
+}
+
+async fn applied_versions(pool: &sqlx::SqlitePool) -> Vec<i64> {
+    sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success ORDER BY version")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+fn cli_with(temp: &TempDir, command: &[&str]) -> Cli {
+    let config_dir = temp.path().join("config");
+    let db_path = temp.path().join("rss.sqlite");
+    let mut argv = vec![
+        "rss-ai-news",
+        "--config-dir",
+        config_dir.to_str().unwrap(),
+        "--db-path",
+        db_path.to_str().unwrap(),
+    ];
+    argv.extend_from_slice(command);
+    Cli::try_parse_from(argv).unwrap()
+}
+
+async fn run_backfill_extract(
+    temp: &TempDir,
+) -> Result<BackfillCommandSummary, rss_ai_news_cli::error::CliError> {
+    let cli = cli_with(temp, &["backfill", "--target", "extract"]);
+    let Command::Backfill(args) = &cli.command else {
+        unreachable!()
+    };
+    backfill::run(&cli, args).await
+}
+
+/// A write command (`backfill`, through `open_write_storage` like `run`)
+/// must not apply pending migrations while a reindex job is active, the
+/// same rule as `migrate run`; `reindex --abort` — the remedy the error
+/// names — still works and does not migrate; afterwards the write command
+/// migrates.
+#[tokio::test]
+async fn pending_migrations_wait_for_an_active_reindex_job_and_abort_unblocks_them() {
+    use rss_ai_news_cli::error::CliError;
+
+    let (temp, _) = fixture();
+    let ups = embedded_up_versions();
+    let latest = *ups.last().unwrap();
+    let pool = build_sqlite_pool(&temp.path().join("rss.sqlite"), 1, 5_000)
+        .await
+        .unwrap();
+    sqlx::migrate!("../../migrations/sqlite")
+        .run_to(ups[ups.len() - 2], &pool)
+        .await
+        .unwrap();
+    let job = crashed_categories_job(&pool, "dr-s3").await;
+
+    let error = run_backfill_extract(&temp)
+        .await
+        .expect_err("an active reindex job blocks the pending migration");
+    match &error {
+        CliError::PendingMigrationsBlockedByRunningReindex { pending, job_ids } => {
+            assert_eq!(pending, &vec![latest]);
+            assert_eq!(job_ids, &vec![job]);
+        }
+        other => panic!("expected PendingMigrationsBlockedByRunningReindex, got {other:?}"),
+    }
+    assert_eq!(
+        error.error_kind(),
+        "pending_migrations_blocked_by_running_reindex"
+    );
+    assert!(matches!(
+        error.exit_code(),
+        rss_ai_news_cli::exit_code::ExitCode::RuntimeError
+    ));
+    assert!(error.display_user().contains("reindex --abort"));
+    assert_eq!(
+        applied_versions(&pool).await,
+        ups[..ups.len() - 1].to_vec(),
+        "the refused writer left the schema as it was"
+    );
+
+    let job_text = job.to_string();
+    let abort = cli_with(&temp, &["reindex", "--abort", &job_text]);
+    let Command::Reindex(args) = &abort.command else {
+        unreachable!()
+    };
+    reindex::run(&abort, args)
+        .await
+        .expect("reindex --abort is not blocked by the pending migration");
+    let state: String = sqlx::query_scalar("SELECT state FROM reindex_jobs WHERE id = ?")
+        .bind(job)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "aborted");
+    assert_eq!(
+        applied_versions(&pool).await,
+        ups[..ups.len() - 1].to_vec(),
+        "abort does not migrate"
+    );
+
+    run_backfill_extract(&temp)
+        .await
+        .expect("with the job aborted the writer migrates");
+    assert_eq!(applied_versions(&pool).await, ups);
+    pool.close().await;
+}
+
+/// The gate applies only when migrations are pending: with the schema
+/// current, an active reindex job does not stop ordinary writers.
+#[tokio::test]
+async fn an_active_reindex_job_does_not_block_writers_when_nothing_is_pending() {
+    let (temp, _) = fixture();
+    let pool = build_sqlite_pool(&temp.path().join("rss.sqlite"), 1, 5_000)
+        .await
+        .unwrap();
+    run_migrations(&StoragePool::Sqlite(pool.clone()))
+        .await
+        .unwrap();
+    let job = crashed_categories_job(&pool, "dr-s3-current").await;
+
+    run_backfill_extract(&temp)
+        .await
+        .expect("nothing pending → no gate");
+    let state: String = sqlx::query_scalar("SELECT state FROM reindex_jobs WHERE id = ?")
+        .bind(job)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "running");
     pool.close().await;
 }

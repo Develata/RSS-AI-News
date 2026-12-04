@@ -32,13 +32,32 @@ pub enum CliError {
     /// cli-semantics §4.8 line 312：`migrate run` 与 `running` reindex_job
     /// 互斥——规则升级走 reindex、schema 升级走 migrate，二者职责边界明确。
     /// migrate run 启动时若存在 `pending`/`running` 状态的 reindex_jobs 则
-    /// 拒绝执行；用户应当先等 reindex 完成或 `reindex --abort <id>`。
+    /// 拒绝执行：`reindex --abort <id>`，或先把 job 跑完。有待应用迁移时本二进制
+    /// 续跑不了这些 job（`reindex --target` 同样受 DR-S3 的门控），只能在停写者之前
+    /// 用旧版二进制跑完。
     /// 归为 RuntimeError → exit 1（操作前提不满足，非参数错）。
     #[error(
         "migrate run blocked: {count} reindex job(s) still active — \
-         abort them with `reindex --abort <id>` first; ids: {job_ids:?}"
+         abort them with `reindex --abort <id>`, or finish them first \
+         (while migrations are pending, only the previous binary can); ids: {job_ids:?}"
     )]
     MigrateBlockedByRunningReindex { job_ids: Vec<i64>, count: usize },
+    /// DR-S3：写命令打开库时有待应用迁移，但存在 `pending`/`running` 的
+    /// reindex_jobs。与显式 `migrate run` 同一互斥：schema 不动，命令不执行。
+    /// 这些 job 在新二进制上也续跑不了（`reindex --target` 走同一道门），
+    /// 只能用本二进制 abort，或在停写者之前用旧版二进制跑完。
+    /// 归为 RuntimeError → exit 1。
+    #[error(
+        "{pending_count} pending migration(s) {pending:?} not applied: {count} reindex job(s) still active — \
+         this binary cannot resume them while migrations are pending: abort them with \
+         `reindex --abort <id>`, or finish them with the previous binary, then run `migrate run`; ids: {job_ids:?}",
+        pending_count = pending.len(),
+        count = job_ids.len()
+    )]
+    PendingMigrationsBlockedByRunningReindex {
+        pending: Vec<i64>,
+        job_ids: Vec<i64>,
+    },
     /// codex P4 评审 MEDIUM-2 修复：`migrate check` 检测到代码内嵌 migration
     /// 与数据库 `_sqlx_migrations` 表存在 drift（有未应用的版本号）。归为
     /// RuntimeError → exit 1（操作前提不满足，CI / 部署脚本据此触发 migrate run）。
@@ -51,6 +70,13 @@ pub enum CliError {
         pending: Vec<i64>,
         applied_count: usize,
     },
+    /// DR-S1：没有待应用版本，但数据库迁移历史与代码内嵌不完全一致（checksum 不同、
+    /// 有代码不认识的额外版本、或有未成功的行）。写命令打开库时 sqlx 会拒绝这种库，
+    /// 所以 check 不能报 0。归为 RuntimeError → exit 1。
+    #[error(
+        "migrate check: migration history drift: {detail} — the database does not match this build's migrations"
+    )]
+    MigrateCheckDrift { detail: String },
     #[error("recent-entries requires --category")]
     RecentEntriesCategoryRequired,
     #[error(
@@ -70,12 +96,52 @@ pub enum CliError {
         "reindex upgrades global rules and cannot be restricted by --category; remove --category"
     )]
     ReindexCategoryFilterUnsupported,
+    /// DR-R8-2: a `backfill` flag given with the target it does not apply
+    /// to (`--repair-publish-skipped` is `--target ai` only,
+    /// `--include-legacy-discovered` `--target extract` only). Refused before
+    /// the configuration is loaded or the database opened, so a mistyped
+    /// command neither runs a different operation nor migrates the database.
+    #[error(
+        "backfill {flag} only applies to --target {applies_to} (got --target {target}); nothing was run"
+    )]
+    BackfillFlagRequiresTarget {
+        flag: &'static str,
+        applies_to: &'static str,
+        target: &'static str,
+    },
     #[error("replay artifact not found: {kind}/{key}")]
     ReplayArtifactNotFound { kind: String, key: String },
     #[error("publish record not found: {idempotency_key}")]
     PublishRecordNotFound { idempotency_key: String },
     #[error("publish record is in conflicting state: {state}")]
     PublishConflict { state: String },
+    /// R11-5: `rebuild-report --output <path>` where the path exists and is
+    /// not a regular file; nothing was written, the path was never opened.
+    /// `flag` is the one the path came from (`--output`, or
+    /// `--to-registered-path` since R21-2).
+    #[error("rebuild-report {flag} {path}: a {kind}, not a regular file")]
+    RebuildOutputNotARegularFile {
+        flag: &'static str,
+        path: String,
+        kind: &'static str,
+    },
+    /// R21-1: `publish --from-record` with `--category` or `--date`, which
+    /// the record supplies. Refused before the configuration is loaded.
+    #[error(
+        "publish --from-record takes the category and the date from the record; remove {flag}; nothing was run"
+    )]
+    PublishFromRecordConflict { flag: &'static str },
+    /// R21-2: `rebuild-report --to-registered-path` for a record whose
+    /// registered report path cannot be written; nothing was written.
+    #[error(
+        "rebuild-report --to-registered-path: {reason}; nothing was written (stop and hand off)"
+    )]
+    RebuildRegisteredPathUnusable { reason: String },
+    /// R22 (X1): `database-identity` opened a database it cannot identify
+    /// (an in-memory SQLite database, a main file that is not a regular one,
+    /// an unexpected PostgreSQL value).
+    #[error("database-identity: {reason}")]
+    DatabaseIdentityRefused { reason: String },
 }
 
 impl CliError {
@@ -90,14 +156,23 @@ impl CliError {
             Self::ReindexAbortInvalidJobId { .. } => "reindex_abort_invalid_job_id",
             Self::ReindexTargetRequired => "reindex_target_required",
             Self::ReindexCategoryFilterUnsupported => "reindex_category_filter_unsupported",
+            Self::BackfillFlagRequiresTarget { .. } => "backfill_flag_requires_target",
             Self::MigrateBlockedByRunningReindex { .. } => "migrate_blocked_by_running_reindex",
+            Self::PendingMigrationsBlockedByRunningReindex { .. } => {
+                "pending_migrations_blocked_by_running_reindex"
+            }
             Self::MigrateCheckPending { .. } => "migrate_check_pending",
+            Self::MigrateCheckDrift { .. } => "migrate_check_drift",
             Self::RecentEntriesCategoryRequired => "recent_entries_category_required",
             Self::RecentEntriesMigrationPending { .. } => "recent_entries_migration_pending",
             Self::RecentEntriesMigrationDrift { .. } => "recent_entries_migration_drift",
             Self::ReplayArtifactNotFound { .. } => "replay_artifact_not_found",
             Self::PublishRecordNotFound { .. } => "publish_record_not_found",
             Self::PublishConflict { .. } => "publish_conflict",
+            Self::RebuildOutputNotARegularFile { .. } => "rebuild_output_not_a_regular_file",
+            Self::PublishFromRecordConflict { .. } => "publish_from_record_conflict",
+            Self::RebuildRegisteredPathUnusable { .. } => "rebuild_registered_path_unusable",
+            Self::DatabaseIdentityRefused { .. } => "database_identity_refused",
         }
     }
 
@@ -110,19 +185,26 @@ impl CliError {
             // 没接住的输入校验失败，归类参数错误。
             Self::ReindexTargetRequired
             | Self::ReindexCategoryFilterUnsupported
+            | Self::BackfillFlagRequiresTarget { .. }
             | Self::ReindexAbortInvalidJobId { .. }
             | Self::RecentEntriesCategoryRequired
+            | Self::PublishFromRecordConflict { .. }
             | Self::DryRunUnsupported { .. } => ExitCode::UserError,
             Self::Runtime(_)
             | Self::Io(_)
             | Self::Storage(_)
             | Self::MigrateBlockedByRunningReindex { .. }
+            | Self::PendingMigrationsBlockedByRunningReindex { .. }
             | Self::MigrateCheckPending { .. }
+            | Self::MigrateCheckDrift { .. }
             | Self::RecentEntriesMigrationPending { .. }
             | Self::RecentEntriesMigrationDrift { .. }
             | Self::ReplayArtifactNotFound { .. }
             | Self::PublishRecordNotFound { .. }
-            | Self::PublishConflict { .. } => ExitCode::RuntimeError,
+            | Self::PublishConflict { .. }
+            | Self::RebuildOutputNotARegularFile { .. }
+            | Self::RebuildRegisteredPathUnusable { .. }
+            | Self::DatabaseIdentityRefused { .. } => ExitCode::RuntimeError,
         }
     }
 
@@ -145,11 +227,10 @@ impl CliError {
             Self::ReindexTargetRequired => {
                 "reindex requires --target unless --abort is given".to_string()
             }
-            Self::ReindexCategoryFilterUnsupported => self.to_string(),
-            Self::MigrateBlockedByRunningReindex { job_ids, count } => format!(
-                "migrate run blocked: {count} reindex job(s) still active — \
-                 abort them with `reindex --abort <id>` first; ids: {job_ids:?}"
-            ),
+            Self::ReindexCategoryFilterUnsupported | Self::BackfillFlagRequiresTarget { .. } => {
+                self.to_string()
+            }
+            Self::MigrateBlockedByRunningReindex { .. } => self.to_string(),
             Self::MigrateCheckPending {
                 pending,
                 applied_count,
@@ -158,6 +239,8 @@ impl CliError {
                  pending: {pending:?}, applied: {applied_count}",
                 pending.len()
             ),
+            Self::MigrateCheckDrift { .. }
+            | Self::PendingMigrationsBlockedByRunningReindex { .. } => self.to_string(),
             Self::RecentEntriesCategoryRequired => "recent-entries requires --category".to_string(),
             Self::RecentEntriesMigrationPending { pending } => format!(
                 "recent-entries blocked by {} pending migration version(s) — \
@@ -177,6 +260,14 @@ impl CliError {
             Self::PublishConflict { state } => {
                 format!("publish record is in conflicting state: {state}")
             }
+            Self::RebuildOutputNotARegularFile { flag, path, kind } => format!(
+                "rebuild-report {flag} {path}: it is a {kind}, not a regular file; nothing was \
+                 written and it was not opened (inspect it; replace or remove it only deliberately, \
+                 then run again)"
+            ),
+            Self::PublishFromRecordConflict { .. }
+            | Self::RebuildRegisteredPathUnusable { .. }
+            | Self::DatabaseIdentityRefused { .. } => self.to_string(),
         };
         let header_safe = redact_authorization_header(&message);
         match redact_url_userinfo(&header_safe) {
@@ -195,14 +286,19 @@ impl CliError {
             Self::ReindexAbortInvalidJobId { .. }
             | Self::ReindexTargetRequired
             | Self::ReindexCategoryFilterUnsupported => "reindex",
-            Self::MigrateBlockedByRunningReindex { .. } | Self::MigrateCheckPending { .. } => {
-                "migrate"
-            }
+            Self::BackfillFlagRequiresTarget { .. } => "backfill",
+            Self::MigrateBlockedByRunningReindex { .. }
+            | Self::MigrateCheckPending { .. }
+            | Self::MigrateCheckDrift { .. } => "migrate",
             Self::RecentEntriesCategoryRequired
             | Self::RecentEntriesMigrationPending { .. }
             | Self::RecentEntriesMigrationDrift { .. } => "recent-entries",
             Self::ReplayArtifactNotFound { .. } => "replay",
-            Self::PublishRecordNotFound { .. } | Self::PublishConflict { .. } => "publish",
+            Self::PublishRecordNotFound { .. }
+            | Self::PublishConflict { .. }
+            | Self::PublishFromRecordConflict { .. } => "publish",
+            Self::RebuildRegisteredPathUnusable { .. } => "rebuild-report",
+            Self::DatabaseIdentityRefused { .. } => "database-identity",
             _ => "unknown",
         }
     }

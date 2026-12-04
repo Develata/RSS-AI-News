@@ -1,19 +1,118 @@
 //! [`PublishFlow`] 的 store_local 阶段：claim → 渲染 → 落本地 → 推进/终态。
 
 use rss_ai_news_domain::error::ClassifiedError;
+use rss_ai_news_publish::{PublishError, StagedRename};
 use rss_ai_news_report::RenderConfig;
 use rss_ai_news_storage::{
-    ClaimRequest, PublishAdvanceExtras, PublishState, PublishTimestampField,
-    TerminalAdvanceOutcome, TerminalAdvanceStatus, build_owner_id, lease_expires_at,
+    ClaimRequest, LocalPathHolder, LocalStoreCommit, LocalStoreOutcome, PublishAdvanceExtras,
+    PublishState, PublishTimestampField, TerminalAdvanceOutcome, TerminalAdvanceStatus,
+    build_owner_id, lease_expires_at,
 };
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
 
 use super::dto::{PublishStoreLocalOptions, PublishStoreLocalOutcome, PublishStoreLocalStatus};
 use super::{OwnershipGuard, PublishFlow, render_templates_from_ctx, rendered_timestamp};
+use crate::RuntimeError;
 use crate::events::RunEventEmitter;
 
 const PHASE: &str = "store_local";
+/// B2: the record's report would overwrite another category's local file.
+const LOCAL_PATH_CONFLICT: &str = "local_path_conflict";
+/// R8 D2 / R9 Q8: most pending renames one maintenance pass takes; a
+/// failing one never stops the pass, and the rest are counted in an event.
+const PENDING_RENAME_LIMIT: u32 = 500;
+
+/// R10-3: why a pending local rename is still there after a maintenance
+/// pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenameLeftReason {
+    /// Committed less than one publish lease ago: its own run may still
+    /// rename it; the pass does not touch it.
+    WithinLease { lease_seconds: u64 },
+    /// Due, but not taken by this pass (at most 500 per pass).
+    NotTaken,
+    /// The temp file is gone and the path does not hold the committed report
+    /// (or is not a regular file).
+    ReportMissing,
+    /// The rename, its check, or clearing the mark failed (or the pass could
+    /// not list the pending renames).
+    Failed(String),
+}
+
+/// R10-3: one pending local rename left after
+/// [`PublishFlow::publish_maintenance`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRenameLeft {
+    pub publish_record_id: i64,
+    /// `None` = the record holds no `local_path` (R11-4).
+    pub local_path: Option<String>,
+    pub temp_path: String,
+    pub reason: RenameLeftReason,
+}
+
+impl PendingRenameLeft {
+    /// `within_lease`, `not_taken`, `report_missing` or `failed`.
+    pub fn kind(&self) -> &'static str {
+        match self.reason {
+            RenameLeftReason::WithinLease { .. } => "within_lease",
+            RenameLeftReason::NotTaken => "not_taken",
+            RenameLeftReason::ReportMissing => "report_missing",
+            RenameLeftReason::Failed(_) => "failed",
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        match &self.reason {
+            RenameLeftReason::WithinLease { lease_seconds } => format!(
+                "committed less than one publish lease ({lease_seconds} s) ago; its own run may \
+                 still rename it: stop the writers, wait one lease and run again"
+            ),
+            RenameLeftReason::NotTaken => format!(
+                "not taken by this pass (at most {PENDING_RENAME_LIMIT} per pass): run again"
+            ),
+            RenameLeftReason::ReportMissing => format!(
+                "the temp file {} is gone and the path does not hold the committed report",
+                self.temp_path
+            ),
+            RenameLeftReason::Failed(error) => format!("not completed: {error}"),
+        }
+    }
+
+    /// The command that regenerates the report, where that is the remedy
+    /// (`rebuild_command`: ID-only, R21-3).
+    pub fn rebuild_hint(&self) -> Option<String> {
+        self.local_path.as_ref()?;
+        matches!(self.reason, RenameLeftReason::ReportMissing)
+            .then(|| rebuild_command(self.publish_record_id))
+    }
+}
+
+/// R20-3: `value` as one POSIX shell word, for a command an operator copies:
+/// single-quoted, each `'` written `'\''`, so a space, `$`, a backquote, `\`
+/// or `'` stays itself. `None` when it holds a control character (a path
+/// registered before T2): such a value is never printed raw in a command.
+pub(super) fn shell_word(value: &str) -> Option<String> {
+    (!value.chars().any(char::is_control)).then(|| format!("'{}'", value.replace('\'', "'\\''")))
+}
+
+/// R21-3 (W1): the command that regenerates publish record `id`'s report at
+/// the path it registered. It names no path, so nothing is copied from a
+/// display; `rebuild-report` refuses a registered path with a control
+/// character (registered before T2) and says to stop and hand off (R21-2).
+fn rebuild_command(id: i64) -> String {
+    format!("rss-ai-news rebuild-report --publish-id {id} --to-registered-path")
+}
+
+/// R10-3: what one maintenance pass did with the pending local renames.
+pub(super) struct RenamePass {
+    /// Stores committed at or before it were due.
+    cutoff: OffsetDateTime,
+    /// The due records the pass left, and why.
+    left: std::collections::HashMap<i64, RenameLeftReason>,
+    /// The pass could not list the due records.
+    listing_error: Option<String>,
+}
 
 impl PublishFlow {
     pub async fn store_local(&self, opts: PublishStoreLocalOptions) -> PublishStoreLocalOutcome {
@@ -181,87 +280,611 @@ impl PublishFlow {
         };
         let item_count = items.len() as u32;
 
-        let artifact = match self.ctx.publish_target_local.publish(&report).await {
-            Ok(artifact) => artifact,
+        // B2 / R8 D2: the report is written to a temp file next to its final
+        // path; one transaction then checks that no record of another
+        // category stored a report at that path (two categories whose
+        // templates differ only in field order, `{month}/{day}` vs
+        // `{day}/{month}`, map different dates to one file; the path is
+        // compared as stored), records the path and the pending rename and,
+        // local only, promotes the articles; only then is the temp file
+        // renamed into place. A crash before the commit leaves no report at
+        // the path and the articles unpublished; one after it leaves the
+        // pending rename, which the next run's maintenance completes.
+        let staged = match self.ctx.publish_target_local.stage_local(&report).await {
+            Ok(staged) => staged,
             Err(error) => {
-                // W15 §3：retryable 路径在 release SQL 内按预算折叠（耗尽 → failed）。
-                let mut budget_exhausted = false;
-                let release_result = if error.is_retryable() {
-                    self.ctx
-                        .publish_record_repo
-                        .release_retryable_failure(
-                            claimed.id,
-                            &owner,
-                            &error.display_user(),
-                            error.error_kind(),
-                            self.ctx.retry.publish_max_attempts,
-                            now,
-                        )
-                        .await
-                        .map(|outcome| {
-                            budget_exhausted = outcome.exhausted;
-                            outcome.released
-                        })
-                } else {
-                    self.ctx
-                        .publish_record_repo
-                        .release_permanent_failure(
-                            claimed.id,
-                            &owner,
-                            &error.display_user(),
-                            error.error_kind(),
-                            now,
-                        )
-                        .await
-                };
-                if let Err(persist_err) = release_result {
-                    tracing::warn!(
-                        publish_record_id = claimed.id,
-                        phase = "store_local.target_publish",
-                        retryable = error.is_retryable(),
-                        ?persist_err,
-                        "release_*_failure 持久化失败；保留上游错误向上抛（F15-fix4）"
-                    );
+                return self
+                    .release_local_write_failure(
+                        claimed.id, &owner, &error, item_count, now, &emitter,
+                    )
+                    .await;
+            }
+        };
+        let (local_path, pending_rename, extras) = match staged {
+            Some(staged) => (
+                Some(staged.local_path),
+                Some(staged.temp_path),
+                PublishAdvanceExtras::default(),
+            ),
+            None => {
+                // A target that cannot stage writes in place first.
+                match self.ctx.publish_target_local.publish(&report).await {
+                    Ok(artifact) => (
+                        artifact.local_path.clone(),
+                        None,
+                        PublishAdvanceExtras {
+                            local_path: artifact.local_path,
+                            remote_target: artifact.remote_target,
+                            commit_sha: artifact.commit_sha,
+                        },
+                    ),
+                    Err(error) => {
+                        return self
+                            .release_local_write_failure(
+                                claimed.id, &owner, &error, item_count, now, &emitter,
+                            )
+                            .await;
+                    }
                 }
+            }
+        };
+        let local_only = claimed.remote_target.is_none();
+        let promote_article_ids: Vec<i64> = if local_only {
+            items.into_iter().map(|item| item.article_id).collect()
+        } else {
+            Vec::new()
+        };
+        let Some(local_path) = local_path else {
+            // No local file (a target that records none): nothing to hold.
+            return self
+                .advance_without_local_file(
+                    claimed.id,
+                    &owner,
+                    local_only,
+                    promote_article_ids,
+                    extras,
+                    item_count,
+                    now,
+                    &emitter,
+                )
+                .await;
+        };
+        let to = if local_only {
+            PublishState::PublishedLocal
+        } else {
+            PublishState::StoredLocal
+        };
+        let committed = self
+            .ctx
+            .publish_record_repo
+            .commit_local_store(&LocalStoreCommit {
+                id: claimed.id,
+                owner: &owner,
+                category_key: &claimed.category_key,
+                local_path: &local_path,
+                pending_rename: pending_rename.as_deref(),
+                to,
+                promote_article_ids,
+                extras,
+                // R9 Q7: the commit's own time (the storage orders it after
+                // the path's earlier stores), not the claim's.
+                now: OffsetDateTime::now_utc(),
+            })
+            .await;
+        let discard = || async {
+            if let Some(temp) = &pending_rename {
+                self.ctx
+                    .publish_target_local
+                    .discard_staged_local(temp)
+                    .await;
+            }
+        };
+        let outcome = |status| PublishStoreLocalOutcome {
+            publish_record_id: claimed.id,
+            status,
+            local_path: Some(local_path.clone()),
+            item_count,
+        };
+        match committed {
+            Ok(LocalStoreOutcome::Committed) => {}
+            Ok(LocalStoreOutcome::HeldBy(holder)) => {
+                discard().await;
+                return self
+                    .refuse_local_path(
+                        &claimed.category_key,
+                        claimed.id,
+                        &owner,
+                        &local_path,
+                        &holder,
+                        item_count,
+                        now,
+                        &emitter,
+                    )
+                    .await;
+            }
+            Ok(LocalStoreOutcome::PublishRecordConflict) => {
+                discard().await;
+                return outcome(PublishStoreLocalStatus::Conflicted);
+            }
+            Ok(LocalStoreOutcome::ArticleStateConflict { article_id }) => {
+                discard().await;
+                return outcome(PublishStoreLocalStatus::ArticleConflict { article_id });
+            }
+            Err(error) => {
+                // The commit may have landed (a lost acknowledgement): the
+                // temp file is kept for its pending rename.
+                return outcome(PublishStoreLocalStatus::Failed {
+                    error_kind: error.error_kind().to_string(),
+                });
+            }
+        }
+        if let Some(temp) = &pending_rename {
+            self.finish_pending_rename(claimed.id, temp, &local_path, &emitter)
+                .await;
+        }
+        if local_only {
+            emitter
+                .emit(
+                    "publish_succeeded",
+                    "info",
+                    Some("publish_record"),
+                    Some(claimed.id),
+                    "published locally",
+                    Some(json!({
+                        "phase": "store_local",
+                        "mode": "local_only",
+                        "item_count": item_count
+                    })),
+                )
+                .await;
+            outcome(PublishStoreLocalStatus::PublishedLocal)
+        } else {
+            outcome(PublishStoreLocalStatus::StoredLocal)
+        }
+    }
+
+    /// R8 D2: renames the committed record's temp file into place and
+    /// clears its pending rename; a failed rename (or directory sync) is
+    /// reported and left to the next run's maintenance (the record is
+    /// committed either way). R9 Q5: a temp file that is gone clears the
+    /// pending rename only when the path holds the committed report;
+    /// otherwise it is kept and the missing report reported.
+    async fn finish_pending_rename(
+        &self,
+        publish_record_id: i64,
+        temp: &str,
+        local_path: &str,
+        emitter: &RunEventEmitter<'_>,
+    ) -> Option<RenameLeftReason> {
+        match self
+            .ctx
+            .publish_target_local
+            .commit_staged_local(temp, local_path)
+            .await
+        {
+            Ok(StagedRename::Missing) => {
                 emitter
                     .emit(
-                        "publish_failed",
-                        "error",
+                        "publish_local_file_missing",
+                        "warn",
                         Some("publish_record"),
-                        Some(claimed.id),
-                        &error.display_user(),
+                        Some(publish_record_id),
+                        &format!(
+                            "the report of publish record {publish_record_id} is not in place at \
+                             {} and its temp file is gone; regenerate it with `{}` (the pending \
+                             rename is kept until the report is in place)",
+                            // Escaped when it holds a control character (before T2).
+                            match shell_word(local_path) {
+                                Some(_) => local_path.to_string(),
+                                None => format!("{local_path:?}"),
+                            },
+                            rebuild_command(publish_record_id)
+                        ),
                         Some(json!({
                             "phase": "store_local",
-                            "error_kind": error.error_kind(),
-                            "budget_exhausted": budget_exhausted
+                            "local_path": local_path,
+                            "temp_path": temp,
                         })),
                     )
                     .await;
-                return PublishStoreLocalOutcome {
-                    publish_record_id: claimed.id,
-                    status: PublishStoreLocalStatus::Failed {
-                        error_kind: error.error_kind().to_string(),
-                    },
-                    local_path: None,
-                    item_count,
-                };
+                Some(RenameLeftReason::ReportMissing)
+            }
+            Ok(StagedRename::Renamed | StagedRename::AlreadyInPlace) => {
+                match self
+                    .ctx
+                    .publish_record_repo
+                    .clear_pending_rename(publish_record_id, temp)
+                    .await
+                {
+                    Ok(_) => None,
+                    Err(error) => {
+                        tracing::warn!(
+                            publish_record_id,
+                            ?error,
+                            "pending rename done but not cleared; the next run clears it"
+                        );
+                        Some(RenameLeftReason::Failed(format!(
+                            "renamed, but the mark was not cleared: {}",
+                            error.display_user()
+                        )))
+                    }
+                }
+            }
+            Err(error) => {
+                emitter
+                    .emit(
+                        "publish_local_rename_pending",
+                        "warn",
+                        Some("publish_record"),
+                        Some(publish_record_id),
+                        &format!(
+                            "report recorded but not yet in place at {local_path}: {}; later \
+                             maintenance runs retry it; while the cause of a refusal remains the \
+                             mark stays, unless a newer commit of the same path supersedes it",
+                            error.display_user()
+                        ),
+                        Some(json!({
+                            "phase": "store_local",
+                            "local_path": local_path,
+                            "temp_path": temp,
+                            "error_kind": error.error_kind(),
+                        })),
+                    )
+                    .await;
+                Some(RenameLeftReason::Failed(error.display_user()))
+            }
+        }
+    }
+
+    /// R8 D2 maintenance: completes the renames of local stores committed
+    /// longer than a publish lease ago (their own run is over; the commit
+    /// time is the store's `local_stored_at`, R9 Q7): the temp file is
+    /// renamed into place, or discarded when a later store recorded the same
+    /// path. A report that is not in place while its temp file is gone is
+    /// reported (R9 Q5): `rebuild-report --publish-id <id>` regenerates it.
+    /// R9 Q8: one failing rename never stops the pass; at most
+    /// [`PENDING_RENAME_LIMIT`] are taken, the rest counted in an event.
+    pub(super) async fn complete_pending_renames(
+        &self,
+        emitter: &RunEventEmitter<'_>,
+    ) -> RenamePass {
+        let cutoff = OffsetDateTime::now_utc()
+            - Duration::seconds(
+                i64::try_from(self.ctx.lease.publish_duration_seconds).unwrap_or(i64::MAX),
+            );
+        let mut pass = RenamePass {
+            cutoff,
+            left: std::collections::HashMap::new(),
+            listing_error: None,
+        };
+        let pending = match self
+            .ctx
+            .publish_record_repo
+            .list_pending_renames(cutoff, PENDING_RENAME_LIMIT)
+            .await
+        {
+            Ok(pending) => pending,
+            Err(error) => {
+                tracing::warn!(?error, "listing pending local renames failed");
+                pass.listing_error = Some(error.display_user());
+                return pass;
             }
         };
+        if pending.len() >= PENDING_RENAME_LIMIT as usize {
+            self.report_unprocessed_renames(cutoff, pending.len(), emitter)
+                .await;
+        }
+        for rename in pending {
+            if rename.superseded {
+                self.ctx
+                    .publish_target_local
+                    .discard_staged_local(&rename.temp_path)
+                    .await;
+                if let Err(error) = self
+                    .ctx
+                    .publish_record_repo
+                    .clear_pending_rename(rename.id, &rename.temp_path)
+                    .await
+                {
+                    tracing::warn!(
+                        publish_record_id = rename.id,
+                        ?error,
+                        "pending rename not cleared"
+                    );
+                    pass.left.insert(
+                        rename.id,
+                        RenameLeftReason::Failed(format!(
+                            "superseded, but the mark was not cleared: {}",
+                            error.display_user()
+                        )),
+                    );
+                }
+                continue;
+            }
+            if let Some(reason) = self
+                .finish_pending_rename(rename.id, &rename.temp_path, &rename.local_path, emitter)
+                .await
+            {
+                pass.left.insert(rename.id, reason);
+            }
+        }
+        pass
+    }
 
-        let extras = PublishAdvanceExtras {
-            local_path: artifact.local_path.clone(),
-            remote_target: artifact.remote_target.clone(),
-            commit_sha: artifact.commit_sha.clone(),
+    /// R10-3 (`rss-ai-news publish-maintenance`): the publish maintenance
+    /// alone — lease reclaim, exhausted sweep, the pending local renames
+    /// (the same rename, final mode, fsync and content check as every stage
+    /// entry) — then every pending local rename still recorded, at any age,
+    /// with the reason it is left. Empty = none left. R11-4: the inventory
+    /// has no filter but the pending rename itself; a record without a
+    /// `local_path`, or whose `local_stored_at` is missing or unreadable, is
+    /// `failed` (the work pass could not take it).
+    pub async fn publish_maintenance(&self) -> Result<Vec<PendingRenameLeft>, RuntimeError> {
+        let emitter = RunEventEmitter {
+            run_id: &self.ctx.run.run_id,
+            stage: "publish",
+            repo: self.ctx.event_repo.as_ref(),
         };
+        let pass = self.run_publish_maintenance(&emitter).await;
+        let repo = &self.ctx.publish_record_repo;
+        let due: std::collections::HashSet<i64> = repo
+            .list_pending_renames(pass.cutoff, u32::MAX)
+            .await?
+            .into_iter()
+            .map(|rename| rename.id)
+            .collect();
+        let left = repo
+            .list_all_pending_renames()
+            .await?
+            .into_iter()
+            .map(|rename| {
+                let reason = match pass.left.get(&rename.id) {
+                    _ if rename.local_path.is_none() => RenameLeftReason::Failed(
+                        "no local_path is recorded: where its report goes is unknown".to_string(),
+                    ),
+                    _ if !rename.stored_at_valid => RenameLeftReason::Failed(
+                        "local_stored_at is missing or unreadable: when it committed is unknown"
+                            .to_string(),
+                    ),
+                    Some(reason) => reason.clone(),
+                    None if !due.contains(&rename.id) => RenameLeftReason::WithinLease {
+                        lease_seconds: self.ctx.lease.publish_duration_seconds,
+                    },
+                    None => match &pass.listing_error {
+                        Some(error) => RenameLeftReason::Failed(format!(
+                            "the pending renames could not be listed: {error}"
+                        )),
+                        None => RenameLeftReason::NotTaken,
+                    },
+                };
+                PendingRenameLeft {
+                    publish_record_id: rename.id,
+                    local_path: rename.local_path,
+                    temp_path: rename.temp_path,
+                    reason,
+                }
+            })
+            .collect();
+        Ok(left)
+    }
 
-        if claimed.remote_target.is_none() {
-            let promote_article_ids = items.into_iter().map(|item| item.article_id).collect();
+    /// R9 Q8: how many pending renames one pass did not take (counted, or
+    /// not countable), in one event.
+    async fn report_unprocessed_renames(
+        &self,
+        cutoff: OffsetDateTime,
+        taken: usize,
+        emitter: &RunEventEmitter<'_>,
+    ) {
+        let (not_processed, reason) = match self
+            .ctx
+            .publish_record_repo
+            .count_pending_renames(cutoff)
+            .await
+        {
+            Ok(total) => {
+                let rest = total.saturating_sub(taken as u64);
+                if rest == 0 {
+                    return;
+                }
+                (
+                    Some(rest),
+                    format!("{rest} more pending local renames wait for a later run"),
+                )
+            }
+            Err(error) => (
+                None,
+                format!(
+                    "more pending local renames may wait for a later run (not counted: {})",
+                    error.display_user()
+                ),
+            ),
+        };
+        emitter
+            .emit(
+                "publish_local_rename_pending",
+                "warn",
+                None,
+                None,
+                &reason,
+                Some(json!({
+                    "phase": "store_local",
+                    "not_processed": not_processed,
+                    "limit": PENDING_RENAME_LIMIT,
+                })),
+            )
+            .await;
+    }
+
+    /// A failed local write (stage or in-place): released by
+    /// classification, as before the commit nothing was recorded.
+    async fn release_local_write_failure(
+        &self,
+        publish_record_id: i64,
+        owner: &str,
+        error: &PublishError,
+        item_count: u32,
+        now: OffsetDateTime,
+        emitter: &RunEventEmitter<'_>,
+    ) -> PublishStoreLocalOutcome {
+        // W15 §3：retryable 路径在 release SQL 内按预算折叠（耗尽 → failed）。
+        let mut budget_exhausted = false;
+        let release_result = if error.is_retryable() {
+            self.ctx
+                .publish_record_repo
+                .release_retryable_failure(
+                    publish_record_id,
+                    owner,
+                    &error.display_user(),
+                    error.error_kind(),
+                    self.ctx.retry.publish_max_attempts,
+                    now,
+                )
+                .await
+                .map(|outcome| {
+                    budget_exhausted = outcome.exhausted;
+                    outcome.released
+                })
+        } else {
+            self.ctx
+                .publish_record_repo
+                .release_permanent_failure(
+                    publish_record_id,
+                    owner,
+                    &error.display_user(),
+                    error.error_kind(),
+                    // A `rendered` record holds no candidates (R6).
+                    rss_ai_news_storage::UnverifiedWriteUpdate::Keep,
+                    now,
+                )
+                .await
+        };
+        if let Err(persist_err) = release_result {
+            tracing::warn!(
+                publish_record_id,
+                phase = "store_local.target_publish",
+                retryable = error.is_retryable(),
+                ?persist_err,
+                "release_*_failure 持久化失败；保留上游错误向上抛（F15-fix4）"
+            );
+        }
+        emitter
+            .emit(
+                "publish_failed",
+                "error",
+                Some("publish_record"),
+                Some(publish_record_id),
+                &error.display_user(),
+                Some(json!({
+                    "phase": "store_local",
+                    "error_kind": error.error_kind(),
+                    "budget_exhausted": budget_exhausted
+                })),
+            )
+            .await;
+        PublishStoreLocalOutcome {
+            publish_record_id,
+            status: PublishStoreLocalStatus::Failed {
+                error_kind: error.error_kind().to_string(),
+            },
+            local_path: None,
+            item_count,
+        }
+    }
+
+    /// B2: another category's record stored its report at `local_path`;
+    /// nothing was written there, the record fails `local_path_conflict`.
+    #[allow(clippy::too_many_arguments)]
+    async fn refuse_local_path(
+        &self,
+        category_key: &str,
+        publish_record_id: i64,
+        owner: &str,
+        local_path: &str,
+        holder: &LocalPathHolder,
+        item_count: u32,
+        now: OffsetDateTime,
+        emitter: &RunEventEmitter<'_>,
+    ) -> PublishStoreLocalOutcome {
+        let message = format!(
+            "local path {local_path} already holds the report of category {} (publish record \
+             {}); category {category_key} would overwrite it. Add {{category_key}} to the path \
+             template so each category writes its own files",
+            holder.category_key, holder.id
+        );
+        if let Err(persist_err) = self
+            .ctx
+            .publish_record_repo
+            .release_permanent_failure(
+                publish_record_id,
+                owner,
+                &message,
+                LOCAL_PATH_CONFLICT,
+                // A `rendered` record holds no candidates (R6).
+                rss_ai_news_storage::UnverifiedWriteUpdate::Keep,
+                now,
+            )
+            .await
+        {
+            tracing::warn!(
+                publish_record_id,
+                phase = "store_local.local_path_check",
+                ?persist_err,
+                "release_permanent_failure 持久化失败；lease 回收仍可兜底"
+            );
+        }
+        emitter
+            .emit(
+                "publish_failed",
+                "error",
+                Some("publish_record"),
+                Some(publish_record_id),
+                &message,
+                Some(json!({
+                    "phase": "store_local",
+                    "error_kind": LOCAL_PATH_CONFLICT,
+                    "local_path": local_path,
+                    "holder_publish_record_id": holder.id,
+                    "holder_category_key": holder.category_key,
+                })),
+            )
+            .await;
+        PublishStoreLocalOutcome {
+            publish_record_id,
+            status: PublishStoreLocalStatus::Failed {
+                error_kind: LOCAL_PATH_CONFLICT.to_string(),
+            },
+            local_path: None,
+            item_count,
+        }
+    }
+
+    /// The advance of a target that writes no local file.
+    #[allow(clippy::too_many_arguments)]
+    async fn advance_without_local_file(
+        &self,
+        publish_record_id: i64,
+        owner: &str,
+        local_only: bool,
+        promote_article_ids: Vec<i64>,
+        extras: PublishAdvanceExtras,
+        item_count: u32,
+        now: OffsetDateTime,
+        emitter: &RunEventEmitter<'_>,
+    ) -> PublishStoreLocalOutcome {
+        let outcome = |status| PublishStoreLocalOutcome {
+            publish_record_id,
+            status,
+            local_path: None,
+            item_count,
+        };
+        if local_only {
             match self
                 .ctx
                 .publish_record_repo
                 .release_terminal_advance_with_articles(
-                    claimed.id,
-                    &owner,
+                    publish_record_id,
+                    owner,
                     PublishState::Rendered,
                     PublishState::PublishedLocal,
                     PublishTimestampField::LocalStoredAt,
@@ -279,7 +902,7 @@ impl PublishFlow {
                             "publish_succeeded",
                             "info",
                             Some("publish_record"),
-                            Some(claimed.id),
+                            Some(publish_record_id),
                             "published locally",
                             Some(json!({
                                 "phase": "store_local",
@@ -288,45 +911,25 @@ impl PublishFlow {
                             })),
                         )
                         .await;
-                    PublishStoreLocalOutcome {
-                        publish_record_id: claimed.id,
-                        status: PublishStoreLocalStatus::PublishedLocal,
-                        local_path: artifact.local_path,
-                        item_count,
-                    }
+                    outcome(PublishStoreLocalStatus::PublishedLocal)
                 }
                 Ok(TerminalAdvanceOutcome {
                     status: TerminalAdvanceStatus::PublishRecordConflict,
-                }) => PublishStoreLocalOutcome {
-                    publish_record_id: claimed.id,
-                    status: PublishStoreLocalStatus::Conflicted,
-                    local_path: artifact.local_path,
-                    item_count,
-                },
+                }) => outcome(PublishStoreLocalStatus::Conflicted),
                 Ok(TerminalAdvanceOutcome {
                     status: TerminalAdvanceStatus::ArticleStateConflict { article_id },
-                }) => PublishStoreLocalOutcome {
-                    publish_record_id: claimed.id,
-                    status: PublishStoreLocalStatus::ArticleConflict { article_id },
-                    local_path: artifact.local_path,
-                    item_count,
-                },
-                Err(error) => PublishStoreLocalOutcome {
-                    publish_record_id: claimed.id,
-                    status: PublishStoreLocalStatus::Failed {
-                        error_kind: error.error_kind().to_string(),
-                    },
-                    local_path: artifact.local_path,
-                    item_count,
-                },
+                }) => outcome(PublishStoreLocalStatus::ArticleConflict { article_id }),
+                Err(error) => outcome(PublishStoreLocalStatus::Failed {
+                    error_kind: error.error_kind().to_string(),
+                }),
             }
         } else {
             match self
                 .ctx
                 .publish_record_repo
                 .release_advance(
-                    claimed.id,
-                    &owner,
+                    publish_record_id,
+                    owner,
                     PublishState::Rendered,
                     PublishState::StoredLocal,
                     PublishTimestampField::LocalStoredAt,
@@ -335,27 +938,92 @@ impl PublishFlow {
                 )
                 .await
             {
-                Ok(true) => PublishStoreLocalOutcome {
-                    publish_record_id: claimed.id,
-                    status: PublishStoreLocalStatus::StoredLocal,
-                    local_path: artifact.local_path,
-                    item_count,
-                },
-                Ok(false) => PublishStoreLocalOutcome {
-                    publish_record_id: claimed.id,
-                    status: PublishStoreLocalStatus::Conflicted,
-                    local_path: artifact.local_path,
-                    item_count,
-                },
-                Err(error) => PublishStoreLocalOutcome {
-                    publish_record_id: claimed.id,
-                    status: PublishStoreLocalStatus::Failed {
-                        error_kind: error.error_kind().to_string(),
-                    },
-                    local_path: artifact.local_path,
-                    item_count,
-                },
+                Ok(true) => outcome(PublishStoreLocalStatus::StoredLocal),
+                Ok(false) => outcome(PublishStoreLocalStatus::Conflicted),
+                Err(error) => outcome(PublishStoreLocalStatus::Failed {
+                    error_kind: error.error_kind().to_string(),
+                }),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn missing(local_path: &str) -> PendingRenameLeft {
+        PendingRenameLeft {
+            publish_record_id: 7,
+            local_path: Some(local_path.to_string()),
+            temp_path: "/out/.rss-ai-news.t.tmp".to_string(),
+            reason: RenameLeftReason::ReportMissing,
+        }
+    }
+
+    /// R21-3 (W1): the `report_missing` hint is a command an operator
+    /// copies, so it names the record only, whatever its path holds (a space,
+    /// `$`, a backquote, `\`, `'`, `"`, non-ASCII, or a control character
+    /// registered before T2): `rebuild-report --to-registered-path` reads the
+    /// path from the record. No path, no hint.
+    #[test]
+    fn the_rebuild_hint_names_only_the_record() {
+        for path in [
+            "out/ai/20261201.md",
+            "out/L'équipe/$5 `x` \"q\" a\\b.md",
+            "out/ai\t/20261201.md",
+        ] {
+            assert_eq!(
+                missing(path).rebuild_hint().as_deref(),
+                Some("rss-ai-news rebuild-report --publish-id 7 --to-registered-path"),
+                "{path:?}"
+            );
+        }
+        let no_path = PendingRenameLeft {
+            local_path: None,
+            ..missing("out/ai/20261201.md")
+        };
+        assert_eq!(no_path.rebuild_hint(), None);
+    }
+
+    /// R20-3: `shell_word` gives one POSIX shell word for plain, space, `$5`,
+    /// backquote, backslash, `'`, non-ASCII and empty values (checked by
+    /// letting `/bin/sh` count the words and print the first back; R21-3: one
+    /// word for the empty value too), and nothing for a control character.
+    #[test]
+    fn a_shell_word_is_read_back_as_itself() {
+        let values = [
+            "out/ai/2026/20261201.md",
+            "out/a b.md",
+            "out/AI$5/x.md",
+            "out/a`id`b.md",
+            "out/a\\b.md",
+            "out/L'équipe.md",
+            "out/é.md",
+            "'",
+            "",
+        ];
+        for value in values {
+            let word = shell_word(value).unwrap();
+            assert!(word.starts_with('\'') && word.ends_with('\''), "{word}");
+            #[cfg(unix)]
+            {
+                let printed = std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(format!("set -- {word}; printf '%s:%s' \"$#\" \"$1\""))
+                    .output()
+                    .unwrap();
+                assert!(printed.status.success(), "{word}");
+                assert_eq!(
+                    String::from_utf8(printed.stdout).unwrap(),
+                    format!("1:{value}"),
+                    "{word}"
+                );
+            }
+        }
+        assert_eq!(shell_word("L'équipe").as_deref(), Some("'L'\\''équipe'"));
+        for control in ["a\tb", "a\nb", "a\rb", "a\u{7f}b"] {
+            assert_eq!(shell_word(control), None, "{control:?}");
         }
     }
 }

@@ -13,7 +13,8 @@
 
 ### 命中条件（success path）
 
-- `replay --kind feed --id <N>` → 调用 `parse_feed(bytes, FeedKind::Rss)`，输出 entry_count + samples
+- `replay --kind feed --id <N>` → 调用 `parse_feed_with_charset(bytes, FeedKind::Rss, charset)`，输出 entry_count + samples；
+  `charset` 取自 artifact `content_encoding` 的 `charset=<名>`（ingest 记录的响应 charset，DR-S5），旧值 `utf-8` 不算
 - `replay --kind html --id <N>` → 按 `extractor.strategy_order` 走线上同一条 HTML 策略链（Readability），输出 title / body 长度；base URI 为 artifact key 对应 feed entry 的 `normalized_link`，无此 entry 时为占位符 `about:blank`，并在 `parsed.base_uri` 回显
 - `replay --kind html --diff` → 经 feed entry 找到其文章（含 dedup entry），对比 content hash 与字数；无文章时 `{"found": false}`
 - 只读分层：CLI → `ReplayFlow` → 唯一的只读 repository（`ReplayProjectionRepository`，含 artifact 查询），CLI 不直接发 SQL，
@@ -58,6 +59,8 @@
 | `html_replay_follows_the_configured_strategy_order` | `crates/cli/tests/replay_cmd_tests.rs` | 真实 CLI 装配，两种 strategy_order |
 | `missing_selector_is_reported_before_the_database_is_opened` | 同上 | 缺 selector 先于打开数据库报错 |
 | `sqlite_html_replay_source_reaches_entry_link_and_article` / `pg_…`（ignored） | `crates/storage/tests/replay_projection_tests.rs` | 双方言 projection |
+| `feed_replay_decodes_by_the_recorded_transport_charset` | `crates/runtime/src/flows/replay.rs` | DR-S5 按记录的 charset 重放 GBK feed |
+| `json_feed_replay_ignores_a_recorded_latin1_charset` | 同上 | DR-S5b JSON Feed 重放按内容识别、不转码 |
 
 ## 当前状态
 

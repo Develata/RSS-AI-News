@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 use rss_ai_news_config::RetentionPolicy;
 use rss_ai_news_domain::Score0To100;
-use rss_ai_news_domain::dto::publish::RenderedReport;
+use rss_ai_news_domain::dto::publish::{RemoteBlob, RenderedReport};
 use rss_ai_news_publish::{LocalFsTarget, PublishError, PublishTarget, PublishedArtifact};
 use rss_ai_news_runtime::{
     PublishFlow, PublishFreezeOptions, PublishFreezeStatus, PublishInitOptions, PublishInitOutcome,
@@ -24,16 +24,27 @@ use time::OffsetDateTime;
 
 use common::{
     app_config, insert_config_rule, make_test_pool, publish_deps, seed_ai_succeeded_article,
+    test_remote_blob,
 };
 
-/// Fails the first `failures` remote publishes with a retryable 503 (a rate
-/// limit would not be charged to the stage, R4-4).
+/// Fails the first `failures` remote publishes with a retryable 409 — a
+/// definite refusal, so its blob leaves the candidate set and the next
+/// attempt writes again (R6; a 5xx may have landed and would leave the
+/// write unsettled; a rate limit would not be charged to the stage, R4-4).
 struct FlakyRemote {
     failures: AtomicUsize,
 }
 
 #[async_trait]
 impl PublishTarget for FlakyRemote {
+    fn remote_blob(&self, report: &RenderedReport) -> Option<RemoteBlob> {
+        test_remote_blob(report)
+    }
+
+    fn batch_is_atomic(&self) -> bool {
+        true
+    }
+
     async fn publish(&self, report: &RenderedReport) -> Result<PublishedArtifact, PublishError> {
         if self
             .failures
@@ -42,7 +53,7 @@ impl PublishTarget for FlakyRemote {
             })
             .is_ok()
         {
-            return Err(PublishError::api(503, "unavailable"));
+            return Err(PublishError::api(409, "conflict"));
         }
         Ok(PublishedArtifact {
             local_path: None,
@@ -100,6 +111,7 @@ fn freeze_opts() -> PublishFreezeOptions {
         ai_enabled: true,
         candidate_window_hours: 48,
         excerpt_max_chars: 100,
+        path_template: None,
     }
 }
 

@@ -1,7 +1,10 @@
 use std::io::{self, Write};
 
 use rss_ai_news_config::{self as config, CategoryConfig};
-use rss_ai_news_runtime::{BackfillAiOptions, BackfillExtractOptions, BackfillFlow, RuntimeError};
+use rss_ai_news_runtime::{
+    BackfillAiOptions, BackfillExtractOptions, BackfillFlow, RepairPublishSkippedOptions,
+    RuntimeError,
+};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
@@ -19,7 +22,20 @@ pub struct BackfillCommandSummary {
     pub date_from: Option<String>,
     pub date_to: Option<String>,
     pub feed_entries_examined: u32,
+    /// Entries moved back to `pending_fetch` (`failed` ones plus the
+    /// recovered legacy `discovered` ones).
     pub feed_entries_reset: u32,
+    /// DR-S4: legacy `discovered` entries recovered (included in
+    /// `feed_entries_reset`).
+    pub feed_entries_discovered_reset: u32,
+    /// DR-S4: legacy `discovered` entries left in place (all of them without
+    /// `--include-legacy-discovered`, else those the guard held back).
+    pub feed_entries_discovered_skipped: u32,
+    /// Whether `--include-legacy-discovered` was given (`--target extract`).
+    pub include_legacy_discovered: bool,
+    /// DR-S6b: set by `--target ai --repair-publish-skipped` (no tasks are
+    /// inserted then).
+    pub publish_skipped_repair: Option<PublishSkippedRepairSummary>,
     /// 仅 `--target ai` 填充：runtime 写入的新 prompt_version 行 id。
     pub new_prompt_version_id: Option<i64>,
     /// 仅 `--target ai` 填充：用户给定的 `--prompt-version-tag`，或
@@ -31,6 +47,16 @@ pub struct BackfillCommandSummary {
     pub articles_scanned: u32,
     pub ai_tasks_inserted: u32,
     pub ai_tasks_conflict: u32,
+}
+
+/// DR-S6b: what `--repair-publish-skipped` found and changed.
+#[derive(Debug, Clone, Serialize)]
+pub struct PublishSkippedRepairSummary {
+    pub category: String,
+    pub min_importance_score: i32,
+    pub examined: u32,
+    pub to_ready_for_publish: u32,
+    pub to_ai_done: u32,
 }
 
 impl CommandSummary for BackfillCommandSummary {
@@ -47,6 +73,19 @@ impl CommandSummary for BackfillCommandSummary {
             "  Feed entries reset:    {}",
             self.feed_entries_reset
         )?;
+        if self.feed_entries_discovered_reset > 0 || self.feed_entries_discovered_skipped > 0 {
+            writeln!(
+                writer,
+                "  Legacy discovered:     {} recovered, {} left",
+                self.feed_entries_discovered_reset, self.feed_entries_discovered_skipped
+            )?;
+            if !self.include_legacy_discovered && self.feed_entries_discovered_skipped > 0 {
+                writeln!(
+                    writer,
+                    "                         (left untouched; --include-legacy-discovered recovers the eligible ones)"
+                )?;
+            }
+        }
         if let Some(id) = self.new_prompt_version_id {
             writeln!(writer, "  New prompt version:    {id}")?;
         }
@@ -55,6 +94,17 @@ impl CommandSummary for BackfillCommandSummary {
         }
         if let Some(model) = &self.model_id {
             writeln!(writer, "  Model:                 {model}")?;
+        }
+        if let Some(repair) = &self.publish_skipped_repair {
+            writeln!(
+                writer,
+                "  Repaired publish_skipped ({}, threshold {}): {} examined, {} -> ready_for_publish, {} -> ai_done",
+                repair.category,
+                repair.min_importance_score,
+                repair.examined,
+                repair.to_ready_for_publish,
+                repair.to_ai_done
+            )?;
         }
         writeln!(writer, "  Articles scanned:      {}", self.articles_scanned)?;
         writeln!(
@@ -70,7 +120,33 @@ impl CommandSummary for BackfillCommandSummary {
     }
 }
 
+/// DR-R8-2: the target-specific flags are checked first, before the
+/// configuration is loaded or the database opened (exit 2, nothing written).
+/// Before, `--target extract --repair-publish-skipped` silently ran an
+/// extract backfill and `--target ai --include-legacy-discovered` seeded AI
+/// tasks, each after migrating the database.
+pub fn validate_target_flags(args: &BackfillArgs) -> Result<(), CliError> {
+    let mismatch = match args.target {
+        BackfillTarget::Extract if args.repair_publish_skipped => {
+            Some(("--repair-publish-skipped", "ai", "extract"))
+        }
+        BackfillTarget::Ai if args.include_legacy_discovered => {
+            Some(("--include-legacy-discovered", "extract", "ai"))
+        }
+        BackfillTarget::Extract | BackfillTarget::Ai => None,
+    };
+    match mismatch {
+        Some((flag, applies_to, target)) => Err(CliError::BackfillFlagRequiresTarget {
+            flag,
+            applies_to,
+            target,
+        }),
+        None => Ok(()),
+    }
+}
+
 pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummary, CliError> {
+    validate_target_flags(args)?;
     let loaded = config::load_skip_env_checks(&cli.config_dir, None, cli.to_cli_overrides())?;
     let categories: Vec<CategoryConfig> = loaded.categories_filtered().cloned().collect();
     let date_from = parse_date_start(args.date_from.as_deref())?;
@@ -83,8 +159,23 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
 
     match args.target {
         BackfillTarget::Extract => {
+            // DR-S7b: with --category only that (configured) category's
+            // entries; without it every category, as before.
+            let category_key = match &cli.category {
+                Some(_) => Some(
+                    super::ai_run::select_category(cli, &categories)?
+                        .key()
+                        .to_string(),
+                ),
+                None => None,
+            };
             let summary = flow
-                .extract(BackfillExtractOptions { date_from, date_to })
+                .extract(BackfillExtractOptions {
+                    date_from,
+                    date_to,
+                    include_legacy_discovered: args.include_legacy_discovered,
+                    category_key,
+                })
                 .await?;
             Ok(BackfillCommandSummary {
                 target: "extract".to_string(),
@@ -92,6 +183,10 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
                 date_to: args.date_to.clone(),
                 feed_entries_examined: summary.examined,
                 feed_entries_reset: summary.reset,
+                feed_entries_discovered_reset: summary.discovered_reset,
+                feed_entries_discovered_skipped: summary.discovered_skipped,
+                include_legacy_discovered: args.include_legacy_discovered,
+                publish_skipped_repair: None,
                 new_prompt_version_id: None,
                 new_prompt_version_tag: None,
                 model_id: None,
@@ -102,16 +197,52 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
         }
         BackfillTarget::Ai => {
             let category = super::ai_run::select_category(cli, &categories)?;
-            // 与 ai-run 同源：省略 / 空串 = 内置默认模板，sha 由生效模板派生。
-            let prompt_template = loaded
+            let effective = loaded
                 .effective_for_category(category.key())
-                .map(|effective| effective.prompt_template)
                 .ok_or_else(|| {
                     CliError::Runtime(RuntimeError::Config(format!(
                         "category {} not found in loaded config",
                         category.key()
                     )))
                 })?;
+            if args.repair_publish_skipped {
+                // DR-S6b: repair only; the threshold is the category's
+                // effective one, as in ai-run's success release.
+                let min_importance_score = i32::from(effective.min_importance_score.get());
+                let outcome = flow
+                    .repair_publish_skipped(RepairPublishSkippedOptions {
+                        category_key: category.key().to_string(),
+                        date_from,
+                        date_to,
+                        min_importance_score,
+                    })
+                    .await?;
+                return Ok(BackfillCommandSummary {
+                    target: "ai".to_string(),
+                    date_from: args.date_from.clone(),
+                    date_to: args.date_to.clone(),
+                    feed_entries_examined: 0,
+                    feed_entries_reset: 0,
+                    feed_entries_discovered_reset: 0,
+                    feed_entries_discovered_skipped: 0,
+                    include_legacy_discovered: false,
+                    publish_skipped_repair: Some(PublishSkippedRepairSummary {
+                        category: category.key().to_string(),
+                        min_importance_score,
+                        examined: outcome.examined,
+                        to_ready_for_publish: outcome.to_ready_for_publish,
+                        to_ai_done: outcome.to_ai_done,
+                    }),
+                    new_prompt_version_id: None,
+                    new_prompt_version_tag: None,
+                    model_id: None,
+                    articles_scanned: 0,
+                    ai_tasks_inserted: 0,
+                    ai_tasks_conflict: 0,
+                });
+            }
+            // 与 ai-run 同源：省略 / 空串 = 内置默认模板，sha 由生效模板派生。
+            let prompt_template = effective.prompt_template;
             // F15-3: 同 ai_run，走 active_rule_or_register 读路径
             let output_schema_version = ctx
                 .rule_version_repo
@@ -119,6 +250,7 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
                 .await?;
             let options = build_backfill_ai_options(
                 args,
+                category.key(),
                 &loaded.app.ai.model,
                 &prompt_template,
                 output_schema_version,
@@ -135,6 +267,10 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
                 date_to: args.date_to.clone(),
                 feed_entries_examined: 0,
                 feed_entries_reset: 0,
+                feed_entries_discovered_reset: 0,
+                feed_entries_discovered_skipped: 0,
+                include_legacy_discovered: false,
+                publish_skipped_repair: None,
                 new_prompt_version_id: Some(summary.new_prompt_version_id),
                 new_prompt_version_tag: Some(tag),
                 model_id: Some(model_id),
@@ -158,6 +294,7 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
 ///     指纹对比的能力）
 pub fn build_backfill_ai_options(
     args: &BackfillArgs,
+    category_key: &str,
     loaded_model: &str,
     prompt_template: &str,
     output_schema_version: i64,
@@ -178,6 +315,8 @@ pub fn build_backfill_ai_options(
         .clone()
         .unwrap_or_else(|| loaded_model.to_string());
     BackfillAiOptions {
+        // DR-S7: candidates are this category's articles only.
+        category_key: category_key.to_string(),
         date_from,
         date_to,
         batch_size: args.batch_size,
@@ -260,6 +399,8 @@ mod tests {
             prompt_version_tag: None,
             prompt_version_description: None,
             model: None,
+            include_legacy_discovered: false,
+            repair_publish_skipped: false,
         }
     }
 
@@ -270,6 +411,7 @@ mod tests {
         let now = datetime!(2026-05-11 0:00 UTC);
         let options = build_backfill_ai_options(
             &args,
+            "ai",
             "config-model",
             "prompt template body",
             42,
@@ -300,9 +442,12 @@ mod tests {
             prompt_version_tag: Some("exp-A".to_string()),
             prompt_version_description: Some("prompt v2 rerun".to_string()),
             model: Some("gpt-4o".to_string()),
+            include_legacy_discovered: false,
+            repair_publish_skipped: false,
         };
         let options = build_backfill_ai_options(
             &args,
+            "ai",
             "config-model",
             "template",
             42,
@@ -326,8 +471,8 @@ mod tests {
             ..args_with_target(BackfillTarget::Ai)
         };
         let without_tag = args_with_target(BackfillTarget::Ai);
-        let a = build_backfill_ai_options(&with_tag, "m", body, 1, None, None, now);
-        let b = build_backfill_ai_options(&without_tag, "m", body, 1, None, None, now);
+        let a = build_backfill_ai_options(&with_tag, "ai", "m", body, 1, None, None, now);
+        let b = build_backfill_ai_options(&without_tag, "ai", "m", body, 1, None, None, now);
         assert_eq!(a.new_prompt_version_sha256, b.new_prompt_version_sha256);
         assert_ne!(a.new_prompt_version_tag, b.new_prompt_version_tag);
     }
@@ -341,6 +486,10 @@ mod tests {
             date_to: None,
             feed_entries_examined: 0,
             feed_entries_reset: 0,
+            feed_entries_discovered_reset: 0,
+            feed_entries_discovered_skipped: 0,
+            include_legacy_discovered: false,
+            publish_skipped_repair: None,
             new_prompt_version_id: Some(7),
             new_prompt_version_tag: Some("exp-A".to_string()),
             model_id: Some("gpt-4o".to_string()),
@@ -364,6 +513,10 @@ mod tests {
             date_to: None,
             feed_entries_examined: 3,
             feed_entries_reset: 2,
+            feed_entries_discovered_reset: 0,
+            feed_entries_discovered_skipped: 0,
+            include_legacy_discovered: false,
+            publish_skipped_repair: None,
             new_prompt_version_id: None,
             new_prompt_version_tag: None,
             model_id: None,
@@ -376,5 +529,63 @@ mod tests {
         let text = String::from_utf8(buf).unwrap();
         assert!(!text.contains("Prompt version tag"));
         assert!(!text.contains("Model:"));
+        assert!(
+            !text.contains("Legacy discovered"),
+            "no legacy rows → no line"
+        );
+    }
+
+    #[test]
+    fn summary_pretty_reports_legacy_discovered_rows() {
+        // DR-S4: recovered and held-back legacy rows are visible to the operator.
+        let summary = BackfillCommandSummary {
+            target: "extract".to_string(),
+            date_from: None,
+            date_to: None,
+            feed_entries_examined: 5,
+            feed_entries_reset: 3,
+            feed_entries_discovered_reset: 2,
+            feed_entries_discovered_skipped: 1,
+            include_legacy_discovered: true,
+            publish_skipped_repair: None,
+            new_prompt_version_id: None,
+            new_prompt_version_tag: None,
+            model_id: None,
+            articles_scanned: 0,
+            ai_tasks_inserted: 0,
+            ai_tasks_conflict: 0,
+        };
+        let mut buf = Vec::new();
+        summary.render_pretty(&mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("Legacy discovered:     2 recovered, 1 left"));
+        assert!(!text.contains("--include-legacy-discovered"));
+    }
+
+    #[test]
+    fn summary_pretty_points_at_the_flag_when_legacy_rows_were_left_alone() {
+        // DR-S4: without the flag the rows are only counted; say how to recover them.
+        let summary = BackfillCommandSummary {
+            target: "extract".to_string(),
+            date_from: None,
+            date_to: None,
+            feed_entries_examined: 5,
+            feed_entries_reset: 1,
+            feed_entries_discovered_reset: 0,
+            feed_entries_discovered_skipped: 3,
+            include_legacy_discovered: false,
+            publish_skipped_repair: None,
+            new_prompt_version_id: None,
+            new_prompt_version_tag: None,
+            model_id: None,
+            articles_scanned: 0,
+            ai_tasks_inserted: 0,
+            ai_tasks_conflict: 0,
+        };
+        let mut buf = Vec::new();
+        summary.render_pretty(&mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("Legacy discovered:     0 recovered, 3 left"));
+        assert!(text.contains("--include-legacy-discovered recovers the eligible ones"));
     }
 }

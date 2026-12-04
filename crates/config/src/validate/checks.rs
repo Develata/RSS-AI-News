@@ -399,6 +399,17 @@ fn collect_app_value_checks(report: &mut DiagnosticReport, app: &AppConfig) {
         &app.publish.template.path_template,
         true,
     );
+    // R20-1 (T2): the registered `local_path` is the output root joined with
+    // the rendered template, so the root is held to the same rule.
+    if let Some(message) =
+        control_character_message(&app.publish.local_output_dir.to_string_lossy())
+    {
+        report.push(Diagnostic::new(
+            "app.toml",
+            "publish.local_output_dir",
+            message,
+        ));
+    }
     validate_template_placeholders(
         report,
         "app.toml",
@@ -669,6 +680,19 @@ fn render_path_template_sample(template: &str, category_key: &str) -> String {
         .replace('\\', "/")
 }
 
+/// R20-1 (T2): the diagnostic for a control character (Unicode Cc: tab,
+/// newline, carriage return, ...) in a part of a registered report path —
+/// a path template, a category key, the output root —, naming the first one
+/// found; `None` when there is none.
+fn control_character_message(value: &str) -> Option<String> {
+    value.chars().find(|ch| ch.is_control()).map(|control| {
+        format!(
+            "must not contain control characters (tab, newline, carriage return, ...): found \
+             {control:?}"
+        )
+    })
+}
+
 fn validate_path_template(
     report: &mut DiagnosticReport,
     source: impl Into<String> + Clone,
@@ -689,6 +713,11 @@ fn validate_path_template(
             field_path,
             "must not contain '..'",
         ));
+    }
+    // R20-1 (T2): a registered path never carries a control character, so
+    // no operator ever has to type one into a safety query.
+    if let Some(message) = control_character_message(template) {
+        report.push(Diagnostic::new(source.clone(), field_path, message));
     }
 
     // 固定样本 `ai_ml` 只检测模板**结构**安全（绝对路径 / `..` / 盘符前缀）。
@@ -764,6 +793,14 @@ fn validate_category_key_path_safety(report: &mut DiagnosticReport, source_file:
                  (non-empty, no '/' or '\\', not '.'/'..'/absolute): it is \
                  substituted into path_template and the categories/<key>.toml filename"
             ),
+        ));
+    }
+    // R20-1 (T2): the key is substituted into the report path too.
+    if let Some(message) = control_character_message(key) {
+        report.push(Diagnostic::new(
+            source_file.to_string(),
+            "category.key",
+            format!("category key {key:?} {message}"),
         ));
     }
 }
@@ -850,7 +887,7 @@ fn validate_template_placeholders(
             report.push(Diagnostic::new(
                 source.clone(),
                 field_path,
-                format!("unknown template placeholder {{{name}}}"),
+                format!("unknown template placeholder {{{}}}", escape_controls(name)),
             ));
         }
         index = end_index + 1;
@@ -970,8 +1007,29 @@ fn is_blank(value: Option<&str>) -> bool {
     value.is_none_or(|value| value.trim().is_empty())
 }
 
+/// The diagnostic source of a category, `categories/<key>.toml`. R20-4: a
+/// control character in the key is printed escaped (`\t`), never raw.
 fn category_source_file(category: &CategoryConfig) -> String {
-    format!("categories/{}.toml", category.category.key)
+    format!(
+        "categories/{}.toml",
+        escape_controls(&category.category.key)
+    )
+}
+
+/// R20-4: `value` with each control character escaped (`\t`, `\n`,
+/// `\u{7f}`, ...) and everything else as it is, for a diagnostic that would
+/// otherwise print it raw.
+fn escape_controls(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| {
+            if ch.is_control() {
+                ch.escape_debug().to_string()
+            } else {
+                ch.to_string()
+            }
+        })
+        .collect()
 }
 
 /// `target_timezone` must name a zone in the IANA time zone database (the

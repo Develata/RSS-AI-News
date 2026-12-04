@@ -26,6 +26,10 @@ pub struct PublishFreezeOptions {
     pub ai_enabled: bool,
     pub candidate_window_hours: u32,
     pub excerpt_max_chars: usize,
+    /// The category's report path template (`None`: the configured
+    /// default); the B1 settle uses it to find a failed-unknown record's
+    /// report when no write path was recorded (R6, A2).
+    pub path_template: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

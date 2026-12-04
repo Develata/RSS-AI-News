@@ -17,3 +17,7 @@ migrations/**/*.sql text eol=lf
 # Frozen configs retain exact LF bytes, including Markdown hard-break spaces
 # inside the historical TOML report template.
 crates/cli/tests/fixtures/v0.7.1/*.toml text eol=lf whitespace=-blank-at-eol
+
+# GBK-encoded feed fixture (DR-S5): its exact bytes are the test input, so no
+# text conversion of any kind.
+crates/feed/tests/fixtures/rss_2.0_gbk_no_declaration.xml -text

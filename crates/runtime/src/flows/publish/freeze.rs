@@ -56,6 +56,16 @@ impl PublishFlow {
 
         // W15 §5：首次 claim 前执行一次 ① reclaim + ② sweep（顺序固定，best-effort）。
         self.run_publish_maintenance(&emitter).await;
+        // B1 (R6): decide this category's failed-unknown records before the
+        // claim and selection, so the articles of a record whose report never
+        // landed are selectable in this very freeze. Never fails the freeze.
+        self.settle_failed_unknown(
+            &opts.category_key,
+            opts.path_template.as_deref(),
+            opts.candidate_window_hours,
+            &emitter,
+        )
+        .await;
 
         let now = OffsetDateTime::now_utc();
         let owner = build_owner_id();

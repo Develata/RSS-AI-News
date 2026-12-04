@@ -8,7 +8,7 @@ use rss_ai_news_domain::error::ClassifiedError;
 use rss_ai_news_domain::link_normalizer::normalize_link;
 use rss_ai_news_domain::model::FeedSource;
 use rss_ai_news_domain::state::{FeedKind, FeedSourceStatus};
-use rss_ai_news_feed::parse_feed;
+use rss_ai_news_feed::{TransportCharset, parse_feed_with_charset};
 use rss_ai_news_storage::{FeedEndpoint, FeedEntryInsertOutcome, NewFeedEntry, StorageError};
 use serde_json::json;
 use time::OffsetDateTime;
@@ -444,6 +444,9 @@ impl IngestFlow {
             return outcome;
         }
 
+        // DR-S5: the response's charset decides the encoding after a BOM and
+        // before the XML declaration; the artifact records it for replay.
+        let charset = raw.transport_charset();
         let Some(raw_payload_bytes) = raw.raw_payload_bytes else {
             let message = "feed fetch returned no payload for non-304 response";
             emitter
@@ -473,12 +476,24 @@ impl IngestFlow {
             repo: ctx.artifact_repo.as_ref(),
         };
         if !artifact_writer.waits_for_outcome() && artifact_writer.should_write(false) {
-            write_feed_artifact(&artifact_writer, task.source_id, &raw_payload_bytes).await;
+            write_feed_artifact(
+                &artifact_writer,
+                task.source_id,
+                &raw_payload_bytes,
+                charset,
+            )
+            .await;
         }
-        let parsed = parse_feed(&raw_payload_bytes, task.feed_kind);
+        let parsed = parse_feed_with_charset(&raw_payload_bytes, task.feed_kind, charset);
         // `on_failure` keeps the payload only when it does not parse.
         if artifact_writer.waits_for_outcome() && parsed.is_err() {
-            write_feed_artifact(&artifact_writer, task.source_id, &raw_payload_bytes).await;
+            write_feed_artifact(
+                &artifact_writer,
+                task.source_id,
+                &raw_payload_bytes,
+                charset,
+            )
+            .await;
         }
 
         let entries = match parsed {
@@ -679,9 +694,24 @@ async fn record_fetch_failure(
     });
 }
 
-async fn write_feed_artifact(writer: &ArtifactWriter<'_>, source_id: i64, payload: &[u8]) {
+async fn write_feed_artifact(
+    writer: &ArtifactWriter<'_>,
+    source_id: i64,
+    payload: &[u8],
+    charset: Option<TransportCharset>,
+) {
+    // Without a declared charset the legacy value: replay reads it as "none".
+    let content_encoding = charset.map_or_else(
+        || "utf-8".to_string(),
+        TransportCharset::artifact_content_encoding,
+    );
     if let Err(error) = writer
-        .write_inline("feed_payload", &source_id.to_string(), payload)
+        .write_inline_with_encoding(
+            "feed_payload",
+            &source_id.to_string(),
+            payload,
+            &content_encoding,
+        )
         .await
     {
         tracing::warn!(source_id, "failed to persist feed artifact: {error}");

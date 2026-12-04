@@ -22,7 +22,7 @@
        :path "crates/cli/"
        :downstream (domain config runtime storage feed extractor ai decision publish observability)
        :state active
-       :notes "14 个子命令（ingest / ai-run / publish / publish-all / run / migrate / validate-config / doctor / replay / backfill / reindex / rebuild-report / recent-entries / decision-run）。
+       :notes "15 个子命令（ingest / ai-run / publish / publish-all / publish-audit / run / migrate / validate-config / doctor / replay / backfill / reindex / rebuild-report / recent-entries / decision-run）。
                入口 crates/cli/src/lib.rs::run。args.rs 维护 clap derive 结构。
                注意：cli 不直接拉 report，渲染发生在 runtime/flows/publish/ 中调 report crate。
                注意：没有独立的 `extract` 子命令 —— 抓正文与抓 feed 合并在 `ingest`、`run`、`replay --kind=html`、`backfill --target=extract` 等入口里。")

@@ -7,12 +7,15 @@ use crate::{
 
 pub mod ai_run;
 pub mod backfill;
+pub mod database_identity;
 pub mod decision_run;
 pub mod doctor;
 pub mod ingest;
 pub mod migrate;
 pub mod publish;
 pub mod publish_all;
+pub mod publish_audit;
+pub mod publish_maintenance;
 pub mod rebuild_report;
 pub mod recent_entries;
 pub mod reindex;
@@ -28,6 +31,9 @@ pub fn check_invocation(cli: &Cli) -> Result<(), CliError> {
         return Err(CliError::DryRunUnsupported {
             command: cli.command.name(),
         });
+    }
+    if let Command::Publish(args) = &cli.command {
+        publish::from_record_conflict(cli, args)?;
     }
     Ok(())
 }
@@ -51,6 +57,16 @@ pub async fn dispatch(cli: Cli, writer: &mut OutputWriter) -> Result<ExitCode, C
         Command::PublishAll(args) => {
             writer.emit_summary("publish-all", &publish_all::run(&cli, args).await?)
         }
+        Command::PublishAudit(args) => {
+            writer.emit_summary("publish-audit", &publish_audit::run(&cli, args).await?)
+        }
+        Command::DatabaseIdentity => {
+            writer.emit_summary("database-identity", &database_identity::run(&cli).await?)
+        }
+        Command::PublishMaintenance => writer.emit_summary(
+            "publish-maintenance",
+            &publish_maintenance::run(&cli).await?,
+        ),
         Command::Doctor(args) => writer.emit_summary("doctor", &doctor::run(&cli, args).await?),
         Command::Replay(args) => writer.emit_summary("replay", &replay::run(&cli, args).await?),
         Command::Backfill(args) => {

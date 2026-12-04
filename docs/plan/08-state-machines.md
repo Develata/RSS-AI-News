@@ -125,7 +125,7 @@ ReindexJob 无 retry 预算：claim 不过滤 attempt_count，失败经 `mark_fa
 | Persisted | `persisted` | 否 | 正文入库，待 AI |
 | AiPending | `ai_pending` | 否 | 已创建 AiResult pending 行 |
 | AiDone | `ai_done` | 否 | 至少 1 行 AiResult succeeded，但未达发布门槛 |
-| ReadyForPublish | `ready_for_publish` | 否 | 符合发布门槛 |
+| ReadyForPublish | `ready_for_publish` | 否 | 符合发布门槛（有分数的保留结果达门槛，DR-R8-3） |
 | PublishSkipped | `publish_skipped` | 软终态 | AI 判定过滤或不符发布条件 |
 | Published | `published` | 成功终态 | 被 PublishItem 引用且 PublishRecord 成功 |
 | Retired | `retired` | 终态 | 软删除（首版预留，未启用） |
@@ -138,9 +138,13 @@ ReindexJob 无 retry 预算：claim 不过滤 attempt_count，失败经 `mark_fa
 - 任何 `articles.state` 变更必须发生在 `article_ai_results` 或 `publish_records` 状态变化的**同一事务**内
 - **`articles` 不承载阶段错误**：失败信息写在对应真相源行，`articles` 表本身无 `last_error*` 列
 
-例外：**AI 关闭直通模式**（`config.ai.enabled = false` + `config.publish.include_unscored = true`）
-时，`publish::freeze` 在选稿事务内直接把 `Persisted → ReadyForPublish` 升格，不经过 AI 路径。
-详见 [./03-ai.md](./03-ai.md) §AI-off 直通 与 [./06-config.md](./06-config.md) ai/publish 真值表。
+例外：
+- **AI 关闭直通模式**（`config.ai.enabled = false` + `config.publish.include_unscored = true`）
+  时，`publish::freeze` 在选稿事务内直接把 `Persisted → ReadyForPublish` 升格，不经过 AI 路径。
+  详见 [./03-ai.md](./03-ai.md) §AI-off 直通 与 [./06-config.md](./06-config.md) ai/publish 真值表。
+- **历史 `publish_skipped` 的一次性修复**（DR-S6b，`backfill --target ai --repair-publish-skipped`）：只改 `articles`，
+  不改任何 `article_ai_results` 行。它不引入新状态来源，只按已提交的 AI 结果重新推导（§5.2 的联合规则），在单个事务内
+  `PublishSkipped → ReadyForPublish / AiDone`。详见 [./03-ai.md](./03-ai.md) §8.1。
 
 ### 4.3 `include_unscored` 不是 AI failure fallback
 
@@ -169,9 +173,16 @@ ReindexJob 无 retry 预算：claim 不过滤 attempt_count，失败经 `mark_fa
 一篇 article 可以有多行 `article_ai_results`（不同 `prompt_version` × `output_schema_version` ×
 `model_id`）。`articles.state` 由所有 AiResult 行**联合决定**：
 
-- 任一 Succeeded → 至少 `AiDone`，分数达门槛 → `ReadyForPublish`
+- 任一 Succeeded → 至少 `AiDone`，分数达门槛 → `ReadyForPublish`；没有分数的保留结果不算达门槛（门槛为 0 也一样），
+  因为选稿只取有分数的保留结果（DR-R8-3）。是否达门槛看所有 Succeeded 保留结果中最高的非 NULL 分数：task_gen 对仍为
+  `persisted` 的文章对账、`--repair-publish-skipped` 修复都这样取（DR-R9-8），只有 NULL 分数时为 `AiDone`
 - 全部 Failed 且无 Succeeded → 保持 `AiPending`（等待新版本补跑）
 - 全部 Filtered → `PublishSkipped`
+
+各行完成时逐次推导：过滤结果在尚无 Succeeded 时就把文章置为 `PublishSkipped`（软终态）。之后完成的 Succeeded 保留结果
+把它向上改为 `AiDone` / `ReadyForPublish`（DR-S6），所以最终状态与完成顺序无关。`ReadyForPublish` 不被迟到的低分结果降级，
+`Published` / `Retired` 不被任何 AI 结果改变。转换守卫在写入时按已提交的行判断：`PublishSkipped` 只能从 `AiPending` 进入，
+所以并发完成时，读到旧状态的过滤结果不会覆盖同时提交的保留结果（PostgreSQL 由 UPDATE 重新求值保证，SQLite 由写锁串行保证）。
 
 ### 5.3 retryable 不作为持久状态
 
@@ -201,6 +212,15 @@ retryable 失败**不**作为独立状态。语义上"暂时失败、稍后再�
 **重试预算按阶段计**（ADR 0012）：每个阶段态（pending / snapshot_frozen / rendered / stored_local）
 各自最多 `retry.publish_max_attempts` 次 claim（`stage_attempt_count`），阶段推进成功即清零；
 某阶段耗尽才转 `failed`。`attempt_count` 为跨阶段累计值，仅供审计。
+
+**failed-unknown（2026-11-24，R6；2026-11-25 R7 / R8，ADR 0012 §3）**：`failed` 且 `last_error_kind = remote_write_unverified` 的
+记录——候选集合非空时的永久失败与预算耗尽，或 migration 0011 隔离的旧行（无记录路径）——报告是否已在远端未知。它在选稿、freeze
+事务内的复查与发送前的归属检查中都持有快照的文章（R7 L4），直到被判定：有记录写入的行由该分类下一次 freeze 之前的 settle 只读
+**查找**（HEAD 与该路径自首次授权以来的历史），找到即判定；没有找到的行与旧行只由运维 `publish-audit --found` / `--absent` 判定
+（R8 D1：缺失只由运维判定）。找到 → `failed → published_remote`（写回执、晋升仍为 `ready_for_publish` 的文章；这是唯一一条离开
+`failed` 的转移，守卫要求行仍是 failed-unknown）；运维确认缺失 → 保持 `failed`、kind 改为 `remote_write_absent`，文章释放。
+带恢复标记、lease 已过期的 `stored_local`（R8 P4）同样由 settle 只读查找（找到 → `stored_local → published_remote`）与
+`publish-audit` 处理；`--absent` 使其成为终态 `stored_local → failed`（`remote_write_absent`），从不重新发送。
 
 **退还 claim 的释放**（不是一次发布尝试，两个计数都退、清 lease、保持阶段态，2026-11-22）：远端写入歧义且只读核对未完成
 （`remote_write_unverified`，R3F-B2；远端已有报告、回执落库失败同此，R5-1）与所有限流（`github_rate_limit`，R3F-S12 / R4-4，期限在未来时同时写 `next_attempt_at`）；空快照（`snapshot_empty`）；
