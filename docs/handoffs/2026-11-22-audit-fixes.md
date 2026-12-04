@@ -276,7 +276,7 @@ k−5 轮评审的发现（R6 回应第 1 轮，R24 回应第 19 轮）。从 R8
 - R7（`af7956c`..`80b53ef`）：迁移 0011 就地修订，隔离 v0.10.4 所有可能进入过远端阶段而无回执的行（旧行）；旧行从不自动判定，报
   `operator_required`；新命令 `publish-audit`；failed-unknown 在 freeze 复查与发送前归属检查里都算持有者。决定（2026-11-25）：v0.10.4
   遗留行改为"隔离 + 运维确认"。
-- R8（`ed217bf`..`ba2850a`）：未决写入对同一分类也占用目的地；settle 读至多 10 个历史提交；`publish-audit --found --target --commit`；
+- R8（`ed217bf`..`ba2850a`；B 到 `fa59938`）：未决写入对同一分类也占用目的地；settle 读至多 10 个历史提交；`publish-audit --found --target --commit`；
   授权时 SQLite `synchronous = FULL`；本地写入顺序"预留 → 临时文件 → 事务 → 改名"；`migrate check` 先校验历史；backfill flag 校验；
   回滚清单（恢复前导出、新空库、恢复后标记已发布）。决定（2026-11-25）：D1 缺失只由运维判定，settle 只认找到；D2 本地顺序"临时文件 →
   一个事务 → 改名"；D3 评审只拿本版本引入或承诺修复而未修复的问题阻断，既有问题进 ADR 残留、由 Develata 签认；D4 签认 P1、P5 的
@@ -302,7 +302,7 @@ k−5 轮评审的发现（R6 回应第 1 轮，R24 回应第 19 轮）。从 R8
 - R13（`d11dc5d`..`aab4517`；B 到 `9e5ccbc`）：`commit_temp` 的 ACL 顺序（属主、属组都与临时文件相同才复制，否则拒绝；P 没有 ACL 时
   移除继承的 ACL）。决定（2026-11-27）：J1（ACL 只对同 uid / gid 的普通文件复制）、J2（R11-1 的不一致与解析不出的暂存目录在回滚时
   停下，撤回 I2 的扩大）、J3 第 9 轮为收尾审查。
-- R14（`50e55db`..`b94d676`）：ACL 步骤在一个描述符上按固定顺序完成（`O_NOFOLLOW` 打开、fstat、先 `fchmod 0600`、`fsetxattr` 最后）。
+- R14（`50e55db`..`b94d676`；B 到 `c94b3db`）：ACL 步骤在一个描述符上按固定顺序完成（`O_NOFOLLOW` 打开、fstat、先 `fchmod 0600`、`fsetxattr` 最后）。
   没有新决定（K-a..K-e 是 J1 的实现缺陷）。
 - R15（`117620c`..`905ecef`；B 到 `8666289`）：拒绝 `nlink ≠ 1` 的临时文件；按临时文件 `flock` 并复核 (dev, ino)；ACL 读两次；所有平台
   拒绝 P 处的末级符号链接；先收紧临时文件。决定（2026-11-27）：L1 修四项、umask 列为残留；L2 第 11 轮为收尾审查，写明支持的威胁模型。
@@ -344,7 +344,7 @@ k−5 轮评审的发现（R6 回应第 1 轮，R24 回应第 19 轮）。从 R8
   `SnapshotEmpty`，见 AE9 与 ADR 残留"SQLite 上 freeze 按文本比较来源时间与窗口边界"）外全部 exit 0。
 - `e88a152`（verify-r21）：迁移差异 0、swallowed-error 0、fmt / clippy / rustdoc 0、workspace 0（1706 passed / 0 failed / 142 ignored）、
   main / PG / docker lane 0、storage PG 0。
-- 各轮的实现者都在仓库外跑了 Linux 容器（以 root 与 uid 10001）、变异检查与 B 的手册证明；细节在评审目录的报告与证据里，这里不重抄。
+- 实现者 A 的测试、变异检查与 Linux 容器运行，以及实现者 B 的手册证明，按轮记在 ADR 0012 的 R6–R23 段落里，这里不重抄。
 - 发版准备（`a14101f`）：`cargo test -p rss-ai-news-acceptance --locked repository_` 通过；`sh .github/scripts/release-github.sh notes
   0.11.0 docs/reports/releases/v0.11.0.md` exit 0；发布说明的标记段由脚本核对包含条件 6、`database-identity`、`--from-record`、
   `--to-registered-path`、`reasoning_effort`、NFS 与 §3 的全部 60 条残留；`rss-ai-news --version` 为 `0.11.0`。带
