@@ -1103,7 +1103,9 @@ async fn pg_authorize_checks_ownership_then_appends_deduplicated_capped_candidat
         .execute(ctx.pg_pool())
         .await
         .unwrap();
-    let at = OffsetDateTime::now_utc();
+    // Whole seconds: PostgreSQL keeps microseconds and Linux's clock has
+    // nanoseconds, so the stored authorisation time is compared to this.
+    let at = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
     pg_claim_stored(&repo, me, "w1").await;
     repo.claim_publish_by_ids(&pg_claim("w1", at), PublishState::Rendered, &[rendered])
         .await
@@ -1739,7 +1741,9 @@ async fn pg_settle_found_and_absent_are_guarded_by_failed_unknown() {
     pg_insert_item(&ctx, found, 1, ready).await;
     pg_insert_item(&ctx, found, 2, taken).await;
     pg_insert_item(&ctx, absent, 1, released).await;
-    let taken_at = OffsetDateTime::now_utc() - time::Duration::hours(1);
+    // Whole seconds: compared below with the `updated_at` PostgreSQL stored.
+    let taken_at =
+        OffsetDateTime::now_utc().replace_nanosecond(0).unwrap() - time::Duration::hours(1);
     sqlx::query("UPDATE articles SET state = 'published', updated_at = $1 WHERE id = $2")
         .bind(taken_at)
         .bind(taken)
