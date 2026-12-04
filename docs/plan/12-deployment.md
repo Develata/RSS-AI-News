@@ -171,7 +171,7 @@ docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
 docker run --rm --env-file .env \
   -v "$(pwd)/configs:/app/configs:ro" \
   -v "$(pwd)/data:/app/data" \
-  ghcr.io/develata/rss-ai-news:0.10.4 \
+  ghcr.io/develata/rss-ai-news:0.11.0 \
   --config-dir /app/configs migrate run
 ```
 

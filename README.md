@@ -1,6 +1,6 @@
 # RSS-AI-News
 
-当前版本：`v0.10.4`。
+当前版本：`v0.11.0`。
 
 RSS-AI-News 是一个一次性运行的 RSS 新闻处理 CLI。它按外部调度触发，完成：
 
@@ -336,14 +336,14 @@ rss-ai-news \
 cargo acceptance list
 
 # credential-free pre-tag matrix：static / workspace / SQLite+CLI / release identity
-cargo acceptance run --profile local --expected-version 0.10.4
+cargo acceptance run --profile local --expected-version 0.11.0
 
 # 包含 PostgreSQL 与 Docker；缺 prerequisite 直接失败
 DATABASE_URL='postgres://...' \
-  cargo acceptance run --profile full --expected-version 0.10.4
+  cargo acceptance run --profile full --expected-version 0.11.0
 
 # 机器可读 evidence；不执行命令、不创建 smoke resources
-cargo acceptance --format json run --profile full --expected-version 0.10.4 --dry-run
+cargo acceptance --format json run --profile full --expected-version 0.11.0 --dry-run
 ```
 
 完整 lane contract、cleanup 与 exit semantics 见 [`docs/operations/acceptance-matrix.md`](docs/operations/acceptance-matrix.md)。
@@ -701,7 +701,7 @@ docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
 docker run --rm --env-file .env \
   -v "$(pwd)/configs:/app/configs:ro" \
   -v "$(pwd)/data:/app/data" \
-  ghcr.io/develata/rss-ai-news:0.10.4 \
+  ghcr.io/develata/rss-ai-news:0.11.0 \
   --config-dir /app/configs migrate run
 ```
 
@@ -778,12 +778,15 @@ rss-ai-news [global flags] <command>
 | `ai-run` | 对待处理文章调用 AI 并写回结果 |
 | `publish` | 选稿、冻结快照、渲染并发布报告 |
 | `publish-all` | 对所有启用分类逐一发布 |
+| `publish-audit` | 只读列出结果未知的发布记录及远端证据；`--found` / `--absent` 由运维确认其结果 |
+| `publish-maintenance` | 只运行发布 maintenance（回收 lease、完成待改名的本地报告）；仍有待改名记录即 exit 1 |
 | `run` | 串联执行 `ingest -> ai-run -> publish` |
 | `doctor` | 健康检查 |
 | `rebuild-report` | 基于发布快照重新渲染报告 |
 | `backfill` | 对历史数据补跑正文提取或 AI |
 | `replay` | 从 raw artifact 回放 feed/html/AI 解析 |
 | `reindex` | 重算派生字段或规则版本 |
+| `database-identity` | 只读报告服务会打开的数据库（一行身份标记），供运维核对 |
 | `recent-entries` | 严格只读导出最近发现的 entries 与 source health；publication cutoff 默认关闭 |
 | `decision-run` | typed-decision 影子运行：只记录答案，不在 `run` 中（见 `docs/plan/18-typed-decision.md` §8） |
 
@@ -893,18 +896,19 @@ rss-ai-news --config-dir configs publish --date 2026-05-18 --force
 rss-ai-news --config-dir configs validate-config
 ```
 
-## 当前版本状态（v0.10.4）
+## 当前版本状态（v0.11.0）
 
 - production graph：12 个 library crates + 1 个 single-shot binary；SQLite / PostgreSQL 双方言。
 - typed-decision（Jev / Laya，ADR 0010 / 0011）：默认关闭；启用后由独立的 `decision-run` 子命令对近期文章提问，只把答案写入 `decision_results`，不影响 ingest / ai-run / publish，也不在 `run` 中（需单独调度）。
 - extract：可重试失败（超时 / 5xx / 连接失败）按 10 / 20 / 40 / 80 min（上限 2 h）冷却后重试，不再中止整轮；同一 run 不重试已失败的条目。
-- CLI：15 个顶层子命令；阶段失败经 summary 反映到退出码（JSON 恰好一个文档）；`run` / `ai-run` 逐分类执行 AI。
+- publish（ADR 0012）：重试预算按阶段计；一篇文章同一时刻至多属于一份活动快照；结果未知的远端写入先登记、只读核对，不盲目重写，由 settle 或运维（`publish-audit`）判定；本地报告先提交后改名（`publish-maintenance`）；默认报告日期按目标时区。运维入口只按记录 id：`publish --from-record`、`rebuild-report --publish-id --to-registered-path`；`database-identity` 报告服务会打开的数据库。
+- CLI：17 个顶层子命令；阶段失败经 summary 反映到退出码（JSON 恰好一个文档）；`run` / `ai-run` 逐分类执行 AI。
 - config：`validate-config` 对保留字段、缺 `{body_text}` / `{title}` 的分类 prompt 输出非致命 warning；分类未写 prompt 时使用含占位符的内置默认模板。
 - development tooling：独立 Rust acceptance matrix，覆盖 6 lanes、local/full profiles 与 JSON evidence；step 有界输出与超时。
 - CI：`test`（static + workspace lanes）、`test-pg`（postgres + sqlite + release lanes，共用一次 release build）与 Docker job；3 个并行。
 - release：`verify-test` / `verify-release` 两个 job（合起来即 local profile + tag 版本）通过后才推 runtime + scheduler GHCR images。
 
-完整发布快照见 [`docs/reports/releases/v0.10.4.md`](docs/reports/releases/v0.10.4.md)。
+完整发布快照见 [`docs/reports/releases/v0.11.0.md`](docs/reports/releases/v0.11.0.md)。
 
 ## 更多文档
 

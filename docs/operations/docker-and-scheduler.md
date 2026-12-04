@@ -6,8 +6,8 @@ CI release workflow（push tag `v*` 触发）同时发布两套镜像：
 
 | 镜像 | tag 示例 | 入口 | 用途 |
 |---|---|---|---|
-| runtime | `ghcr.io/develata/rss-ai-news:0.10.4` | `rss-ai-news` 二进制直跑 | 一次性命令（migrate / ingest / doctor 等） |
-| scheduler | `ghcr.io/develata/rss-ai-news:0.10.4-scheduler` | `scheduler-entrypoint.sh` + supercronic | 常驻容器按 cron 触发 |
+| runtime | `ghcr.io/develata/rss-ai-news:0.11.0` | `rss-ai-news` 二进制直跑 | 一次性命令（migrate / ingest / doctor 等） |
+| scheduler | `ghcr.io/develata/rss-ai-news:0.11.0-scheduler` | `scheduler-entrypoint.sh` + supercronic | 常驻容器按 cron 触发 |
 
 GHCR 只发布 `linux/amd64`。Dockerfile 里的 cargo-chef / supercronic 同时固定了 amd64 与 arm64 的 SHA-256，
 arm64 主机可本地构建（`docker build -f docker/Dockerfile --target runtime .`），或用 `--platform linux/amd64` 仿真运行。
@@ -137,7 +137,7 @@ docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
 docker run --rm --env-file .env \
   -v "$(pwd)/configs:/app/configs:ro" \
   -v "$(pwd)/data:/app/data" \
-  ghcr.io/develata/rss-ai-news:0.10.4 \
+  ghcr.io/develata/rss-ai-news:0.11.0 \
   --config-dir /app/configs migrate run
 ```
 

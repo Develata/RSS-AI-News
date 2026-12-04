@@ -34,7 +34,7 @@ services:
     # 与 runtime 镜像版本对齐：发版时 release workflow 同步推两个 image。
     # 版本只在 RSS_AI_NEWS_VERSION 一处选择（.env 可覆盖）；默认值由 release
     # acceptance lane 对照候选版本检查。
-    image: ghcr.io/develata/rss-ai-news:${RSS_AI_NEWS_VERSION:-0.10.4}-scheduler
+    image: ghcr.io/develata/rss-ai-news:${RSS_AI_NEWS_VERSION:-0.11.0}-scheduler
     restart: unless-stopped
     env_file:
       - .env
