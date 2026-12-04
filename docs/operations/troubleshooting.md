@@ -201,7 +201,8 @@ WHERE target_kind = 'article' AND target_id = ?;
 只读打开服务会打开的那个库（不迁移、不登记配置版本、不新建库文件；WAL 库上可能建出或留下 `-wal` / `-shm`，与服务自己打开时一样，DB3），输出一行**身份标记**：SQLite 是
 `sqlite|<设备号>|<inode>|<编码>`，PostgreSQL 是 `postgres|<库名的十六进制>|<库的 oid>|<服务器的启动时刻>`。**身份核对**：每一次
 打开库的交互式会话、备份、全库闸门、取词查询与 G2 之前，以及信任 `<库>` 之前，在 compose 目录里运行下面对应的一行。没有输出
-（exit 0）才继续；打印 `STOP`（exit 1）就**停下**交接——任何一边报错、没有输出，也是 `STOP`：`database-identity` 任何非零
+（exit 0）才继续；打印 `STOP`（exit 1）就**停下**交接——任何一边报错、没有输出，也是 `STOP`（核对只看标准输出；shell 里设了
+`COMPOSE_STATUS_STDOUT=1` 时 Compose 的进度也写进标准输出，核对会误停，先 `unset COMPOSE_STATUS_STDOUT`）：`database-identity` 任何非零
 退出都停下（拒绝是 exit 1，例如 `database-identity: the SQLite database "<路径>" is not a regular file`，库文件不在时是 sqlx 的
 `unable to open database file`，它不会新建文件；配置读不了时是 exit 78，DR-R23-2）。受支持的数据库部署是 ADR 0012 §3 的条件 6：
 SQLite 用标准 compose 布局（compose 目录的 `./data` 是本地文件系统上的目录、绑定挂载到 `/app/data`，或本地具名卷挂在 `/app/data`），
@@ -218,7 +219,7 @@ SQLite 用标准 compose 布局（compose 目录的 `./data` 是本地文件系�
   s=$(docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T --entrypoint /usr/local/bin/rss-ai-news rss-ai-news-scheduler --config-dir /app/configs database-identity </dev/null) && h=$(stat -c 'sqlite|%d|%i' -- '<库>') && test "$s" = "$h|UTF-8" || { echo 'STOP: <库> is not the database the service opens, or it is not UTF-8' >&2; false; }
   ```
   会话在 compose 目录里以 root 运行 `sqlite3 -readonly '<库>'`（只有 G2 的 UPDATE 不加 `-readonly`）。回滚部分的 SQLite 命令写的是
-  `data/rss-ai-news.db`、`./data`：只有 `<库>` 写 `data/rss-ai-news.db` 时核对通过，回滚才适用；不是的话，回滚**停下**交接。第 6 步的 `mv` 只对compose 把 compose 目录里的 `./data`（一个目录，不是链接）绑定挂载到 `/app/data` 的部署有效：`/app/data` 是具名卷，或 `data` 是链接时，回滚**停下**交接（DR-R24）。
+  `data/rss-ai-news.db`、`./data`：只有 `<库>` 写 `data/rss-ai-news.db` 时核对通过，回滚才适用；不是的话，回滚**停下**交接。第 6 步的 `mv` 只对 compose 把 compose 目录里的 `./data`（一个目录，不是链接）绑定挂载到 `/app/data` 的部署有效：`/app/data` 是具名卷，或 `data` 是链接时，回滚**停下**交接（DR-R24）；宿主上的 `data` 本身是挂载点（`mountpoint -q -- data` exit 0）时第 6 步的 `mv` 会报 `EBUSY`，同样**停下**交接。
   另外服务打开的必须就是容器里的 `/app/data/rss-ai-news.db`，不是经别的挂载到达的同一个文件；回滚之前在 compose 目录里运行这一行，
   打印 `STOP` 就**停下**交接（DR-R23-2）：
   ```sh
@@ -226,7 +227,8 @@ SQLite 用标准 compose 布局（compose 目录的 `./data` 是本地文件系�
   ```
 - PostgreSQL：`<URL>`（即 `<升级后的库 URL>`）是服务拿到的 `DATABASE_URL`。在 compose 目录里运行
   `docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T --entrypoint /bin/sh rss-ai-news-scheduler -c 'printf "%s\n" "$DATABASE_URL"'`，
-  显示的不是一行非空的 URL（例如 URL 只写在容器里的 `/app/.env`）时**停下**交接（DR-R24）；显示的那一行原样复制，一个字符都不改：不做百分号编码，也不解码（宿主 shell 里 `export` 过的 `DATABASE_URL` 优先于 `.env`，所以
+  命令失败，或标准输出不是恰好一行非空的 URL（例如 URL 只写在容器里的 `/app/.env`）时**停下**交接（DR-R24；Compose 的进度写在
+  标准错误里，不算）；显示的那一行原样复制，一个字符都不改：不做百分号编码，也不解码（宿主 shell 里 `export` 过的 `DATABASE_URL` 优先于 `.env`，所以
   不要直接抄 `.env`）。它的查询串（`?` 之后）里有 `+` 时**停下**交接：psql（libpq）把 `+` 当作 `+`，服务（SQLx）把它读成空格，
   两边连的可能不是同一个库（DR-R23-2）。用这个 `'<URL>'` 在服务器上算出同一个标记来比：
   ```sh
@@ -1014,9 +1016,9 @@ shell 单词，只复制粘贴它。先用同一个 `<ID>` 跑上面的控制字
      sqlite3 data-restored/rss-ai-news.db "SELECT version, success FROM _sqlx_migrations ORDER BY version"   # 只有 1–7
      ```
      恢复目录必须继承原数据目录的属主、组、权限和 ACL（DR-R9-5）：`cp -p` 只保留文件的属性，root 以 umask 022 新建的目录归 root、
-     权限 0755，scheduler（uid 10001）在里面建不了 `-wal` / `-shm`，写事务报 `attempt to write a readonly database`。备份集里没有
-     sidecar 时，这种目录连旧版的 `migrate check` 都过不了；有 sidecar 时 `migrate check` 照样 exit 0，所以第 5 步另做
-     一次写事务
+     权限 0755，scheduler（uid 10001）在里面建不了 `-wal` / `-shm`，写事务报 `attempt to write a readonly database`。这种目录里旧版的
+     `migrate check` 可能失败，也可能 exit 0（看打开时要不要新建 `-wal` / `-shm`），不能据它判断能否写入：能否写入由第 5 步的
+     写事务确认
    - 再确认恢复出的库还能重新升级：复制一份，用**升级后**的镜像对副本跑 `migrate run`（应 exit 0），然后删掉副本，恢复出的库本身
      仍是 1–7。服务的 `DATABASE_URL` 非空时优先于 `--db-path`，所以对副本运行时把它显式设成副本（PostgreSQL）或空（SQLite）：
      不这样做，`migrate run` 打开的是服务的库，副本根本没被检查（DR-R21-1）。每一行都必须 exit 0；核对行打印 `STOP` 就停下。PostgreSQL
@@ -1064,6 +1066,8 @@ shell 单词，只复制粘贴它。先用同一个 `<ID>` 跑上面的控制字
      --db-path /app/data-restored/rss-ai-news.db backfill --target extract --date-from 2099-01-01 --date-to 2099-01-01
    ```
 6. 切换：PostgreSQL 把 `DATABASE_URL` 改成第 4 步核对过的 `<恢复库 URL>`；SQLite 换掉 compose 挂载的整个 `./data`：
+   先确认没有上一次回滚留下的 `data-upgraded`（打印 `STOP` 就**停下**交接）：
+   `test ! -e data-upgraded && test ! -L data-upgraded || { echo 'STOP: data-upgraded already exists (left by an earlier rollback)' >&2; false; }`；再
    `mv data data-upgraded && mv data-restored data`，升级后的库文件连同它的 `-wal` / `-shm` 一起留在 `data-upgraded`。`data/` 里
    若还有别的文件，单独搬过去，或改 `[database].sqlite_path` 指向恢复出的目录。再用旧镜像跑 `migrate check`（应 exit 0）
 7. **启动任何旧版 writer 之前**（第 5 步的写事务探针是唯一的例外：确认过窗口为空时它不重置条目，也不发布），在恢复出的库上运行
