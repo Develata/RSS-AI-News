@@ -901,35 +901,35 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
 在此之内，同一临时文件的并发提交由 `flock` 串行——**只在 Linux 上**（其它 Unix 与 Windows 不取锁），且只约束同样取锁的本服务
 进程；途中目录被换成越界链接等检查—使用竞态按 plan/04 §4.1 的"已接受风险"处理。
 
-**残留（2026-11-25，R9 之后仍未处理；2026-11-26 R10、R11、R12 与 2026-11-27 R13、R14、R15、2026-11-28 R16、2026-11-29 R17、2026-11-30 R18、2026-12-01 R20 增补、2026-12-02 R21 更新与 2026-12-03 R22、R23 增补，每条待 Develata 的 D3 签认；D3：本版本引入的问题与承诺修复而未修复的问题
+**残留（2026-11-25，R9 之后仍未处理；2026-11-26 R10、R11、R12 与 2026-11-27 R13、R14、R15、2026-11-28 R16、2026-11-29 R17、2026-11-30 R18、2026-12-01 R20 增补、2026-12-02 R21 更新、2026-12-03 R22、R23 与 2026-12-04 R24 增补；Develata 已于 2026-12-04 全部签认（D3）；D3：本版本引入的问题与承诺修复而未修复的问题
 之外，v0.10.4 既有的问题一并列于此）**：
-- **"P 不存在"与改名之间的窗口**（R16，OUT_OF_MODEL（M1），b94d676 起即如此，待 Develata 的 D3 签认）：判断 P 不存在之后、改名之前
+- **"P 不存在"与改名之间的窗口**（R16，OUT_OF_MODEL（M1），b94d676 起即如此，Develata 2026-12-04 D3 签认）：判断 P 不存在之后、改名之前
   在 P 处建的链接会被改名替换。
-- **临时文件已不在时的内容核对跟随 P 处的末级链接**（R16，PRE_EXISTING，待 Develata 的 D3 签认）：链接目标 Q 的字节与提交的内容相同
+- **临时文件已不在时的内容核对跟随 P 处的末级链接**（R16，PRE_EXISTING，Develata 2026-12-04 D3 签认）：链接目标 Q 的字节与提交的内容相同
   时，记为 `AlreadyInPlace`、清标记，链接留在原处。
-- **T 的路径指向了另一个 inode**（R16，待 Develata 的 D3 签认）：不分步的发布与 `rebuild-report` 失败时仍按名字删除 T；临时文件名
+- **T 的路径指向了另一个 inode**（R16，Develata 2026-12-04 D3 签认）：不分步的发布与 `rebuild-report` 失败时仍按名字删除 T；临时文件名
   唯一，需要路径碰撞才会发生。
-- **阻塞线程池上的等待环**（R16，库层面，待 Develata 的 D3 签认）：同一进程内，持锁者完成提交还需要一个阻塞任务；随 CLI 发行的
+- **阻塞线程池上的等待环**（R16，库层面，Develata 2026-12-04 D3 签认）：同一进程内，持锁者完成提交还需要一个阻塞任务；随 CLI 发行的
   入口到不了这种情形。
-- **同一 P 的两次首次创建、umask 不同**（R16，PRE_EXISTING，待 Develata 的 D3 签认）：后一次可能装上更宽的权限。
-- **权限位没有属主读位的旧 T**（R16，PRE_EXISTING，待 Develata 的 D3 签认）：改名失败后 T 带着 P 的最终权限；若其中没有属主读位，
+- **同一 P 的两次首次创建、umask 不同**（R16，PRE_EXISTING，Develata 2026-12-04 D3 签认）：后一次可能装上更宽的权限。
+- **权限位没有属主读位的旧 T**（R16，PRE_EXISTING，Develata 2026-12-04 D3 签认）：改名失败后 T 带着 P 的最终权限；若其中没有属主读位，
   下一次提交打开 T 在收紧之前就得 `EACCES`。
-- **NFS 与其它网络文件系统不受支持**（R17 / P1，取代 M3 的两条 NFS 残留；R18 / S1 更新，待 Develata 的 D3 签认）：输出树必须在本地
+- **NFS 与其它网络文件系统不受支持**（R17 / P1，取代 M3 的两条 NFS 残留；R18 / S1 更新，Develata 2026-12-04 D3 签认）：输出树必须在本地
   文件系统上，所有 NFS 配置都不受支持。带服务端锁的 NFS（默认）上测得的结果是发布以 `cannot lock the temp file <T>: Bad file
   descriptor (os error 9); nothing was renamed` 失败关闭、标记保留；`local_lock=flock|all` 上锁可能成功，同样不受支持（`ENOLCK`、
   `EOPNOTSUPP` 的挂载停下，但这两个 errno 本地文件系统上也可能出现，先核对挂载类型）。从 NFS 移到本地是要求加交接、不给命令（S1：
   写入者全部停下、从 NFS 服务器的底层文件系统复制、接收端以 root 运行、目标是新的空目录、切换前逐个文件比较路径、字节、数字属主
   属组、权限与访问 / 默认 ACL；runbook 由实现者 B 维护）。
-- **T2 之前登记的含控制字符的路径**（R20 / T2，PRE_EXISTING，待 Develata 的 D3 签认）：R20-1 只阻止新登记；升级之前登记的
+- **T2 之前登记的含控制字符的路径**（R20 / T2，PRE_EXISTING，Develata 2026-12-04 D3 签认）：R20-1 只阻止新登记；升级之前登记的
   `local_path` 或 `local_pending_rename` 里若有控制字符（例如 tab），这些记录一律停下交接——runbook 以只读、只按记录 id 的查询列出
   它们（`char(9)` / `chr(9)` 等，不手打路径），在任何会输入或触碰该路径的步骤之前（runbook 由实现者 B 维护）。R21 起二进制也拒绝：
   `rebuild-report --to-registered-path` 对这样的路径停下交接（R21-2），hint 不再印出路径（R21-3），`publish --from-record` 不接受配置里
   没有的键（R21-1）。
-- **ACL 不能保留与 T 的不可改标志只由交接处理**（R22 / X2，DR-R22-7，待 Develata 的 D3 签认）：这两种拒绝，runbook 只在服务容器里
+- **ACL 不能保留与 T 的不可改标志只由交接处理**（R22 / X2，DR-R22-7，Develata 2026-12-04 D3 签认）：这两种拒绝，runbook 只在服务容器里
   看 T 的权限与 P 的数字属主、属组，写进 handoff，然后停下交接，不给 `chown`、`setfacl` 或清标志的命令：看 ACL 要 `getfacl`（服务镜像
   里没有），清标志要宿主路径与 `CAP_LINUX_IMMUTABLE`，不看 ACL 就改 P 的属主可能让别人读到原来读不到的报告。处置由接手的人在宿主上
   做。
-- **身份核对的范围**（R22 / X1，待 Develata 的 D3 签认）：
+- **身份核对的范围**（R22 / X1，Develata 2026-12-04 D3 签认）：
   - 只在 v0.11 镜像下用：回滚第 5 步换回 v0.10.4（没有 `database-identity`）之后不再核对，恢复出的库由第 4 步的库名核对与第 6 步
     固定的 `data/` 切换保证。
   - SQLite 比较宿主上的 `stat` 与服务容器里的 `st_dev` / `st_ino`，要求宿主看到的就是服务挂载的那个文件（Linux 宿主上的绑定挂载或
@@ -944,66 +944,76 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
   - `database-identity` 转述的驱动错误（例如 SQLite 的打开错误）不对控制字符转义（R23 / AD4）；任何非零退出都是停下。
   - SQLite 的回滚只支持 `./data` 以目录绑定挂载到 `/app/data`：具名卷或 `data` 是链接时停下交接（R24 / 第 19 轮）；具名卷的原地
     切换需要新步骤，不在本版本。
+- **第 20 轮的运维手册未改项**（R24 之后，PRE_EXISTING，都是失败关闭或不丢数据；Develata 2026-12-04 决定按已评审的手册发布，
+  发布后单独修，D3 签认）：
+  - 上一次回滚留下的 `data-upgraded/` 还在时，第 6 步的 `mv data data-upgraded` 把当前库目录移成 `data-upgraded/data/`，手册说
+    升级后的库留在 `data-upgraded`，会让人看错那一代；什么都没覆盖，`data-upgraded/data` 已存在时 `mv` 报错、`&&` 停下。
+  - 宿主上的 `data` 本身是挂载点时，第 6 步第一条 `mv` 报 `EBUSY`，`&&` 跳过第二条，什么都没移动；这种布局的回滚要人工处理。
+  - `COMPOSE_STATUS_STDOUT=1` 把 Compose 的进度写进 stdout，身份核对打印 `STOP`（误停，不会误放行）；显示服务 URL 那一行说"显示一行"，
+    没说只数 stdout。
+  - 回滚第 4 步关于 sidecar 与旧版 `migrate check` 退出码的说明不准：恢复目录不可写时 `migrate check` 也可能成功；写入能力由
+    第 5 步的写事务把关。
+  - 测试 `a_hard_linked_database_is_refused_until_it_has_one_name` 读环境里的 `DATABASE_URL`；CI 跑 CLI 测试的 job 不设这个变量。
 - **SQLite 上 freeze 按文本比较来源时间与窗口边界**（PRE_EXISTING，R3E 已接受，见 [plan/03](../plan/03-ai.md) 的 fresh 窗口一段；
-  第 20 轮复现，待 Develata 的 D3 签认）：SQLx 把时间写成去掉小数尾零的 RFC 3339 文本，同一秒内 `….12Z` 按文本排在 `….121Z`
+  第 20 轮复现，Develata 2026-12-04 D3 签认）：SQLx 把时间写成去掉小数尾零的 RFC 3339 文本，同一秒内 `….12Z` 按文本排在 `….121Z`
   之后，所以与窗口上界或下界同一秒的来源时间可能被本次 freeze 排除。空快照把记录退回 `pending`、退还尝试次数；文章仍在窗口内时
   参加下一次 freeze，在下界被排除的可能已经出窗。PostgreSQL 按 `TIMESTAMPTZ` 精确比较，不受影响。
-- **step 3 的遗留 `.exit` 与并发编号**（R17 / P3，PRE_EXISTING，低，待 Develata 的 D3 签认）：step-3 的编号只看 `.json`，遗留的
+- **step 3 的遗留 `.exit` 与并发编号**（R17 / P3，PRE_EXISTING，低，Develata 2026-12-04 D3 签认）：step-3 的编号只看 `.json`，遗留的
   `.exit` 会被覆盖；两个同时运行的 shell 可能取到同一编号。
-- **去掉属主读位的 umask**（R15 / L1 第 10 轮 (4)，L2 支持模型之外，待 Develata 的 D3 签认）：umask 去掉属主的读位（例如 `0477`）时，
+- **去掉属主读位的 umask**（R15 / L1 第 10 轮 (4)，L2 支持模型之外，Develata 2026-12-04 D3 签认）：umask 去掉属主的读位（例如 `0477`）时，
   T 以 `0200` 创建；写入用创建时的描述符完成，但 Linux 上提交以 `O_RDONLY` 重新打开 T，非 root 进程得 `EACCES`，提交（与之后每次
   maintenance）一直失败，标记保留。
-- **管理员与发布并发修改 P 的 ACL 或权限**（R15，L2 支持模型之外，待 Develata 的 D3 签认）：R15-3 只比较 P 的两次 ACL 读取；两次
+- **管理员与发布并发修改 P 的 ACL 或权限**（R15，L2 支持模型之外，Develata 2026-12-04 D3 签认）：R15-3 只比较 P 的两次 ACL 读取；两次
   读取之外（之后到安装之前，或只改权限位）的修改不会被发现，替换可能用上过时的结果。
-- **发布会替换 P 处稳定存在的 FIFO 或其它特殊文件**（PRE_EXISTING，待 Develata 的 D3 签认）：P 处（按 `lstat`）既不是普通文件也不是
+- **发布会替换 P 处稳定存在的 FIFO 或其它特殊文件**（PRE_EXISTING，Develata 2026-12-04 D3 签认）：P 处（按 `lstat`）既不是普通文件也不是
   链接时，发布按新报告处理（默认创建权限），改名覆盖 P 处的 FIFO、socket 或设备节点（`rebuild-report --output` 拒绝它们，R11-5）。
-- **ACL 分支不带特殊权限位**（R14，待 Develata 的 D3 签认）：P 有 ACL 而被复制时，ACL 的安装是对临时文件的最后一次权限修改，不再
+- **ACL 分支不带特殊权限位**（R14，Develata 2026-12-04 D3 签认）：P 有 ACL 而被复制时，ACL 的安装是对临时文件的最后一次权限修改，不再
   chmod，P 的 setuid / setgid / sticky 位不带到新文件上（K-d / K-e 的代价）。
-- **只有权限位的 P 换了属主或属组**（R13，取代 R11 的"`0640` 的读者"，待 Develata 的 D3 签认）：P 没有扩展 ACL 时，替换复制权限位，
+- **只有权限位的 P 换了属主或属组**（R13，取代 R11 的"`0640` 的读者"，Develata 2026-12-04 D3 签认）：P 没有扩展 ACL 时，替换复制权限位，
   属主与属组却是写入者的（自 B6 起改名替换即如此）。替换之后组权限位作用于写入者的属组，而不是 P 原来的属组；P 原来的属主不再是
   属主，按组或其他人的权限位访问。不在 setgid 目录里时，依赖旧属组或旧属主的读者会失去访问，写入者属组的成员可能得到访问。
-- **R11-1 的不一致与解析不出的暂存目录没有脚本化的出口**（R13 / J2，待 Develata 的 D3 签认）：回滚第 3 步遇到"now resolves to the
+- **R11-1 的不一致与解析不出的暂存目录没有脚本化的出口**（R13 / J2，Develata 2026-12-04 D3 签认）：回滚第 3 步遇到"now resolves to the
   directory …"或暂存目录"cannot be resolved"时停止，回滚等人工处理；`publish-maintenance` 持续 exit 1，导出保持失败关闭。
-- **删除共享的年份目录会丢失只存在其中的报告**（R13，PRE_EXISTING_R11，待 Develata 的 D3 签认）：P 所在的共享目录（例如链接当前
+- **删除共享的年份目录会丢失只存在其中的报告**（R13，PRE_EXISTING_R11，Develata 2026-12-04 D3 签认）：P 所在的共享目录（例如链接当前
   目标下的 `2026/`）被删除后，按 OS 错误重建该目录、重跑只恢复仍有标记的记录；已清标、唯一副本在该目录里的其它记录的报告随之
   消失，盘点与导出只看标记，不会发现。
-- **`ENODATA` 可能表示"对调用者不可见"**（R13，待 Develata 的 D3 签认）：getxattr(2) 允许以 `ENODATA` 表示属性对调用者不可见
+- **`ENODATA` 可能表示"对调用者不可见"**（R13，Develata 2026-12-04 D3 签认）：getxattr(2) 允许以 `ENODATA` 表示属性对调用者不可见
   （例如安全策略或跨文件系统）；R13-1 把它当作 P 没有 ACL，移除临时文件继承的访问 ACL、只设权限位。
-- **Linux 宿主的 bind mount 未验证**（R13，待 Develata 的 D3 签认）：R13-1 的测试在 Docker 管理的 ext4 卷上以 root 运行（另在
+- **Linux 宿主的 bind mount 未验证**（R13，Develata 2026-12-04 D3 签认）：R13-1 的测试在 Docker 管理的 ext4 卷上以 root 运行（另在
   macOS 宿主的 bind mount 上确认不支持 ACL 时跳过）；scheduler 实际使用的 `./output:/app/output` 在 Linux 宿主上的 ACL 行为（文件
   系统、挂载选项、UID 10001）没有实测。
-- **macOS 等非 Linux Unix 上不复制 ACL**（R12，待 Develata 的 D3 签认）：R12-1 只在 Linux 上复制访问 ACL；macOS 与其它 Unix 的替换
+- **macOS 等非 Linux Unix 上不复制 ACL**（R12，Develata 2026-12-04 D3 签认）：R12-1 只在 Linux 上复制访问 ACL；macOS 与其它 Unix 的替换
   仍只带权限位（Windows 见 plan/04 §4.1）。缓解：在报告目录上设默认 ACL，新文件按它继承。
-- **挂载别名的误拒**（R12，fail-safe，待 Develata 的 D3 签认）：R11-1 比较的是规范路径字符串，经两个挂载别名（macOS firmlink、Linux
+- **挂载别名的误拒**（R12，fail-safe，Develata 2026-12-04 D3 签认）：R11-1 比较的是规范路径字符串，经两个挂载别名（macOS firmlink、Linux
   bind mount）到达同一目录时会被判为不一致而拒绝；标记保留，不会误改名。
-- **FIFO 测试的析构可能留下阻塞的读线程**（R12，待 Develata 的 D3 签认）：`rebuild_report_refuses_an_output_that_is_a_fifo` 的析构在
+- **FIFO 测试的析构可能留下阻塞的读线程**（R12，Develata 2026-12-04 D3 签认）：`rebuild_report_refuses_an_output_that_is_a_fifo` 的析构在
   测试失败时另起线程以读方式打开 FIFO，没有写入者时该线程一直阻塞（只影响测试进程，进程退出时结束）。
-- **Windows 上 `rebuild-report` 不 fsync 目录**（R12，待 Develata 的 D3 签认）：目录 fsync 只在 Unix 上；原生 Windows 上持久性只及于
+- **Windows 上 `rebuild-report` 不 fsync 目录**（R12，Develata 2026-12-04 D3 签认）：目录 fsync 只在 Unix 上；原生 Windows 上持久性只及于
   文件数据。
-- **临时文件路径上是特殊文件**（R11，PRE_EXISTING_R9 或更早，待 Develata 的 D3 签认；R14-1、R15 更新）：Linux 上 `commit_temp` 现在
+- **临时文件路径上是特殊文件**（R11，PRE_EXISTING_R9 或更早，Develata 2026-12-04 D3 签认；R14-1、R15 更新）：Linux 上 `commit_temp` 现在
   要求临时文件是只有一个名字的普通文件（`lstat` 与描述符上的 `fstat`、`st_nlink == 1`），否则拒绝、保留标记；其它 Unix 仍只凭
   `symlink_metadata` 就设权限并改名（chmod 跟随链接、不看链接数），也不加锁。临时文件已不在时，P 处若是设备节点，以 `O_NONBLOCK` 打开它在核对描述符类型之前就可能有副作用（不变）。
-- **lease 的起点**（R11，PRE_EXISTING_R9 或更早，待 Develata 的 D3 签认）：两种方言的提交时刻都在晋升文章之前取样；行锁等待超过一个
+- **lease 的起点**（R11，PRE_EXISTING_R9 或更早，Develata 2026-12-04 D3 签认）：两种方言的提交时刻都在晋升文章之前取样；行锁等待超过一个
   lease 时，一次新鲜的提交可能已经越过 maintenance 的截止时刻。回滚在停写之后等满一个 lease，仍然成立。
-- **未发送的本地副本**（R11，PRE_EXISTING_R9 或更早，待 Develata 的 D3 签认）：没有发送候选的 `stored_local` 记录不在导出之列；回滚
+- **未发送的本地副本**（R11，PRE_EXISTING_R9 或更早，Develata 2026-12-04 D3 签认）：没有发送候选的 `stored_local` 记录不在导出之列；回滚
   之后 v0.10.4 可能为该日期选中有重叠的文章。
-- **Windows 上 `AlreadyInPlace` 不 fsync P**（R11-2，待 Develata 的 D3 签认）：只读句柄不能 `FlushFileBuffers`，该分支在 Windows 上
+- **Windows 上 `AlreadyInPlace` 不 fsync P**（R11-2，Develata 2026-12-04 D3 签认）：只读句柄不能 `FlushFileBuffers`，该分支在 Windows 上
   不同步 P 的数据。
-- **B1 的行版本可能重复**（R10，待 Develata 的 D3 签认）：行版本是 `updated_at` 与两个计数。释放退还 claim 的计数，而另一台机器的
+- **B1 的行版本可能重复**（R10，Develata 2026-12-04 D3 签认）：行版本是 `updated_at` 与两个计数。释放退还 claim 的计数，而另一台机器的
   墙钟回拨、恰好写回旧的 `updated_at` 时，版本与取证时相同，基于旧证据的确认能写进去。settle 的"未判定"刷新（只动 `updated_at`）
   也会让一份仍然有效的确认一直以 `Stale` 被拒，需重新取证。
-- **500 条持续失败的改名**（Q8，待 Develata 的 D3 签认；R11-6 更正措辞）：每次 maintenance 按提交时刻取最早的 500 条；恰好 500 条
+- **500 条持续失败的改名**（Q8，Develata 2026-12-04 D3 签认；R11-6 更正措辞）：每次 maintenance 按提交时刻取最早的 500 条；恰好 500 条
   一直失败就足以让第 501 条起永远轮不到（事件只计数；`publish-maintenance` 把它们列为 `not_taken`）。
-- **owner / repo 只差大小写的 `--target`**（Q10 d，待 Develata 的 D3 签认）：沿用固定 HEAD 只在 `--target` 与配置的身份逐字节相同时；
+- **owner / repo 只差大小写的 `--target`**（Q10 d，Develata 2026-12-04 D3 签认）：沿用固定 HEAD 只在 `--target` 与配置的身份逐字节相同时；
   只差大小写时按另一目的地处理，HEAD 读两次（R11-6 更正措辞：读的是同一仓库，但第二次读取可能落在另一个提交上——取证时展示的
   HEAD 与确认所核对的提交可以不同）。
-- **`--commit` 不必在配置的分支上**（E2，待 Develata 的 D3 签认）：运维给的 H 不核对是否可从分支到达。具体情形：批量写入已建出
+- **`--commit` 不必在配置的分支上**（E2，Develata 2026-12-04 D3 签认）：运维给的 H 不核对是否可从分支到达。具体情形：批量写入已建出
   commit、但 ref 更新失败——该 commit 里 P 是候选，`--found --commit` 会记下一份分支上并不存在的回执。
-- **手写路径的拒绝时机**（Q2，待 Develata 的 D3 签认）：不规范的 `--path` 在读取任何远端之前被拒，但在写入方式打开存储（迁移、登记
+- **手写路径的拒绝时机**（Q2，Develata 2026-12-04 D3 签认）：不规范的 `--path` 在读取任何远端之前被拒，但在写入方式打开存储（迁移、登记
   配置版本）之后。
-- **父目录 fsync 失败后的重试**（Q5，待 Develata 的 D3 签认）：为报告新建目录后 fsync 父目录失败，本次暂存失败；下一次重试时目录已
+- **父目录 fsync 失败后的重试**（Q5，Develata 2026-12-04 D3 签认）：为报告新建目录后 fsync 父目录失败，本次暂存失败；下一次重试时目录已
   存在，不再新建，也就不再 fsync 父目录。并发的 `AlreadyExists` 分支（另一进程刚建好该目录）同样跳过。
-- **Trees 列表 `truncated` 而条目在其中**（待 Develata 的 D3 签认）：不改。GitHub 截断只会漏掉条目，列表中出现的条目是准确的；找不到条目且列表被截断时
+- **Trees 列表 `truncated` 而条目在其中**（Develata 2026-12-04 D3 签认）：不改。GitHub 截断只会漏掉条目，列表中出现的条目是准确的；找不到条目且列表被截断时
   才是错误（"无法检查"），不是缺失。
 - **未发布构建迁移过的数据库不受支持**（F1，Develata 2026-11-26 的决定；作为说明列于此）：已发布的 v0.10.4 止于迁移 0007，`unverified_write_path` 到 0010 才出现，所以已发布的
   数据库里不可能有记录写入了不规范的 P，也不可能有 R9 之前格式的临时文件名（不带内容 blob id，临时文件不见时一律按 `Missing`
@@ -1018,7 +1028,7 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
   到 R10-1 才成立：e32581d 上 SQLite 的毫秒量化仍会在秒末让两次提交同值、按 id 判定，可能丢弃最后提交者的临时文件；
   两个进程各自的即时改名之间仍没有围栏。v0.10.4 有同样的竞争（直接写文件）；正常调度不会并发同一分类的同一日期。分类：既有问题。
 - **宿主停机期间滚出 feed 的文章无法回填**（**PRE_EXISTING**）：RSS / Atom 只提供当前窗口内的条目，宿主停机期间被推出 feed 的
-  文章之后抓不到。v0.10.4 相同。分类：既有问题，与本 ADR 的发布机制无关，列于此供 D3 一并签认。
+  文章之后抓不到。v0.10.4 相同。分类：既有问题，与本 ADR 的发布机制无关，列于此，Develata 2026-12-04 D3 一并签认。
 - **授权之后的窗口**：授权通过之后、请求到达 GitHub 之前被接手的，lease 本身无法排除。GitHub 只检查请求自身的条件——单文件 PUT 的
   `sha`（必须是被替换文件当前的 blob；创建时不带 `sha`，文件已存在即被拒）与 ref 更新是否快进——因此只有接手者**已经**改动了该文件
   或分支时这次请求才会被拒；接手者尚未写入时，这次请求会被接受，随后接手者的恢复比对按 C 处理（本次的 blob 在授权时已加入 C）。
