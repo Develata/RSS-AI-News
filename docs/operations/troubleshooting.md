@@ -219,8 +219,9 @@ SQLite 用标准 compose 布局（compose 目录的 `./data` 是本地文件系�
   s=$(docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T --entrypoint /usr/local/bin/rss-ai-news rss-ai-news-scheduler --config-dir /app/configs database-identity </dev/null) && h=$(stat -c 'sqlite|%d|%i' -- '<库>') && test "$s" = "$h|UTF-8" || { echo 'STOP: <库> is not the database the service opens, or it is not UTF-8' >&2; false; }
   ```
   会话在 compose 目录里以 root 运行 `sqlite3 -readonly '<库>'`（只有 G2 的 UPDATE 不加 `-readonly`）。回滚部分的 SQLite 命令写的是
-  `data/rss-ai-news.db`、`./data`：只有 `<库>` 写 `data/rss-ai-news.db` 时核对通过，回滚才适用；不是的话，回滚**停下**交接。第 6 步的 `mv` 只对 compose 把 compose 目录里的 `./data`（一个目录，不是链接）绑定挂载到 `/app/data` 的部署有效：`/app/data` 是具名卷，或 `data` 是链接时，回滚**停下**交接（DR-R24）；宿主上的 `data` 本身是挂载点时第 6 步的 `mv` 会报 `EBUSY`：`mountpoint -q -- data` 只在 exit 32（不是挂载点）时继续，exit 0
-  （挂载点）、其它退出码或没有这条命令都**停下**交接。
+  `data/rss-ai-news.db`、`./data`：只有 `<库>` 写 `data/rss-ai-news.db` 时核对通过，回滚才适用；不是的话，回滚**停下**交接。第 6 步的 `mv` 只对 compose 把 compose 目录里的 `./data`（一个目录，不是链接）绑定挂载到 `/app/data` 的部署有效：`/app/data` 是具名卷，或 `data` 是链接时，回滚**停下**交接（DR-R24）；宿主上的 `data` 本身是挂载点时第 6 步的 `mv` 会报 `EBUSY`；`mountpoint` 只在 exit 32（不是挂载点）时继续，exit 0（挂载点）、
+  其它退出码或没有这条命令都**停下**交接，在 compose 目录里运行这一行（打印 `STOP` 就停下）：
+  `if mountpoint -q -- data; then false; else test "$?" -eq 32; fi || { echo 'STOP: data is a mount point, or mountpoint could not tell' >&2; false; }`。
   另外服务打开的必须就是容器里的 `/app/data/rss-ai-news.db`，不是经别的挂载到达的同一个文件；回滚之前在 compose 目录里运行这一行，
   打印 `STOP` 就**停下**交接（DR-R23-2）：
   ```sh
@@ -228,8 +229,8 @@ SQLite 用标准 compose 布局（compose 目录的 `./data` 是本地文件系�
   ```
 - PostgreSQL：`<URL>`（即 `<升级后的库 URL>`）是服务拿到的 `DATABASE_URL`。在 compose 目录里运行
   `docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T --entrypoint /bin/sh rss-ai-news-scheduler -c 'printf "%s\n" "$DATABASE_URL"'`，
-  命令失败，或标准输出不是恰好一行非空的 URL（例如 URL 只写在容器里的 `/app/.env`）时**停下**交接（DR-R24；Compose 的进度写在
-  标准错误里，不算）；显示的那一行原样复制，一个字符都不改：不做百分号编码，也不解码（宿主 shell 里 `export` 过的 `DATABASE_URL` 优先于 `.env`，所以
+  命令失败，或标准输出不是恰好一行非空的 URL（例如 URL 只写在容器里的 `/app/.env`）时**停下**交接（DR-R24；Compose 的进度默认写在
+  标准错误里，真写进标准输出的行也算行数）；显示的那一行原样复制，一个字符都不改：不做百分号编码，也不解码（宿主 shell 里 `export` 过的 `DATABASE_URL` 优先于 `.env`，所以
   不要直接抄 `.env`）。它的查询串（`?` 之后）里有 `+` 时**停下**交接：psql（libpq）把 `+` 当作 `+`，服务（SQLx）把它读成空格，
   两边连的可能不是同一个库（DR-R23-2）。用这个 `'<URL>'` 在服务器上算出同一个标记来比：
   ```sh
@@ -1017,7 +1018,7 @@ shell 单词，只复制粘贴它。先用同一个 `<ID>` 跑上面的控制字
      sqlite3 data-restored/rss-ai-news.db "SELECT version, success FROM _sqlx_migrations ORDER BY version"   # 只有 1–7
      ```
      恢复目录必须继承原数据目录的属主、组、权限和 ACL（DR-R9-5）：`cp -p` 只保留文件的属性，root 以 umask 022 新建的目录归 root、
-     权限 0755，scheduler（uid 10001）在里面建不了 `-wal` / `-shm`，需要新建它们时写事务报 `attempt to write a readonly database`。这种目录里旧版的
+     权限 0755，scheduler（uid 10001）在里面建不了 `-wal` / `-shm`，需要而建不了时写探针失败（例如报 `attempt to write a readonly database`，或打不开库）。这种目录里旧版的
      `migrate check` 可能失败，也可能 exit 0（看打开时要不要新建 `-wal` / `-shm`），不能据它判断能否写入：能否写入由第 5 步的
      写事务确认
    - 再确认恢复出的库还能重新升级：复制一份，用**升级后**的镜像对副本跑 `migrate run`（应 exit 0），然后删掉副本，恢复出的库本身

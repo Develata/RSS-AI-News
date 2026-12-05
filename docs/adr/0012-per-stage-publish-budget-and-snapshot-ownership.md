@@ -945,17 +945,21 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
   - SQLite 的回滚只支持 `./data` 以目录绑定挂载到 `/app/data`：具名卷或 `data` 是链接时停下交接（R24 / 第 19 轮）；具名卷的原地
     切换需要新步骤，不在本版本。
 - **第 20 轮的运维手册未改项**（R24 之后，PRE_EXISTING，都是失败关闭或不丢数据；Develata 2026-12-04 决定按已评审的手册发布，
-  发布后单独修，D3 签认。v0.11.0 随附的手册带着这些项；发布后的补丁修订了 main 上的手册：`data-upgraded` 先核对、宿主 `data` 是
-  挂载点时停下、核对只看标准输出并说明 `COMPOSE_STATUS_STDOUT` 只会让整值比较误停、`migrate check` 不再用来判断能否写入）：
+  发布后单独修，D3 签认。v0.11.0 随附的手册带着这些项；发布后的补丁（合入 main 之后）修订：`data-upgraded` 先核对、宿主 `data` 是
+  挂载点时停下、核对只看标准输出并说明 `COMPOSE_STATUS_STDOUT` 在三条身份命令里只会让整值比较误停、`migrate check` 不再用来判断能否写入）：
   - 上一次回滚留下的 `data-upgraded/` 还在时，第 6 步的 `mv data data-upgraded` 把当前库目录移成 `data-upgraded/data/`，手册说
-    升级后的库留在 `data-upgraded`，会让人看错那一代；什么都没覆盖；`data-upgraded/data` 已存在且非空时 `mv` 报错、`&&` 停下，为空目录时它被当前的 `data` 替换。
+    升级后的库留在 `data-upgraded`，会让人看错那一代；已有的库文件没有被覆盖；`data-upgraded/data` 已存在且非空时 `mv` 报错、`&&` 停下，为空目录时它被当前的 `data` 替换。
   - 宿主上的 `data` 本身是挂载点时，第 6 步第一条 `mv` 报 `EBUSY`，`&&` 跳过第二条，什么都没移动；这种布局的回滚要人工处理。
   - `COMPOSE_STATUS_STDOUT=1` 把 Compose 的进度写进 stdout，身份核对打印 `STOP`（误停，不会误放行）；显示服务 URL 那一行说"显示一行"，
     没说只数 stdout。
   - 回滚第 4 步关于 sidecar 与旧版 `migrate check` 退出码的说明不准：恢复目录不可写时 `migrate check` 也可能成功；写入能力由
     第 5 步的写事务把关。
   - 测试 `a_hard_linked_database_is_refused_until_it_has_one_name` 读环境里的 `DATABASE_URL`；这是在进程内调用命令、执行到选库且没有
-    隔离环境的 CLI 测试的共同前提（非空时它优先于配置与 `--db-path`），CI 跑 CLI 测试的 job 不设这个变量；不改。
+    隔离环境的 CLI 测试的共同前提（去掉首尾空白后非空时它优先于配置与 `--db-path`），CI 跑 CLI 测试的 job 不设这个变量；不改。
+- **`COMPOSE_STATUS_STDOUT=0` 前缀会改变 Compose 的插值环境**（PRE_EXISTING，发布后补丁的复审发现，未改）：回滚第 3 步保存
+  `publish-maintenance` 结果的命令与 S1 的哈希命令以 `COMPOSE_STATUS_STDOUT=0 docker compose …` 运行；`.env` 若在 `DATABASE_URL`
+  里引用这个变量，这两条命令解析出的库可能不是身份核对看到的那个。修法是改用 `docker compose --progress quiet`，要改被证明执行的
+  命令并重跑证明，留作后续。
 - **SQLite 上 freeze 按文本比较来源时间与窗口边界**（PRE_EXISTING，R3E 已接受，见 [plan/03](../plan/03-ai.md) 的 fresh 窗口一段；
   第 20 轮复现，Develata 2026-12-04 D3 签认）：SQLx 把时间写成去掉小数尾零的 RFC 3339 文本，同一秒内 `….12Z` 按文本排在 `….121Z`
   之后，所以与窗口上界或下界同一秒的来源时间可能被本次 freeze 排除。空快照把记录退回 `pending`、退还尝试次数；文章仍在窗口内时
