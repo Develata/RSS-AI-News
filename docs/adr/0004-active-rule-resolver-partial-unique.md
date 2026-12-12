@@ -72,3 +72,9 @@
 - 迁移：[`migrations/sqlite/0002_reindex_jobs_and_rule_status.{up,down}.sql`](../../migrations/sqlite/)、[`migrations/postgres/0002_reindex_jobs_and_rule_status.{up,down}.sql`](../../migrations/postgres/)
 - 关键测试：`partial_unique_index_holds_after_backfill`、`reindex_promotes_rule_version_to_active_on_completion`、`reindex_mark_failed_keeps_old_active_and_pending_new_rule_version`
 - 相关 ADR：[[ADR-0002]]、[[ADR-0005]]
+
+## 2026-12-12 工作树补充 · AI 回填版本隔离
+
+[旧版本的双分类反例](../reports/ai-backfill-2026-12-12.md)表明，首个回填实验可能占用全局 active。当前候选保持每种规则至多一行 active 的约束。普通任务经 `live_prompt_version` 选择内置版本，旧 active 被历史实验占用时单独登记 `live_prompt`，不改写历史记录。回填实验的 `prompt` 版本始终为 pending，按任务明确引用。它不参与 reindex 激活流程。
+
+[输入与尝试记录](../plan/10-replay-and-backfill.md#52---target-ai)由迁移 0014 引入。代价是每篇实验文章额外保存截断正文，缺原始证据的历史任务需要人工核对。当前条目记录本地候选的实现范围，不代表已发布或已执行数据迁移。

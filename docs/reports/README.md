@@ -15,6 +15,8 @@
 
 | 文件 | 内容 |
 |---|---|
+| [固定输入、Jev 与旧快照交接](../handoffs/2026-12-13-pinned-delivery.md) | 2026-12-13，本地候选、[六通道复验](../operations/acceptance-matrix.md)、[只读观察查询](../../tools/acceptance/probes/jev-observe.sql)及启用边界 |
+| [历史 AI 回填取证](./ai-backfill-2026-12-12.md) | 2026-12-12，迁移 0014 前的双分类反例 |
 | [legacy-lessons.md](./legacy-lessons.md) | 旧 Python 版 `rss-ai-news-py` 的事实现状、痛点与 Rust 版骨架反推（从 `docs-backup/design/python-legacy-lessons.md` 迁移） |
 
 ## release 快照固定结构

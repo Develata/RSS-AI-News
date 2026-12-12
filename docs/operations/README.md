@@ -14,6 +14,7 @@
 | [postgres-deployment.md](./postgres-deployment.md) | driver=postgres 切换 + 端到端 PG 部署 |
 | [ci-and-release.md](./ci-and-release.md) | GitHub Actions workflow + GHCR + 版本流程 |
 | [acceptance-matrix.md](./acceptance-matrix.md) | Rust CLI 化 local/full 验收矩阵 + JSON evidence |
+| [user-journeys.md](./user-journeys.md) | 用户操作、失败反馈、持久化副作用与逐行自动化凭据 |
 | [troubleshooting.md](./troubleshooting.md) | doctor 用法 + 常见故障定位 |
 
 ## 与其它目录的关系

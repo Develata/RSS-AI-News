@@ -37,7 +37,9 @@ pending_fetch (claim+lease)
 ### 2.1 抓取约束
 
 每次抓取直接 GET，自动跟随最多5次 redirect。超时来自 `http.timeout_seconds`，
-payload 上限来自 `extractor.max_body_bytes`；先检查 Content-Length，再逐 chunk 检查实际长度。
+正文上限取 `extractor.max_body_bytes`。成功响应的解压后长度已知且超过上限时，直接返回
+`TooLarge`。读取时仍逐块累加解压后的字节数；恰好等于上限可以通过。gzip 响应头中的
+`Content-Length` 只代表压缩字节，按实际解压出的正文限长。429 和其他错误状态先按 HTTP 分类。
 不单独发 HEAD，也不强制 Content-Type 白名单；非 HTML 内容由策略解析失败路径处理。
 User-Agent 由 fetcher 构造器设置。
 
@@ -159,8 +161,8 @@ loop:
      g. 命中他人 article → feed_entries='dedup_skipped'，关联 article_id；命中自己的 → 'persisted'
      h. 未命中 → INSERT articles，feed_entries='persisted'
      i. fallback 命中 → INSERT articles (quality='fallback')，feed_entries='fallback_persisted'
-  3. claim 为空 → break；达到 max_batches → break；否则继续
-     （retryable 失败**不**终止循环，见 §5.3）
+  3. 按 §5.2 为有空位的 worker 领取下一批。达到 max_batches 或领取出错后，只完成已领取的工作。
+     当前无工作且 claim 为空时结束。retryable 失败的行留待后续 run（§5.3）。
 ```
 
 claim 只领取 `status='active'` 源的条目；`ingest --category X` 时只领取分类 X 的条目（2026-11-21，此前
@@ -187,8 +189,15 @@ extract（任何一批都可能在处理中途被另一 run 回收），ingest �
 被另一 run 回收并重复抓取）。
 示例配置的 lease 改为 600 s，默认批大小不再被缩小。
 
-滚动 JoinSet 将存活任务数限制在 `http.concurrent_fetches.max(1)`，不为整个 claim 批次预建等待任务。
-claim 行集合仍占 O(batch size) 内存；CLI 批大小范围见 [09-cli-and-runtime](./09-cli-and-runtime.md)。
+[抽取调度器](../../crates/runtime/src/flows/extract/scheduler.rs) 在整个 run 共用一个 JoinSet。
+令 `C=max(concurrent_fetches,1)`、`B` 为本次有效批大小、`A` 为已启动且尚未收取结果的任务数。
+领满一批且全部提交给 worker 后，当 `A < C` 且 `ceil((A+B)/C) × (timeout+5) ≤ lease` 时，
+调度器可以提前领取下一整批，先完成的 worker 可在慢请求结束前继续工作。
+租约余量不足时，调度器等到在途工作降至满足条件后再领取。每次仍按最早发现时间从数据库选至多 B 行，
+内存中至多有一批等待启动的行及 C 个运行任务。达到批数上限或领取失败时，已领取任务照常完成并计入摘要。
+提前领取为空时，等在途任务完成后再检查一次，覆盖等待期间冷却到期的条目；短批次全部完成后再检查队列。
+发现时间决定领取顺序。同批或相邻批的两篇正文相同时，先完成持久化的条目成为文章来源，另一条记作 `dedup_skipped`，两条都指向同一篇文章。
+CLI 批大小范围见 [09-cli-and-runtime](./09-cli-and-runtime.md)。
 
 claim SQL 用 `FOR UPDATE SKIP LOCKED`（PG）或单条 UPDATE...RETURNING 的数据库写锁（SQLite）保证并发安全。
 lease 字段约束见 [./08-state-machines.md](./08-state-machines.md) §2.3 + [./05-storage.md](./05-storage.md)。
@@ -226,7 +235,7 @@ lease 字段约束见 [./08-state-machines.md](./08-state-machines.md) §2.3 + [
 
 **提案（未实现）：有界 fresh-first claim。** 把可领取行分成两类：fresh =
 `now - 发布窗口 <= COALESCE(published_at, discovered_at) <= now`（与发布阶段
-`SELECT_AI_PATH_CANDIDATES_SQL` 的窗口两端同口径；`published_at` 可为空故回退 `discovered_at`；
+[AI 路径选稿](../../crates/storage/src/repo/select_publish_ai_window.sql)的窗口两端同口径；`published_at` 可为空故回退 `discovered_at`；
 源站给出未来时间戳的条目不占 fresh 名额，归入 backlog），其余为 backlog。每批 N 行中至少保留
 `R = max(1, ⌈N/4⌉)` 个名额给 backlog（按 `discovered_at ASC`），其余 `N − R` 给 fresh
 （同样 `ASC`，先救最接近出窗口的）；任一类不足时把名额让给另一类。`batch_size = 1` 时按
@@ -311,4 +320,4 @@ summary_fallback 仍是最终降级步骤（兼容已有行为），不是网络
 Readability 成文须满足 min_body_chars；短摘要 fallback 保留既有允许策略。
 claim 后正常成功路径不读 summary_raw；只有永久抓取失败或解析链耗尽才按 id 懒读取。
 超时/5xx 保持跨 run 重试（冷却见 §5.3）。HTTP 期间不持有数据库事务。
-Feed/HTML 用有上限的分块 Vec 累计后直接移交，保留 Content-Length 与实际读取双重检查。
+Feed/HTML 用有上限的分块 Vec 累计后直接移交。HTML 按 §2.1 检查已知长度和实际读取字节数。

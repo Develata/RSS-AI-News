@@ -286,10 +286,11 @@ tail -f logs/ingest.log | jq 'select(.level=="ERROR" or .level=="WARN")'
 
 `--log-format json` 输出 sqlx / reqwest / 业务模块的 structured fields，方便定位 feed url / article_id 维度的失败。
 
-启用 Prometheus `/metrics`（W11 仅暴露空 registry，业务 counter / histogram 接入留 v0.2）：
+运行 `ingest` 或 `run` 时，可以通过 Prometheus 查看本轮发现、新增、去重、抽取领取和处理结果。先启动作业，在监听日志出现后从另一终端抓取。[指标定义](docs/plan/07-observability.md#4-metrics)
 
 ```bash
-rss-ai-news --config-dir configs --metrics-bind 127.0.0.1:9090 run &
+rss-ai-news --config-dir configs --metrics-bind 127.0.0.1:9090 run
+# 另一终端，在作业运行期间执行
 curl http://127.0.0.1:9090/metrics
 ```
 
@@ -374,6 +375,9 @@ cargo acceptance --format json run --profile full --expected-version 0.11.0 --dr
 | `HTTP_PROXY` / `HTTPS_PROXY` | 需要进程级 HTTP 代理时填写 |
 
 ### 本地发布与远端发布
+
+发布中断且已知记录 ID 时，用 `rss-ai-news -o json publish --resume-record 42` 查看或完成第 42 条记录。普通及 force 记录都可按同一 ID 恢复；已发布的记录返回原回执。需要冻结的正文或目标证据不足时，错误信息给出缺项。[续跑条件与反馈](docs/plan/04-publish.md#按原记录精确续跑)
+
 
 默认示例配置是本地发布：
 
@@ -553,6 +557,7 @@ include_unscored = true
 |---|---|---|
 | `max_items_per_report` | `30` | 单份日报最多条数；摘要式分类调小（10–15），全量归档调大 |
 | `min_importance_score` | `30` | AI 路径下入选门槛（0–100）；想看更少更精调 `50`+；`0` 表示"显式无下限"（与不写不同，详见 config-schema §4.1） |
+| `candidate_window_days` | 旧配置省略为 `0`，新示例为 `7` | 入库前跳过早于 N 天的来源条目，缺少发布时间时照常收录。`0` 收录全部；放宽后运行 `ingest` 会补抓上游仍提供的历史稿。 |
 | `candidate_window_hours` | `48` | 发布候选只取 `[now-Nh, now]`，按 `published_at`，缺失时退回 `discovered_at`；`0` 表示不限制下界，仍排除未来时间 |
 | `include_unscored` | `false` | 关闭 AI 直通发布模式必须 `true`；AI 开启时该字段无效（详见 config-schema §4.1 真值表） |
 | `template.path_template` | `"{CATEGORY_KEY}/{YYYY}/{YYYYMMDD}.md"` | 控制本地输出与 GitHub 远端相对路径；远端还会再加 `github_path_prefix` |
@@ -762,7 +767,7 @@ rss-ai-news [global flags] <command>
 | 改了 source 列表想立刻拉新源 | `ingest` 单独跑一次 |
 | 报告生成异常想看 raw feed / html | `replay --kind {feed\|html\|ai} --key <artifact_key>`（或 `--id <i64>`） |
 | 改了去重 / 评分规则要重算历史 | `reindex --target {link_hash\|content_hash\|categories\|all} --dry-run` 先看影响面，再去掉 `--dry-run` 真跑 |
-| 数据库刚导入历史，想补正文 / AI | `backfill --target extract` / `backfill --target ai` |
+| 数据库刚导入历史，想补正文 / AI | `backfill --target extract` / `backfill --target ai`。AI 实验固定首次输入和模型链，建议显式指定标签。[回填与恢复](./docs/operations/cli-reference.md#backfill) · [输入阻断](./docs/operations/troubleshooting.md#ai_input_blocked) |
 | 想重发同一天报告做版本对比 | `rebuild-report --date YYYY-MM-DD --output <新文件>` |
 | 下游流水线只读导出候选 | `recent-entries --discovered-after <RFC3339>`；仅需 freshness cutoff 时追加 `--published-after` |
 | 调度器报错时定位是配置还是网络 | `doctor` 看 status；exit 78 = 配置；exit 1 = 运行期 |
@@ -875,7 +880,7 @@ rss-ai-news --config-dir configs publish --date 2026-05-18 --force
 
 ### `--metrics-bind` 端口被占
 
-`/metrics` 服务在 CLI 进程内起。同一调度时段若两个实例并发跑会冲突；要么换端口、要么用 `0.0.0.0:0` 让 OS 分配，要么干脆不暴露（W11 该 endpoint 是空 registry，业务侧 counter 尚未接入，移除 `--metrics-bind` 不会丢可观测性）。
+`/metrics` 与本次命令同寿命。端口占用时，stderr 会指出地址，命令继续执行；该地址仍属于先启动的进程。并行运行时可指定不同端口，或传 `--metrics-bind 127.0.0.1:0`，从各自的监听日志读取操作系统分配的端口。
 
 ### `docker run` 找不到 `/app/configs/categories/ai.toml`
 
@@ -925,3 +930,8 @@ rss-ai-news --config-dir configs validate-config
 ## License
 
 MIT
+
+### 两项默认关闭的维护选项
+
+- [Jev 筛稿与观察](docs/plan/18-typed-decision.md#9-正式筛稿)可按分类和来源启用，先观察真实 LLM 结果。已拦稿件用[专用回填参数](docs/plan/10-replay-and-backfill.md#筛稿后的回填)重新放行。
+- [交付前快照过期](docs/plan/04-publish.md#旧快照自动终结)仅处理明确未落盘、未发送的旧记录。若要交付原稿，先用 `publish --resume-record`。

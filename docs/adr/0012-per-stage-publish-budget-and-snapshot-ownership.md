@@ -956,10 +956,9 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
     第 5 步的写事务把关。
   - 测试 `a_hard_linked_database_is_refused_until_it_has_one_name` 读环境里的 `DATABASE_URL`；这是在进程内调用命令、执行到选库且没有
     隔离环境的 CLI 测试的共同前提（去掉首尾空白后非空时它优先于配置与 `--db-path`），CI 跑 CLI 测试的 job 不设这个变量；不改。
-- **`COMPOSE_STATUS_STDOUT=0` 前缀会改变 Compose 的插值环境**（PRE_EXISTING，发布后补丁的复审发现，未改）：回滚第 3 步保存
+- **`COMPOSE_STATUS_STDOUT=0` 前缀会改变 Compose 的插值环境**（发布后补丁的复审发现，本地候选已修）：回滚第 3 步保存
   `publish-maintenance` 结果的命令与 S1 的哈希命令以 `COMPOSE_STATUS_STDOUT=0 docker compose …` 运行；`.env` 若在 `DATABASE_URL`
-  里引用这个变量，这两条命令解析出的库可能不是身份核对看到的那个。修法是改用 `docker compose --progress quiet`，要改被证明执行的
-  命令并重跑证明，留作后续。
+  里引用这个变量，这两条命令解析出的库可能不是身份核对看到的那个。现行手册两处均使用 `docker compose --progress quiet`。Docker 验收从手册读取两段命令，在独立服务验证数据库身份、两次 maintenance JSON、哈希内容和失败退出码。[脚本](../../docker/runbook-compose-test.py)
 - **SQLite 上 freeze 按文本比较来源时间与窗口边界**（PRE_EXISTING，R3E 已接受，见 [plan/03](../plan/03-ai.md) 的 fresh 窗口一段；
   第 20 轮复现，Develata 2026-12-04 D3 签认）：SQLx 把时间写成去掉小数尾零的 RFC 3339 文本，同一秒内 `….12Z` 按文本排在 `….121Z`
   之后，所以与窗口上界或下界同一秒的来源时间可能被本次 freeze 排除。空快照把记录退回 `pending`、退还尝试次数；文章仍在窗口内时
@@ -1029,7 +1028,7 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
   同一篇文章（例如抓取时源暂不可用，之后又出现）在旧库里没有任何抑制记录，可以再次被选中发布。runbook 要求在旧版重新启用发布之前
   逐条处理每一行 "article not in this database"：等待抓取后重跑标记，或在交接中明确接受该风险（runbook 由实现者 B 维护）。分类：
   回滚流程的残留（旧版代码不改，旧版一侧无法关闭）。
-- **同分类两个进程写同一本地路径**（**PRE_EXISTING**）：同一分类的两个进程在同一路径上先后提交时，较早的 claim 者可能在较晚者之后
+- **同分类两个进程写同一本地路径**（历史 PRE_EXISTING，本地候选已通过[最终安装守卫](#精确续跑与持久报告产物)修复）：同一分类的两个进程在同一路径上先后提交时，较早的 claim 者可能在较晚者之后
   才改名，旧报告覆盖新报告（直到下一次该路径的写入）。`superseded` 按提交顺序判定，maintenance 不丢弃最后提交的报告——这一点
   到 R10-1 才成立：e32581d 上 SQLite 的毫秒量化仍会在秒末让两次提交同值、按 id 判定，可能丢弃最后提交者的临时文件；
   两个进程各自的即时改名之间仍没有围栏。v0.10.4 有同样的竞争（直接写文件）；正常调度不会并发同一分类的同一日期。分类：既有问题。
@@ -1196,8 +1195,8 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
 - 新依赖：`jiff`（IANA 时区；内置 tzdb）、`sha1`（git blob id，lockfile 中已有同版本）。
 
 ### 后续行动
-- 评估为"更早日期的中间态记录"增加有界的自动收尾（例如 maintenance 中按 report_date 过期终结），需另行设计与审批。
-- 按记录 ID 定向续跑 force 记录的 CLI 入口（R1-P-S5，见上文已知限制）。
+- 交付前旧快照的自动收尾已另立 [ADR 0014](./0014-stale-snapshots.md)，默认关闭。存储至本地后的记录仍需核对送达证据。
+- 按记录 ID 续跑 force 记录已由独立的 `publish --resume-record` 实现。旧记录缺少证据时拒绝重发。[契约与验收](../plan/04-publish.md#按原记录精确续跑)
 - 旧版遗留的 active force trace 修复（R1-P-S6 前半，后续）：B10 之前的版本在空库首次 `--force` 时会把 `force-…` render 行
   建成 `active`，0008 之后普通发布仍会选中它。识别并恢复明确的 `default` 规则需要迁移或启动期修复，另行设计。人工修复
   （同一事务内）：`UPDATE rule_versions SET status = 'superseded' WHERE kind = 'render' AND status = 'active' AND version_tag
@@ -1229,3 +1228,11 @@ maintenance；把链接改回暂存目录会隐藏只存在于当前目标里的
   [plan/05 迁移表](../plan/05-storage.md)
 - 验收：[acceptance-cases/pipelines/04-publish-local-and-github.md](../acceptance-cases/pipelines/04-publish-local-and-github.md)
 - 相关 ADR：[0002](./0002-stage-driven-lease-claim.md)、[0003](./0003-publish-snapshot-immutable.md)、[0005](./0005-storage-pool-dual-dialect.md)
+
+### 精确续跑与持久报告产物
+
+2026-12-12 维护者确认，按 ID 恢复须保留原报告字节，旧记录证据不足时明确拒绝重发。独立的 `publish --resume-record` 使用指定 ID、原冻结快照、原发布目标和既有阶段预算；`--from-record` 保持按分类和日期重新调用的兼容语义。
+
+SQLite 与 PostgreSQL 共用同一记录级产物模型。运行时在创建记录时固定渲染输入和目标，文章集合在 freeze 成功时确定，首次成功 render 把产物和阶段推进作为一次事务提交。这样每份日报多存一份正文，后续落盘、推送、恢复可以按 ID 读取并验摘要。只存摘要无法在文件缺失时交付字节；事后按当前配置重建会把标题和模板变化写进旧报告。读回远端不确定结果继续复用现有的按固定提交取证和带行版本的确认事务。[当前契约与限制](../plan/04-publish.md#按原记录精确续跑)
+
+同一登记路径的最终改名和提交顺序核验共用数据库锁，普通发布、精确续跑与维护均经过该边界。渲染与临时文件写入在锁外，安装、目录同步及改名标记确认在锁内。取消调用方时，在途安装任务持锁直到得到文件结果。SQLite 的其他写者可能受慢盘影响，PostgreSQL 按路径串行。已有大小写或符号链接别名按登记拼写判定。

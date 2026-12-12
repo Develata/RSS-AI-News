@@ -80,17 +80,28 @@ fn gauge_set(&self, name: &'static str, labels: &[(&str, &str)], value: f64);
 
 | 实现 | 用途 |
 |---|---|
-| `NullMetrics` | 默认；零开销 no-op，禁用 metrics 时使用 |
+| `NullMetrics` | 需要 recorder 的调用方可使用空实现；CLI 未启用监控时直接跳过记录 |
 | `InMemoryMetrics` | 测试用；`Mutex<HashMap>` 累计，可断言 `counter_total` / `histogram_samples` / `gauge_value` |
 | `PrometheusMetrics` | 生产用；底层 `prometheus` crate，按 `name + sorted(labels)` 聚合 |
 
-启用条件：`[observability].enable_metrics = true` ⇒ 注入 `PrometheusMetrics` 并 spawn
-`serve_metrics`（[`crates/observability/src/prometheus.rs`](../../crates/observability/src/prometheus.rs)）
-监听 `[observability].metrics_bind`，暴露 `GET /metrics`。
+通过 `--metrics-bind <地址>` 启用当前命令的 Prometheus 端点。使用 `127.0.0.1:0` 时，从日志的 `addr` 读取实际端口。CLI 在读取 TOML 前决定是否监听，只配置 `enable_metrics` 和 `metrics_bind` 时监听仍关闭。地址无效或端口被占用时，CLI 给出诊断并继续执行业务命令。[CLI 启动](../../crates/cli/src/lib.rs) · [端点实现](../../crates/observability/src/prometheus/endpoint.rs)
 
-label key 强制 `&'static str`，防止运行时拼接动态 label 名导致 cardinality 爆炸。
-value 是 `&str`，允许动态（如 category key）；高 cardinality 字段（entry_id / article_id）
-**不应**作 label，应进 `run_events`。
+`ingest` 和 `run` 的抓取、抽取使用同一个进程内 recorder。业务阶段直接记录本次运行确认的增量；抓取阶段按选中的分类注册零值，抽取阶段实际启动后才有抽取序列。各次 CLI 调用独立，命令结束后监听关闭。
+
+| 指标 | 标签 | 加一或累加的时机 |
+|---|---|---|
+| `rss_feed_fetch_total` | `category`、`status` | 一个可归属来源返回结果，区分 `succeeded`、`not_modified`、`failed`。来源预处理失败计入 failed；未带来源结果的任务 panic 单列于命令摘要。 |
+| `rss_entry_discovered_total` | `category` | 来源返回时累加处理过的条目，重复条目也计数。 |
+| `rss_entry_inserted_total` | `category` | 来源返回时累加存储已确认新插入的条目。 |
+| `rss_entry_out_of_window_total` | `category` | 来源返回时累加发现窗口跳过的条目。计入发现数，分别从 JSON 回执、日志和存储验证。 |
+| `rss_entry_dedup_total` | `category`、`layer` | 同一来源结果中 UID 或链接去重的计数，分别使用 `uid` 和 `link`。 |
+| `rss_extract_claimed_total` | 无 | 每次领取成功时累加本批实际行数。 |
+| `rss_extract_entries_total` | `outcome` | 每个已领取任务结束后记录一个结果。取值为 `persisted`、`fallback_persisted`、`dedup_skipped`、`retryable_failed`、`permanent_failed`、`lease_lost`、`release_failed`、`panicked`。最后一项也包含任务取消。 |
+| `rss_ai_call_total` / `rss_ai_call_duration_seconds` | `model`，计数另含 `status` | 每次模型调用返回后记录一次和对应耗时。状态 `ok` / `error` 来自 AI client 的返回值。主模型与 fallback 独立计数；解析模型正文和写库有各自的结果。 |
+| `rss_publish_total` | `category`、`status` | 每个有阶段回执的分类完成时计一次。任一阶段失败为 `failed`，否则有跳过为 `skipped`，其余为 `ok`。可核对 `publish`、`publish-all` 和 `run` 的分类回执。重复执行已完成的记录也会产生新的命令回执。 |
+| `rss_lease_reclaimed_total` / `rss_retry_budget_swept_total` | `table` | 维护操作成功时累计数据库确认的回收或耗尽行数，成功且无工作时登记零值。适用于抽取、AI、发布和重建索引的维护入口；重建索引只回收租约。 |
+
+同一来源可能已经成功插入部分条目，随后写回来源状态失败。此时 `status="failed"` 增加一次，已确认插入的条目仍计入 `rss_entry_inserted_total`。模型标签来自实际任务的模型名，分类来自配置，表名和状态枚举固定。用户在作业运行中可对照领取数与完成数，命令结束后以最终回执和数据库为准。跨轮积压与冷却总量须按相同来源范围查询。
 
 ## 5. run_events 事件流
 
@@ -137,6 +148,8 @@ AI/GitHub provider 的错误正文在能力边界先限制到 8 KiB；AI 的 `di
 
 上限约束最终序列化JSON。预算扣除envelope字段，并为preview再次JSON转义预留最多两倍字节；
 不能只截取原字符串3500字节，否则引号/反斜杠会使最终结果超过4096字节。
+
+runtime 在序列化时累计脱敏后的精确字节数，同时只保留开头 4096 字节供落库。对于 `entry_dedup_skipped`，UID 与链接两组命中交错到达，每组按 feed 内顺序保留一个有界前缀。完成来源或遇到入库错误时拼成历史字段顺序，再使用同一套预览规则。小事件保留完整数组，大事件保留相同的 `original_len` 和 UTF-8 预览。它们与来源回执中的实际入库数分别记账。[验收 J-38](../operations/user-journeys.md)
 
 ### 5.3 持久化失败的语义
 
@@ -214,7 +227,7 @@ check，汇总成 `CheckReport`，按 outcome 染色输出。
 | `Failed backlog` | 终态失败计数（feed/ai/publish 三表），Info |
 | `Stuck reindex jobs` | reindex_jobs 卡在 running（租约过期，且会因 partial-unique index 静默挡住该 target 后续 reindex）或 pending（滞留超 `[doctor].stuck_reindex_pending_secs`） |
 | `Silent feed sources` | active source 距上次成功超 `[doctor].silent_source_max_age_secs`，或 `consecutive_failures` 达 `[doctor].silent_source_max_consecutive_failures` |
-| `Pending backlog` | `pending_fetch` 抓取队列 / `pending` AI 队列深度超 `[doctor].pending_backlog_warn_threshold`（区别于 `Failed backlog` 数终态、deep I9 数预算耗尽——本检查数健康但堆积的待处理量） |
+| `Pending backlog` | `pending_fetch` 抓取队列 / `pending` AI 队列深度超 `[doctor].pending_backlog_warn_threshold`（区别于 `Failed backlog` 数终态、deep I9 数预算耗尽——本检查按状态计数，包含等待输入复核的 AI 行，I9.ai 排除这些行） |
 
 最后三个是 W19「3am 可观测」检查：阈值由 `[doctor]` 段驱动（缺省见
 [06-config](./06-config.md) / `DoctorConfig::default`），命中 → `Warn`（exit 0，
@@ -241,14 +254,7 @@ OpenAI/GitHub 检查保留 `SecretString`，仅在空值检查和 HTTP bearer �
 
 ## 7. 故障注入与回归
 
-`InMemoryMetrics` + 自定义 `MockHealthCheck` 是测试侧 doctor 行为的标准组合。
-metric 与 event 的发射在大部分 flow 测试中作为 assertion 出现：
-
-```rust
-let metrics = Arc::new(InMemoryMetrics::default());
-// run flow ...
-assert_eq!(metrics.counter_total("ai_request_total", &[("category", "ai")]), 3);
-```
+`InMemoryMetrics` 直接核对 Flow 的累计结果；环回 HTTP 的真实 CLI 验收在命令仍运行时抓取指标，再与结束时的 JSON 回执核对。[用户旅程矩阵](../operations/user-journeys.md)
 
 测试覆盖见各 crate 的 `tests/` 目录与 `crates/runtime/tests/`。
 

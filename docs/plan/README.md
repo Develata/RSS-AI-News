@@ -26,6 +26,7 @@
 | 15 | [retry-exhaustion-and-reclaim.md](./15-retry-exhaustion-and-reclaim.md) | 重试预算耗尽转终态 + lease 回收接线 |
 | 16 | [config-versioning.md](./16-config-versioning.md) | config 版本闭环：active config 跟随真实 sha |
 | 17 | [extract-fetch-fallback.md](./17-extract-fetch-fallback.md) | 抓取期永久失败的摘要兜底（付费墙/反爬源） |
+| 18 | [typed-decision.md](./18-typed-decision.md) | 分类问题、回答校验与独立的 `decision-run` 影子运行 |
 
 ## 与其它目录的关系
 

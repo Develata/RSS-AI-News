@@ -231,8 +231,7 @@ PostgreSQL 走"实补"路线（与 SQLite 字段对齐），**不收缩**。
 | `/app/logs` | tracing 日轮转目标 | rw |
 | `/app/crontab` | supercronic crontab（scheduler only） | `:ro` |
 
-metrics 端口（`[observability].metrics_bind`）默认 `127.0.0.1:9090`，
-容器内暴露请改为 `0.0.0.0:9090` 并 publish。
+CLI 默认关闭指标监听。容器内运行 `--metrics-bind 0.0.0.0:9090 ingest` 时，可将端口映射到宿主机的 `127.0.0.1:9090`。在该次命令运行期间抓取指标。[Compose 示例](../operations/docker-and-scheduler.md#端口)
 
 ## 10. 当前实现入口
 

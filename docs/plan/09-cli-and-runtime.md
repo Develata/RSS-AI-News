@@ -15,6 +15,11 @@ rss-ai-news [全局 flag] <subcommand> [子命令 flag]
 ├── ingest          主链路：拉取 feed → 去重 → 抓正文 → 存库
 ├── ai-run          领取待 AI 处理的文章，调用 LLM，写回结果
 ├── publish         选稿 → 冻结快照 → 渲染 → 本地落盘 → 远端推送
+├── publish-all     多分类发布与远端批量提交
+├── publish-audit   核对、确认结果未知的写入
+├── publish-maintenance  回收并报告待改名记录
+├── decision-run    单独运行 typed-decision 影子判断
+├── database-identity  只读确认实际打开的数据库身份
 ├── doctor          健康检查（config / db / AI / GitHub / RSSHub / tz）
 ├── replay          从 raw_artifact 重放解析（feed / html / ai）
 ├── backfill        对历史数据重跑（extract / ai）
@@ -138,6 +143,22 @@ ingest 存活任务数不超过 `http.concurrent_feeds`；extract/AI 使用滚�
 `ingest/ai-run --batch-size`、`run --ingest-batch-size/--ai-batch-size` 只接受 `1..=10000`；
 程序直接调用 flow 时仍由调用方选择批大小，AI 原有 lease budget 校验继续生效。
 源配置通过引用迭代；运行总内存仍受 body 上限、批大小、并发和配置规模影响。
+
+### 提取工作量回执
+
+`ingest` 在 JSON 的 `summary.extract_work` 输出本轮正文提取工作量，`run` 在 `summary.ingest.extract_work` 复用相同内容。两条命令的 pretty 输出也显示实际领取量、批数和重试冷却数。
+
+| 状态或字段 | 解释 |
+|---|---|
+| `status=skipped_by_request` | 使用了 `ingest --skip-fetch`，本轮只抓取 feed。 |
+| `status=lease_too_short` | 一波请求的时间预算超过租约，保留摘要和现有错误 `extract_lease_too_short`，退出 1。 |
+| `status=ran` | 提取阶段已运行。即使没有可领条目，仍输出下面的计数。 |
+| `batch_size`、`max_batches` | 租约预算调整后的每批领取上限、配置与 CLI 覆盖后的批数预算。批数预算 0 表示不限。 |
+| `claimed`、`batches_executed` | 本轮领到的条目数与处理的非空批数；条目处于冷却期时，两者可以同时为 0。 |
+| `max_batches_reached` | 为 true 表示流程在下一次领取前因批数上限停止，剩余可领取量未知。恰好处理完最后一条也会为 true。 |
+| `retries_deferred`、`dedup_skipped`、`permanent_failed` | 本轮成功回队等待冷却的次数、命中正文去重的次数和进入永久失败的次数。 |
+
+这些计数来自提取流程实际领取与释放的结果。调度频率、其他 worker 和冷却截止都会影响下次可领取量。原有 `fetch_failed` 仍合计可重试和永久失败，`extract_claim_error` 等字段继续报告领取或存储故障。
 
 ## 5. exit code 速查
 

@@ -99,7 +99,7 @@ ReindexJob 无 retry 预算：claim 不过滤 attempt_count，失败经 `mark_fa
 `DedupSkipped` 与 `FallbackPersisted` 是"已达成阶段目标但不属于成功正路"的状态：
 - **不参与 lease**：claim SQL 的 `WHERE state IN (...)` 白名单不包含软终态
 - **状态不可回退**：禁止从软终态转回非终态
-- **`backfill --target extract`** 只作用于 `Failed`，软终态行**不**改写
+- **`backfill --target extract`** 默认只作用于 `Failed`，显式加 `--include-legacy-discovered` 可同事务恢复满足守卫的旧 `Discovered`。软终态行保留。
 
 ### 3.3 关键 transition
 
@@ -126,7 +126,7 @@ ReindexJob 无 retry 预算：claim 不过滤 attempt_count，失败经 `mark_fa
 | AiPending | `ai_pending` | 否 | 已创建 AiResult pending 行 |
 | AiDone | `ai_done` | 否 | 至少 1 行 AiResult succeeded，但未达发布门槛 |
 | ReadyForPublish | `ready_for_publish` | 否 | 符合发布门槛（有分数的保留结果达门槛，DR-R8-3） |
-| PublishSkipped | `publish_skipped` | 软终态 | AI 判定过滤或不符发布条件 |
+| PublishSkipped | `publish_skipped` | 软终态 | AI 判定过滤、不符发布条件，或 `screening_outcomes` 的 enforce + skip。I10 核对依据。 |
 | Published | `published` | 成功终态 | 被 PublishItem 引用且 PublishRecord 成功 |
 | Retired | `retired` | 终态 | 软删除（首版预留，未启用） |
 
@@ -142,6 +142,7 @@ ReindexJob 无 retry 预算：claim 不过滤 attempt_count，失败经 `mark_fa
 - **AI 关闭直通模式**（`config.ai.enabled = false` + `config.publish.include_unscored = true`）
   时，`publish::freeze` 在选稿事务内直接把 `Persisted → ReadyForPublish` 升格，不经过 AI 路径。
   详见 [./03-ai.md](./03-ai.md) §AI-off 直通 与 [./06-config.md](./06-config.md) ai/publish 真值表。
+- 首次 Jev 强制拦截把 `persisted` 与筛选结论在同一事务推进至 `publish_skipped`，不生成 AI 行。显式 `--rescreened-only` 仅当原强制拦截和无 AI 行仍成立时随固定输入任务转到 `ai_pending`。[筛稿契约](./18-typed-decision.md#9-正式筛稿)
 - **历史 `publish_skipped` 的一次性修复**（DR-S6b，`backfill --target ai --repair-publish-skipped`）：只改 `articles`，
   不改任何 `article_ai_results` 行。它不引入新状态来源，只按已提交的 AI 结果重新推导（§5.2 的联合规则），在单个事务内
   `PublishSkipped → ReadyForPublish / AiDone`。详见 [./03-ai.md](./03-ai.md) §8.1。
@@ -167,6 +168,8 @@ ReindexJob 无 retry 预算：claim 不过滤 attempt_count，失败经 `mark_fa
 | Succeeded | `succeeded` | 成功终态 | LLM 调用成功 + JSON 解析成功 |
 | PermanentFailed | `permanent_failed` | 失败终态 | 重试耗尽或永久错误 |
 | Filtered | `filtered` | 软终态 | AI 明确判定 `keep_decision=0` |
+
+回填输入无法验证时，Running 退回 Pending，清空租约并退回这次尝试。`input_block_reason` 非空的 Pending 暂停领取和预算终结。启动复核通过后才恢复领取资格。原有结果和任务 ID 保留。详见[回填](./10-replay-and-backfill.md)。
 
 ### 5.2 多版本并存
 

@@ -59,6 +59,8 @@
 | [0010](./0010-typed-decision-capability.md) | typed-decision 能力（Jev / Laya），Phase A | accepted |
 | [0011](./0011-decision-run-shadow-runner.md) | decision-run 影子运行，Phase B | accepted |
 | [0012](./0012-per-stage-publish-budget-and-snapshot-ownership.md) | 发布按阶段计重试预算 + 文章的快照归属（含多报告重试幂等、按目标时区取默认报告日期） | accepted |
+| [0013](./0013-jev-first-llm-gate.md) | 可选 Jev 正式筛稿与受控放行 | accepted |
+| [0014](./0014-stale-snapshots.md) | 限定发布前快照的过期终结 | accepted |
 
 ## 与其它目录的关系
 

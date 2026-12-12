@@ -148,7 +148,7 @@
       :downstream (ingest-deps feed-crate repo-feed-source repo-feed-entry artifact-writer
                    run-event-emitter)
       :state active
-      :notes "run() 按 source 滚动执行；仅持有 IngestDeps；增量计数和最多 32 个失败样例。")
+      :notes "run() 按来源滚动执行。ingest/window.rs 决定入库时间窗与条件请求可否复用；配置同步与 reindex 共用存储谓词，累计计数并保留最多 32 个失败样例。")
 
 (node :id flow-extract
       :label "ExtractFlow"
@@ -160,7 +160,7 @@
       :downstream (extract-deps extractor-crate repo-feed-entry repo-article artifact-writer
                    run-event-emitter)
       :state active
-      :notes "run() 批次领取、滚动 JoinSet 限制存活任务数，失败时懒读取摘要；仅保存计数与最多 32 个失败样例。")
+      :notes "run() 的领取与补位归私有 extract/scheduler.rs；整个 run 的 JoinSet 限制存活任务数，并在新批租约余量足够时跨批补位。失败时懒读取摘要；仅保存计数与最多 32 个失败样例。")
 
 (node :id flow-ai-run
       :label "AiRunFlow"
@@ -172,7 +172,18 @@
       :downstream (ai-deps ai-crate repo-article repo-article-ai-result artifact-writer
                    run-event-emitter)
       :state active
-      :notes "mod 滚动 JoinSet 编排 + dto / process / release；Arc<AiRunOptions> 与 Arc<str> 共享不可变配置，最多 32 个失败样例。")
+      :notes "mod 滚动 JoinSet 编排 + dto / process / release。首次筛稿见 flow-screening。pinned.rs 负责回填定义、冻结和复核，存储使用 repo/ai_input.rs。失败与阻断各保留最多 32 个样例。")
+
+(node :id flow-screening
+      :label "ScreeningPlan"
+      :layer flow-coord
+      :crate runtime
+      :path "crates/runtime/src/flows/screening.rs"
+      :kind struct
+      :upstream (cli-commands)
+      :downstream (decision-crate repo-article-ai-result)
+      :state active
+      :notes "按来源读取判断并定向补判。decision/src/screening.rs 校验和评分，storage/src/repo/screening.rs 原子确认配额与筛稿。")
 
 (node :id flow-decision-run
       :label "DecisionRunFlow"
@@ -199,7 +210,9 @@
       :state active
       :notes "5 阶段：init(mod) / freeze / render / store_local / publish_remote(remote)，
               按阶段拆 freeze.rs / render.rs / store_local.rs / remote.rs + dto.rs。
-              远端报告仅加载一次冻结 items，同时派生 article IDs，不重复读取完整快照。
+              持有成品的记录直接读正文并单独查询 article IDs；旧记录沿用冻结 items 的渲染。
+              install.rs：同一路径的最终改名、提交顺序与标记确认。
+              artifact.rs：记录级渲染输入与报告产物；resume.rs：按原记录续跑及只读核对远端写入；
               paths.rs：publish-all 写入前按真实日期查跨分类路径碰撞；
               rule_versions.rs：publish / publish-all 共用的 render + selection_policy 规则版本登记
               （CLI 不直写 rule_versions；rebuild-report 只读不 seed）；
@@ -291,12 +304,12 @@
       :label "RunEventEmitter"
       :layer cross-cutting
       :crate runtime
-      :path "crates/runtime/src/events.rs:20"
+      :path "crates/runtime/src/events.rs:22"
       :kind struct
       :upstream (flow-ingest flow-extract flow-ai-run flow-publish flow-backfill flow-reindex)
       :downstream (repo-run-event redact-event-context)
       :state active
-      :notes "emit() 脱敏 message 与 context；message ≤16 KiB，context 最终序列化 JSON ≤4096 bytes；
+      :notes "emit() 脱敏 message 与 context；events/context.rs 在序列化时保留有界前缀与准确长度，events/ingest_dedup.rs 聚合一个来源的两类去重证据。message ≤16 KiB，context 最终序列化 JSON ≤4096 bytes；
               insert 失败仅 tracing::error!，不向上抛错（'禁止静默吞错' 的唯一豁免点）。")
 
 ;; ====================================================================
@@ -386,7 +399,8 @@
       :crate storage
       :path "crates/storage/src/repo/feed_entry.rs"
       :kind trait
-      :state active)
+      :state active
+      :notes "FeedEntryWriter 只暴露顺序写入。双后端连接复用、唯一约束识别与单条提交由 crates/storage/src/repo/feed_entry_insert.rs 持有。")
 
 (node :id repo-article
       :label "ArticleRepository"
@@ -403,7 +417,7 @@
       :path "crates/storage/src/repo/article_ai_result.rs"
       :kind trait
       :state active
-      :notes "含 repair_publish_skipped（RepairPublishSkippedRequest / Outcome，DR-S6b）。")
+      :notes "repair_publish_skipped 按文章核对来源并统计返回值。SQLite 回填时间窗由 repo/backfill_window.rs 统一，提取回填和修复各在一个事务内完成，AI 入队按篇提交。迁移 0014 的定义、输入与尝试记录由 repo/ai_input.rs 和任务仓储共同维护。")
 
 (node :id repo-publish-record
       :label "PublishRecordRepository"
@@ -540,7 +554,7 @@
       :path "crates/observability/src/metrics.rs"
       :kind trait
       :state active
-      :notes "NullMetrics / InMemoryMetrics / PrometheusMetrics 三实现；HTTP exporter 最多 32 个 handlers、5 秒截止时间、4 KiB 请求头。")
+      :notes "IngestFlow 与 ExtractFlow 在所属结果边界向可选 recorder 记增量。Prometheus registry 和 HTTP 服务由该次命令的 MetricsEndpoint 持有（crates/observability/src/prometheus/endpoint.rs）。")
 
 (node :id health-check
       :label "HealthCheck trait + CheckReport"

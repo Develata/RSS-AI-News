@@ -68,6 +68,10 @@ CI 同步校验，本地跳过 = 远端必炸。
 每个 acceptance-case 在 [acceptance-cases/](./acceptance-cases/) 里都标注了引用的测试名，
 改前先看。
 
+用户操作优先做成脚本化验收。即使单测已覆盖某条规则，只要从真实 CLI、数据库或产物再检查一次能拦住另一种回归，就保留这层检查。多花一些机器执行时间是可接受的；仅凭节约 agent token 或缩短单次运行时间，不构成删减覆盖的理由。
+
+断言写到用户能观察的位置。例如，重复发布后同时核对 CLI 回执、日报文件和数据库记录；参数错误时核对退出码、错误提示和是否发生写入。脚本自行判定通过或失败，agent 可根据失败的旅程编号和诊断定位问题。详见[用户旅程](./operations/user-journeys.md)与[回执校验](./operations/acceptance-matrix.md#ci-与-release)。
+
 ## 子代理使用
 
 **默认不 spawn**。本项目可直接用 codegraph + Read + Grep 完成绝大多数探索。

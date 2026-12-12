@@ -50,7 +50,8 @@
 ## 关键子命令 flag
 
 ### `ingest`
-- `--skip-fetch`：跳过 HTTP，仅做去重 / 入库（调试）
+- `--skip-fetch` 仍发起 feed HTTP 请求并处理入库，跳过文章正文请求与抽取。
+- `entries_discovered` 表示已检查的条目数，`entries_out_of_window` 表示因来源稿龄跳过的条目数，`entries_inserted` 表示确认新入库的行数。`run` 的 JSON 在 `summary.ingest` 下提供同样的字段。放宽发现窗口后，可先用 `ingest --skip-fetch` 核对补抓，再运行正文抽取。[发现窗口与条件请求](../plan/01-feed.md#43-published_at-时间窗口过滤)
 - `--batch-size <N>`（默认 `50`）
 - `--max-batches <N>`：覆盖 `runtime.max_batches_per_run`；`0` = 不限
 
@@ -59,7 +60,8 @@
   `summary.category_failures`，其他分类照常执行，退出码取最严重者（凭证缺失 → 78）
 - `--batch-size <N>`（默认 `20`）
 - `--max-batches <N>`：批数上限**按分类分别计**（3 个分类 × `--max-batches 1` 最多 3 批）
-- `--model <ID>`：覆盖 `[ai].model`
+- `--model <ID>` 可覆盖新普通任务的模型，已入队的实验保留原始模型链。
+- `summary.process_input_blocked` 为本次暂停数。仅有此类失败时退出 1，`errors[].kind` 为 `ai_input_blocked`，其它可执行任务仍会继续。每分类最多列出 32 条样例。详见[恢复与只读查询](./troubleshooting.md#ai_input_blocked)。
 
 ### `decision-run`
 - 需要 `[decision] enabled = true`；段缺失、关闭、凭据缺失、问题不合法、lease 下界或首轮预算不满足时，
@@ -70,6 +72,9 @@
 - 不支持 `--dry-run`；退出码：配置 / 凭据类中止 78，其它运行级中止 1，仅单篇失败或限流 0
 
 ### `publish` / `publish-all`
+
+`rss-ai-news -o json publish --resume-record 42` 只续跑第 42 条发布记录。已成功时返回原回执；原字节或目标无法验证时退出 1 并说明原因。远端结果不明时只读核对，提示中给出的 `publish-audit` 可用于进一步调查。该参数仅属于 `publish`，与日期、分类、时区、`--local-only`、`--force`、`--from-record` 冲突。[各阶段行为](../plan/04-publish.md#按原记录精确续跑)
+
 - `--date <YYYY-MM-DD>`：指定 report 日期；省略时取本次运行时刻在有效目标时区（`--timezone`，否则 `[publish].target_timezone`）下的当天日期，而非 UTC 日期（例：`Asia/Shanghai` 下 2026-11-21 00:30 运行 → `2026-11-21`）
 - `--local-only`：跳过远端 publish
 - `--force`：强制重做（即使已有 publish_record）
@@ -191,7 +196,10 @@ migration 0011 从 v0.10.4 遗留数据隔离的记录（"legacy"，没有记录
 
 ### `backfill`
 - `--target <extract\|ai>`：必填
-- `--date-from <YYYY-MM-DD>` / `--date-to <YYYY-MM-DD>`（UTC 日历日，两端都含）
+- `--date-from <YYYY-MM-DD>` / `--date-to <YYYY-MM-DD>`（UTC 日历日，两端都含）。提取看条目创建时刻，AI 入队和修复看文章创建时刻，带数字时区的值先换算到 UTC。
+- 提取回填的两次重置共用事务。AI 入队按篇提交，失败时保留已入队前缀。恢复时显式复用原标签、分类、模型、模板、备用链、请求参数和服务地址。定义不匹配退出 1，原任务不被覆盖。
+- AI 回填需有有效的分类服务地址或 `OPENAI_BASE_URL`，无需密钥。显式 `--model` 优先于分类模型和全局默认。空白标签和保留标签 `default` 在开库前拒绝。省略标签会按 Unix 秒生成，重启后可能产生新版本。
+- `model_id` 是首选模型，成功请求的模型名查 `article_ai_results.effective_model_id`。首次入队保存模板、标题、截断正文、模型链和请求参数，重试沿用。选稿门槛和凭据取执行时的分类配置。使用新标签才能按新内容重新分析同一篇文章。[版本和留存](../plan/10-replay-and-backfill.md#52---target-ai)
 - `--batch-size <N>`（默认 `50`）
 - 仅 `--target ai`：`--prompt-version-tag` / `--prompt-version-description` / `--model`
 - `--target ai` 只给全局 `--category` 所选分类的文章入队（只配置一个分类时可省略；多分类必须给出）；
@@ -326,3 +334,9 @@ migration 0011 从 v0.10.4 遗留数据隔离的记录（"legacy"，没有记录
 - 错误模型：[../plan/11-error-and-recovery.md](../plan/11-error-and-recovery.md)
 - 子命令验收：[../acceptance-cases/commands/](../acceptance-cases/commands/)
 - args 实现：[`crates/cli/src/args.rs`](../../crates/cli/src/args.rs)
+
+## 可选的筛稿与快照收尾
+
+- `ai-run` 由[分类规则](../plan/18-typed-decision.md#9-正式筛稿)决定是否筛稿。真实拦截计入 `task_gen_screened_out`。`decision-run` 可以独立预取。
+- `backfill --target ai --rescreened-only` 只放行仍符合条件的已拦稿件。普通回填的首次拦截计入 `screened_out`。[回填与放行](../plan/10-replay-and-backfill.md#筛稿后的回填)
+- `publish-maintenance` 可按[显式闲置期](../plan/04-publish.md#旧快照自动终结)终结交付前旧记录。有变化时显示 `retired_snapshot_ids`。需要保留的旧报告应优先精确续跑。

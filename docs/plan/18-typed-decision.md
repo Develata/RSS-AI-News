@@ -9,11 +9,11 @@
 
 - 全部实现在 [`crates/decision`](../../crates/decision/)（能力层，只依赖 domain 已有的 `SecretString` /
   `ClassifiedError`，不修改 domain）。
-- 其它 crate 只有两处入口：
+- Phase A 有两处入口，§8 和 §9 另接入预取、生成与历史回填。
   - config：`LoadedConfig.decision`（[`crates/config/src/decision.rs`](../../crates/config/src/decision.rs)）原样透传
     `[decision]` 与 `[category.decision]` 为 `toml::Value`；
   - cli：validate-config 调用 `rss_ai_news_decision::validate_sections`。
-- 整体移除：
+- 整体移除前先按 [ADR 0013](../adr/0013-jev-first-llm-gate.md) 处理已有筛选记录。早期能力层移除步骤如下。
   1. 删 `crates/decision`、workspace 条目与 `crates/cli/Cargo.toml` 中的依赖；
   2. 删上述透传模块、`LoadedConfig.decision` 及 5 处 `LoadedConfig` 字面量中的该字段；
   3. 删 validate-config 中的 `decision_warnings`；
@@ -229,3 +229,48 @@
 | 存储：窗口（含亚秒与 SQLite 文本格式）、身份隔离、并行领取不相交、三种释放、维护、留档清理、约束 | `crates/storage/tests/decision_result_tests.rs`；PostgreSQL 版 `decision_result_pg_tests.rs`（postgres lane） |
 | flow：成功与事件、预算上限、全局 / 单篇失败、限流、疑似配置、留档策略、首轮公平、策略切换、lease 不足、panic、收尾超时 | `crates/runtime/tests/decision_run_tests.rs` |
 | CLI：配置类错误 78 且不开库、首轮预算、`--dry-run` 拒绝、对 mock laya-server 的端到端 | `crates/cli/tests/decision_run_cmd_tests.rs` |
+
+## 9 正式筛稿
+
+[ADR 0013](../adr/0013-jev-first-llm-gate.md) 增加可选消费者。§1–8 描述独立判断阶段。未配置筛选时不解析 Jev 设置、不请求 Jev、不写筛选记录。启用时要有 `[decision]` 的 `enabled = true`、`provider = "jev"`，分类有 `q_keep`（noul）和 `q_importance`（五档 score）。其余题也要通过原问题集校验。
+
+在分类 TOML 中配置，替换实际的 `sources[].key`。来源必须存在且在路由间唯一。先跑 `validate-config`。下例只观察。
+
+```toml
+[category.screening]
+workflow = "jev_routed"
+mode = "observe"
+on_unsure = "block"
+jev_budget_seconds = 60
+jev_max_requests = 20
+
+[[category.screening.routes]]
+name = "releases"
+sources = ["github-releases"]
+action = "gate"
+max_keep_probability = 0.3
+max_upper_mass = 0.5
+
+[[category.screening.routes]]
+name = "papers"
+sources = ["arxiv"]
+action = "top_k"
+k = 20
+period_hours = 24
+```
+
+| 设置 | 行为 |
+|---|---|
+| `workflow` | 省略或 `llm` 关闭。`jev_gate` 支持直接放行与门限，`jev_routed` 另支持配额。无路由来源与 `llm` 路由直接放行。 |
+| `mode` | 默认 `observe` 全部建任务并记录模拟结论。`enforce` 才会真实跳过。可加 `[category.screening.approval]`，填写 64 位十六进制 `policy_version`，可带 `approved_models`。策略不符或无法匹配指定模型时，该判断只观察。 |
+| `gate` | 记收录概率为 p，上两档概率和为 u。p 严格小于门限且 u 不超过上限时跳过。p 至少为 1 减门限或 u 大于上限时放行。其余归为不确定。 |
+| `top_k` | 对本次同侧候选分组，按 p 乘五档期望（0 至 4）降序处理，同分保留候选顺序。分类和路由名共用过去 `period_hours` 内的放行额度，含观察模式的模拟放行。滚动额度跨进程、跨配置保留。批次、时效窗口两侧以及后到的高分稿不抢占已经提交的名额。 |
+| `on_unsure` | 默认 `block`。`dispatch` 放行不确定项，限额路由仍服从额度。缺失、无效答案、低置信、故障、限流和预算用完都会影响结果。强制模式默认策略可能导致该来源整批缺席。 |
+
+仅对 `persisted` 且无 AI 行的文章做首次判定。每分类每次任务生成默认最多一次批量的定向领取，时间预算默认 60 秒、范围 1 至 300。`jev_max_requests = 0` 只使用已有判断。等待模型的 deadline 还受租约约束，剩余时间不足以完成请求及回写时退还。限流或全局性故障结束本轮补判。预算不包括后续 LLM 请求、数据库排队和发布耗时。最后一轮须给正常生成保留充足时间。
+
+只有当前问题集、来源、执行身份及模型回答都匹配时才采用分数。按 `decision-run` 的相同字符上限重建标题和正文并核对 `state_sha256`。缺摘要记 `missing_input`，输入变化记 `input_mismatch`，两者均按不确定策略处理。判断来源及文章版本在写事务中复核，冲突时中止该次写入。配置了批准绑定而策略或模型漂移时，降为观察模式。
+
+`screening_outcomes` 按文章存储证据。观察模式可用 `ai_result_id` 关联实际生成结果。统计时按 `category_key, route_name, rule_fingerprint, mode, reason` 分组，并分别计算 `score` 与 `importance_expected` 的排名。账本只记录首次判定。关停及显式放行见[历史回填](./10-replay-and-backfill.md#筛稿后的回填)。
+
+用[只读查询](../../tools/acceptance/probes/jev-observe.sql)按 UTC 完整日检查观察结果。分别统计未评分、拟跳过中未知、被 LLM 保留、实际交付、预算耗尽、服务故障、失效证据和批准漂移。查询只纳入关联到普通 AI 任务的门限与限额路由。交付以文章与分类关联历史成功报告并去重。报告窗口边界需人工复核。按 [ADR 0013](../adr/0013-jev-first-llm-gate.md) 分组评估真实召回，再决定是否显式启用。合成样本的 token 来自夹具，不能估算供应商账单。

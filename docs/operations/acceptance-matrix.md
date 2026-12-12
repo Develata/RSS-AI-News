@@ -53,7 +53,7 @@ cargo acceptance run --lane release --expected-version 0.11.0
 python3 -B tools/acceptance/full.py "$(mktemp -d)/evidence"
 ```
 
-脚本先清除继承的数据库地址，生成 `plan.json`。随后用[独立 Compose 配置](../../tools/acceptance/fixtures/postgres.compose.yaml)和随机项目名启动 PostgreSQL 16 容器，仅映射至本机环回随机端口。它只用于迁移和深查，PG 存储和 CLI 旅程另用 Testcontainers 创建临时 PG16。脚本，用新凭据运行同一候选的 `cargo acceptance --format json run --profile full`，按确切容器 ID 清理。最后用 `.ci/check_acceptance_receipt.py` 对照计划检查六通道 `receipt.json`。输入范围、运行前后摘要、命令退出码、原始 JSON 摘要见脚本和 `run.json`。当 Docker 不能启动时仍收集其它通道，PG 缺少前提会失败，脚本退出非零。macOS 默认保留 release 构建依赖符号。显式设置 `CARGO_PROFILE_DEV_DEBUG=0` 时同样保留 dev 构建依赖符号，避免本机 SQLx 过程宏加载失败。
+脚本先清除继承的数据库地址，生成 `plan.json`。随后用[独立 Compose 配置](../../tools/acceptance/fixtures/postgres.compose.yaml)和随机项目名启动 PostgreSQL 16 容器，仅映射至本机环回随机端口。它只用于迁移和深查，PG 存储和 CLI 旅程另用 Testcontainers 创建临时 PG16。脚本用新凭据运行同一候选的 `cargo acceptance --format json run --profile full`，按确切容器 ID 清理。最后用 `.ci/check_acceptance_receipt.py` 对照计划检查六通道 `receipt.json`。输入范围、运行前后摘要、命令退出码、原始 JSON 摘要见脚本和 `run.json`。当 Docker 不能启动时仍收集其它通道，PG 缺少前提会失败，脚本退出非零。macOS 默认保留 release 构建依赖符号。显式设置 `CARGO_PROFILE_DEV_DEBUG=0` 时同样保留 dev 构建依赖符号，避免本机 SQLx 过程宏加载失败。
 
 每个通道在 `run.json` 的 `lanes` 下列出计划数、通过数、失败 ID、明确跳过的 ID 和未出现在回执中的 ID。最后一类常见于前提检查失败。重复或计划外步骤会使汇总失败。汇总只负责定位，放行还需全部通道、独立校验、输入一致性和一次性 PG 清理成功。清理失败时记录尚待核对的容器 ID，仍执行回执校验。
 

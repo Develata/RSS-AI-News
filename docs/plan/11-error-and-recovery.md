@@ -244,10 +244,10 @@ lease 模型见 [./05-storage.md](./05-storage.md) §lease。
 ### 7.4 backfill 作为人工恢复入口
 
 如果状态机进入 `failed` 终态，但产品上需要重处理：
-- `backfill --target extract` 重跑提取（限 `feed_entries.state = failed`）
+- `backfill --target extract` 默认重置 `failed`，可选恢复通过守卫的旧 `discovered`。业务队列在同一事务中重置，任一写入失败一起回滚。
 - `backfill --target ai` 重跑 AI（基于新 prompt_version）
 
-软终态（`dedup_skipped` / `fallback_persisted` / `publish_skipped`）**不**接受 backfill 改写。
+提取回填保留 `dedup_skipped` 和 `fallback_persisted`。AI 入队按篇提交，失败后沿用同一版本标签和模型可补齐。仅 `--repair-publish-skipped` 会直接依据已保留的成功结果修复 `publish_skipped`，见 [恢复边界](./10-replay-and-backfill.md)。
 
 ## 8. 观测点接入
 

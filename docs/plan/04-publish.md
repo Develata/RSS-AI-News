@@ -31,16 +31,13 @@ ready_for_publish (articles)
 
 ### 2.1 候选选取
 
-事务内：
+冻结前按分类读取候选。来源时刻取 `COALESCE(feed_entries.published_at, feed_entries.discovered_at)`，
+与 `published_since`、`published_until` 比较，两端都包含。SQLite 按 UTC 秒和可变小数位数比较，左端绑定最短小数、右端绑定九位小数，
+保留历史时区偏移与纳秒精度。PostgreSQL 按 `TIMESTAMPTZ` 的微秒精度比较。
+同一次发布的 settle 用同一来源时刻投影判断未决记录中是否有窗内文章。
 
-```sql
-SELECT * FROM articles
-WHERE category_key = ?
-  AND state = 'ready_for_publish'
-  AND published_at >= ?  -- candidate_window_days
-ORDER BY importance_score DESC NULLS LAST, published_at DESC
-LIMIT max_items_per_report;
-```
+AI 路径每篇取最高分的合格结果，同分取最小结果 id；文章按重要性降序、创建时间降序、文章 id 升序。AI-off 路径按文章创建时间降序、文章 id 升序。
+两者均以 `max_items_per_report` 为上限。SQLite 按胜出结果 id 读取其摘要与标签，PostgreSQL 用 LATERAL 直接返回胜出行。资格、评分和同分规则由两种方言共用。[AI 胜出规则](../../crates/storage/src/repo/select_publish_ai_winner.sql) · [分类、窗口与归属](../../crates/storage/src/repo/select_publish_ai_window.sql) · [AI-off 选稿](../../crates/storage/src/repo/select_publish_direct.sql)
 
 AI 关闭模式（`ai.enabled=false` + `include_unscored=true`）下还包含 `state='persisted'` 行，
 同事务升格到 `ready_for_publish`。
@@ -48,7 +45,7 @@ AI 关闭模式（`ai.enabled=false` + `include_unscored=true`）下还包含 `s
 **快照归属（2026-11-21，[ADR 0012](../adr/0012-per-stage-publish-budget-and-snapshot-ownership.md)）**：
 一篇文章同一时刻至多属于一份**活动快照**——即 `publish_items` 中出现该文章、且所属记录 `state <> 'failed'`，或是
 **failed-unknown**（`failed` 且 `last_error_kind = remote_write_unverified`：报告是否已在远端未知，R6 / R7 L4）的记录
-（`published_*` 记录的文章已是 `published`，自然不再入选）。三条选稿 SQL（AI 路径；AI-off 的 SQLite / PG 两版）都排除已被
+（`published_*` 记录的文章已是 `published`，自然不再入选）。两条选稿路径在两种数据库上都排除已被
 活动快照持有的文章；记录转普通 `failed`（远端写入已排除，或从未开始）即释放其文章，下一份报告可重新选入；failed-unknown 继续持有，
 直到 settle 找到其报告或运维以 `publish-audit` 判定（ADR 0012 §3，R8 D1）。
 AI-off 下，未被持有的 `ready_for_publish` 遗留文章（先前快照失败后留下）照常入选、保持原状态冻结，
@@ -116,6 +113,23 @@ render_version / 新记录，且**不会**成为 active——新库上首次 for
 `default` 为 active）。若 `default` 行已 `superseded` 且没有 active 行，引导在建任何记录之前报错（`RuntimeError::Config`），
 不再按 tag 回读并盖上一个已 superseded 的版本（R1-P-S6；否则按日期 rebuild-report 随后会失败）。
 
+### 按原记录精确续跑
+
+`publish --resume-record <ID>` 读取指定记录的状态、发布目标和快照。适用于普通及 force 记录。原记录的阶段预算、租约和文章归属继续生效。数据库须已完成当前版本的迁移；运行时沿用部署的配置目录和本地输出根。
+
+| 执行前的记录 | 处理与用户回执 |
+|---|---|
+| `pending` | 还没有冻结选稿，拒绝精确续跑。若要按日期重新选稿，可用现有发布入口。 |
+| `snapshot_frozen` | 用创建记录时固定的显示名、标题、有效模板和目标渲染。首次成功渲染生成正文、相对路径和 SHA-256，并与状态推进一起提交。 |
+| `rendered` / `stored_local` | 使用已登记产物继续剩余阶段。字节、路径或目标无法核验时给出拒绝原因。相同登记路径已有后创建的记录占用时，精确写入返回占用记录 ID。 |
+| 上次远端写入可能已经落地 | 通过现有 audit 的固定提交及路径历史读取普通文件条目。只有原目标、路径和唯一获准发送的 blob 有对应证据才补记回执。仍有歧义时返回失败，提示 `publish-audit`，保留快照归属。 |
+| 已发布 | 返回该 ID 的历史回执，包括原路径或 commit 和快照条目数。若本地改名仍挂起，指向 `publish-maintenance`。 |
+| 旧记录或终态失败 | 有已完成回执可读，有唯一远端发送证据可核对。继续渲染或写入需要该记录自己的原始输入或产物。缺证据时失败并给出原因。 |
+
+`--resume-record` 与 `--category`、`--timezone`、`--date`、`--local-only`、`--force`、`--from-record` 互斥。成功回执中的 `publish_record_id` 始终是传入的 ID，`stages` 给出起始状态、完成状态和本次动作。已有记录的 JSON 或 Markdown 备份可留作人工核对；程序不会凭同名文件自动修复旧记录。[恢复决策](../adr/0012-per-stage-publish-budget-and-snapshot-ownership.md#精确续跑与持久报告产物) · [J-37 用户旅程](../operations/user-journeys.md)
+
+本地安装还要处理两个任务交错。多个任务可以并行渲染、写各自的临时文件。提交后安装最终文件时，普通发布、精确续跑和维护都先重查该临时文件的登记与提交顺序，在同一把锁内完成改名与确认；迟到的旧提交丢弃自己的临时文件。PostgreSQL 对同一登记路径加锁，SQLite 在这段时间占用写锁，慢盘会延长写者等待。路径按数据库登记的拼写比较；同一物理文件的符号链接或大小写别名沿用现有部署限制。[安装实现](../../crates/runtime/src/flows/publish/install.rs)
+
 ## 3. Markdown 渲染
 
 `crates/report/src/render.rs` 的 `render_markdown(publish_record_id, category_key, report_date, frozen_items,
@@ -147,9 +161,7 @@ excerpt: {excerpt_yaml}
 
 `{generated_at}` 只在 `report_template` 中可用（ISO 8601，例如 `2026-06-04T12:34:56.123456000Z`）。
 `generated_at` 来自 `publish_records.rendered_at`：render 阶段取**一个**时刻（UTC，截断到整微秒——PostgreSQL
-`timestamptz` 与 SQLite 都能原样往返的精度），既渲染进报告、又写入 `rendered_at`；store_local、remote 重试
-（单条与批量）与 rebuild-report 一律从记录读回该值重渲染（调用方传入的 `generated_at` 只在记录尚无
-`rendered_at` 时兜底；rebuild 的显式 override 优先），保证含 `{generated_at}` 的模板也 byte-equal。
+`timestamptz` 与 SQLite 都能原样往返的精度），既渲染进报告、又写入 `rendered_at`。新记录的后续阶段读取保存的正文。旧记录通过普通发布或重建入口重渲染时使用持久化时刻；RebuildReportFlow 的显式时间覆盖仍优先。
 
 ### 3.2 正文格式
 
@@ -493,9 +505,9 @@ rss-ai-news --category <KEY> rebuild-report --date <YYYY-MM-DD> [--output <PATH>
 登记的路径是配置的 `local_output_dir` 原样接上渲染出的相对路径，`local_output_dir` 为相对路径时登记的也是相对路径，按运行时的
 工作目录解析，在别处运行会写到另一个文件。
 
-读 `publish_records` + `publish_items` 冷列，重新走 `render_markdown` + `frontmatter_builder`；
+对已有渲染产物的记录，校验 SHA-256 后直接返回已保存的 Markdown。其余记录沿用冻结条目重渲染。
 `--output` 写文件，省略时（且没有 `--to-registered-path`）pretty 模式 stdout 为同样的 Markdown 字节（不补末尾换行；JSON 模式放入
-`summary.markdown`）。在**相同 snapshot、模板、render config、generated_at 与渲染器构建**下与原始发布的
+`summary.markdown`）。旧记录在**相同 snapshot、模板、render config、generated_at 与渲染器构建**下与原始发布的
 Markdown **byte-equal**；跨渲染器版本（例如 YAML 引号规则调整）不作字节保证，只保证解析后的值不变或被修正。
 
 测试锁定：[`crates/runtime/tests/rebuild_report_tests.rs`](../../crates/runtime/tests/rebuild_report_tests.rs)
@@ -581,3 +593,15 @@ GitHub错误消息先解析JSON，再只输出固定词表摘要（见 §4.2，R
 因此 JSON 转义、回显的报告片段与凭据都不会进入诊断；422 的 fast-forward 冲突分类信号来自完整文本。
 合法 JSON 缺少字符串 `message` 时仅输出状态说明，不回显未知结构中的键或嵌套值。
 JSON 解析失败（含深度超限、截断及纯文本）时同样只输出固定词表摘要，避免未解码转义泄漏凭据。
+
+## 旧快照自动终结
+
+按 [ADR 0014](../adr/0014-stale-snapshots.md)，在应用 `[publish]` 中显式设置 `stale_snapshot_hours = 72` 可开启，72 是示例。省略即关闭，0 无效。闲置期越长，越有机会精确续跑，文章也越可能在释放前已经离开候选窗口。
+
+默认日期的普通 `publish` 和 `publish-all`（包括组合命令调用的相同路径）在选稿前处理本分类。显式日期、force、按记录重跑及精确续跑均不触发。`publish-maintenance` 独立执行并在有变化时返回 `retired_snapshot_ids`。每次每分类按报告日期和 ID 最多 100 条，条件在同一写语句复核。PG16 以 `FOR UPDATE SKIP LOCKED` 避开在写的行。
+
+1. 分类和时区匹配，日期有效且早于该时区今天。状态为 `snapshot_frozen` 或 `rendered`。冻结、最后变更及已有渲染时间都严格早于时限。
+2. 租约两列都为空，无未到期重试。SQLite 将检查时刻向下取整到毫秒，与向上取整的重试截止时间配对，防止提前放行。维护刚回收租约的记录仍须重新满足闲置期。
+3. 无本地路径、落盘时间、待改名、提交回执、远端发布时间、不确定写入标记、候选或授权时间。任何 `stored_local`、远端错误或交付疑点均保留。
+
+过期后写 `failed / stale_snapshot` 和 `stale_snapshots_retired` 事件，记录 ID。保存原 `publish_items` 和渲染产物。文章不被标记为已发布。释放归属后，普通选稿按当时规则判断能否重新入选。原记录进入终态，关闭开关不能恢复它。

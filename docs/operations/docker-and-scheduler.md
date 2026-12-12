@@ -256,9 +256,16 @@ file descriptor (os error 9); nothing was renamed`，标记保留——这是有
 
 | 端口 | 来源 | 是否需 publish |
 |---|---|---|
-| `9090` | `--metrics-bind` 或 `[observability].metrics_bind` | 需要外部 Prometheus scrape 时 publish；默认绑 `127.0.0.1:9090` 不暴露 |
+| `9090`（示例） | CLI 根参数 `--metrics-bind 0.0.0.0:9090` | 默认关闭。从宿主机抓取时将宿主端口映射到该容器端口。 |
 
-容器内暴露 metrics 时绑 `0.0.0.0:9090` 后用 `-p 9090:9090` publish。
+从仓库根目录启动一次抓取，在另一终端访问 `http://127.0.0.1:9090/metrics`。作业结束后监听关闭。
+
+```sh
+docker compose -f docker/docker-compose.yml run --rm -p 127.0.0.1:9090:9090 \
+  rss-ai-news --config-dir /app/configs --metrics-bind 0.0.0.0:9090 ingest
+```
+
+使用 scheduler 时，在作业命令中传入同一 CLI 参数，并为 scheduler 服务配置相应的端口映射。
 
 ## 日志查看
 

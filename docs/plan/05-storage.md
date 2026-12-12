@@ -106,9 +106,10 @@ pub trait XxxRepository: Send + Sync {
 不再存在 SELECT→INSERT TOCTOU 窗口。
 
 **何时分裂方言 SQL**：绝大多数 const 跨方言逐字等价，单条 `pub(super) const` 共享即可。
-仅当某条 SQL 在 PG 上需要 `FOR UPDATE SKIP LOCKED`（claim 子查询，§6.4 并发契约）而 SQLite
-不支持时，才分裂为 `<NAME>_SQLITE_SQL` / `<NAME>_PG_SQL` 两条 const，由对应 `sqlite_*` /
+领取锁、时间表示或执行计划需要方言专用表达时，分裂为 `<NAME>_SQLITE_SQL` / `<NAME>_PG_SQL` 两条 const，由对应 `sqlite_*` /
 `pg_*` helper 各自引用。
+
+提取回填及 `publish_skipped` 修复在 SQLite 用 `BEGIN IMMEDIATE` 先取得写事务，PostgreSQL 使用事务级 `REPEATABLE READ`。各自的计数与业务写入共用快照。并发写冲突可能要求重试。修复查询仅检查待修文章的来源和结果，每个变更行返回一个布尔值计数。按篇提交的 AI 任务生成另见 [plan/10](./10-replay-and-backfill.md)。
 
 **实装层再分方言（仅当 `<obj>_impl.rs` 超 800 行）**：默认 `sqlite_*` 与 `pg_*` free fn
 同住 `<obj>_impl.rs`（与 `match &self.pool` 派发同文件，便于对照）。仅当实装层自身超
@@ -186,7 +187,7 @@ lease 绝不提前判过期（最多晚约 2 ms）。`julianday()` 解析不了�
 reclaim / `terminalize_exhausted` / 原始响应 TTL 清理的 `raw_response_expires_at`）2026-11-21 起
 采用同一规则（`repo::sqlite_stored_deadline` 写入、`repo::sqlite_instant_cutoff` 比较，
 测试 `ai_decision_lease_instant_tests.rs`）。`reindex_jobs` 的 claim / claim_by_id / 续跑领取 / reclaim 与 checkpoint
-续租同样改用此规则（R2-S14，测试 `reindex_job_lease_instant_tests.rs`）。doctor 的同类谓词仍是字典序比较，待单独修复。
+续租同样改用此规则（R2-S14，测试 `reindex_job_lease_instant_tests.rs`）。doctor 浅查与深查共用相同的过期判断。两套测试均覆盖偏移方向与时间先后相反的存量行。[doctor 租约判断](../../crates/runtime/src/doctor/mod.rs) · [浅查](../../crates/runtime/tests/health_tests.rs) · [深查](../../crates/runtime/tests/doctor_deep_scan_tests.rs)
 C9 publish 窗口（AI task_gen 列表与 fresh claim）在 SQLite 上同样按 `julianday()` 毫秒比较来源时间，窗口两端向内取整到整毫秒；
 亚毫秒边界（同一毫秒内的未来来源时间可入窗、同毫秒内的先后改由 article id 决定、与 freeze 的 TEXT 比较在亚秒边界不一致）
 是已接受的已知行为，见 [03-ai §5.1](./03-ai.md)。
@@ -272,6 +273,12 @@ schema 变更只能新增迁移，且 SQLite / PostgreSQL 两个方言同时提�
 | 0009 | `0009_ai_share_state_and_article_origin_index` | `ai_fresh_share_state(category_key, stage, last_side)`：C9 batch=1 时 task_gen / claim 上一次实际服务的一侧（fresh / backlog），与推进或领取同事务写入（[03-ai §5.1/§5.2](./03-ai.md)，R2-B1）；`idx_articles_origin_feed_entry`：`persist_for_entry` 先按 entry 查其已拥有的 article（R2-S6，[02-extract](./02-extract.md)） |
 | 0010 | `0010_publish_unverified_write_blob` | `publish_records.unverified_write_path` / `unverified_write_blob_sha`（可空）：结果未知的远端写入的最终路径与 git blob id，恢复比对按原值核对（R5-2，[ADR 0012 §3](../adr/0012-per-stage-publish-budget-and-snapshot-ownership.md)）；存量行为 NULL；blob 列由 0011 改为候选集合 |
 | 0011 | `0011_publish_unverified_write_candidates` | `unverified_write_blob_sha` 改名为 `unverified_write_blob_shas`：候选集合，获准发往 `unverified_write_path`、是否落地未定的全部 git blob id（去重、按授权顺序、逗号分隔、至多 8 个；只有发送授权加入，释放不写回；R6，[ADR 0012 §3](../adr/0012-per-stage-publish-budget-and-snapshot-ownership.md)）。新列 `unverified_write_authorized_at`（SQLite `TEXT` / PG `TIMESTAMPTZ`，可空）：当前候选集合的**首次**授权时刻（R8 D1：集合由空变非空时写入、随之清空），settle 与 `publish-audit` 读该路径提交历史的下界；已有记录写入的行以 `COALESCE(local_stored_at, updated_at)` 回填。新列 `local_pending_rename`（`TEXT`，可空，R8 D2）：本地提交之后尚未改名到 `local_path` 的临时文件，改名后清空，maintenance 完成崩溃留下的改名。数据（R7 L1，未发布时原地修订）：把可能进入过远端阶段、没有回执的远端模式记录全部隔离为 failed-unknown、无记录路径（"旧行"，只能由运维 `publish-audit` 确认）——(a) `stored_local`、带恢复标记、无记录路径 → `failed`、清 lease、保留标记；(b) `failed`、已本地落盘、有 `remote_target`、无 `remote_published_at`，不论最后的 kind → 恢复标记，`last_error` 前缀 `outcome unknown after upgrade`；(c) `stored_local`、有 `remote_target`、无记录路径，不论 kind 与 lease → `failed`、恢复标记、清 lease，`last_error` 前缀 `quarantined at upgrade`。down 删除两个新列、改回列名、只留集合的末项（按首次授权顺序：A、B、A 存为 `A,B`，留 B），数据部分不还原、待改名的文件被遗忘（有损）。两方言只在授权时刻列的类型上不同 |
+| 0012 | `0012_publish_render_artifacts` | `publish_render_artifacts` 以发布记录 ID 为主键，新记录与其版本化原始输入一起创建。首次成功渲染在同一事务登记相对路径、Markdown、SHA-256 和阶段时刻。列表与领取查询只读元数据。升级保留旧记录且不生成推测的原始内容。降级删除该表及所有精确续跑证据。[发布契约](./04-publish.md#按原记录精确续跑) |
+| 0013 | `0013_feed_discovery_coverage` | `feed_sources.newest_omitted_unix_s` 随 HTTP 验证器原子写回。旧行视为完整覆盖。降级先清除有省略记录的来源验证器，让旧客户端重新抓取。 |
+| 0014 | `0014_ai_backfill_inputs` | `article_ai_results` 新增来源、输入 JSON、输入摘要和暂停原因，迁移前行标为 legacy。`ai_backfill_definitions` 按版本保存定义，`ai_backfill_attempts` 按任务、领取次数、模型序号保存尝试。见[输入与执行](./10-replay-and-backfill.md#输入执行和结果)。 |
+| 0015 | `0015_screening_outcomes` | 每文章一条首次筛选证据，路由和时间索引用于滚动配额。两方言均保护非空表，存在结论时拒绝降级。 |
+
+升级前停写并备份，先核对旧队列，分别运行 `migrate run`、`migrate check` 和 `doctor --deep`。回退时先处理 0015，连观察记录也会阻止降级。停用筛稿不删除证据，不自动恢复此前被拦截的文章。撤回 0014 前停写并备份。pending 或 running 的固定输入任务，以及这两个状态下带暂停原因的行都会阻止降级。PostgreSQL 在检查前独占锁定任务表。允许降级时会删除新增表、索引和字段，保留已有结果和成功模型名。再次升级会把原有行归入 legacy，不能重建已删除的证据。普通任务和未复核的 legacy 行也可能仍在排队，回退前需另行核对它们能否按旧语义执行。
 
 ### 7.2 migrate 子命令
 

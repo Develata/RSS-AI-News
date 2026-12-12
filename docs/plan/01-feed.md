@@ -57,13 +57,14 @@ enabled = true
 
 ### 3.1 条件请求
 
-每次抓取自动携带（来自 `feed_sources` 上次响应）：
+若上次成功响应的覆盖范围满足本轮发现窗口，抓取会发送该响应留下的条件头。
+
 - `If-None-Match: <etag>`
 - `If-Modified-Since: <last_modified>`
 
-返回 304 = 跳过本次抓取，状态机 transition 数为 0。304 写回走 `update_after_not_modified`：304 未带的
-`ETag` / `Last-Modified` 保留库中旧值（`COALESCE`；RFC 9110 §15.4.5 规定：若同一请求的 200 会带 `ETag`，304 也必须带；
-其余验证器可省略，故省略时沿用旧值），带了则更新；200 写回仍是替换语义（以新表示的验证器为准）。
+条件请求返回 304 时，条目状态不变。响应带来的 `ETag` 或 `Last-Modified` 替换对应请求值，省略的头沿用本次请求发送的值。
+抓取将两者与该请求的覆盖范围一起写回。即使另一个进程已经抓到新版本，这次写回的验证器与覆盖范围也来自同一份响应。
+200 完整处理成功后，用新响应的验证器和覆盖范围替换整组值。放宽窗口需要补抓时省略两个条件头，处理方式见 §4.3。
 
 端点保护（R2-S12）：200 / 304 / 失败三种写回都带上**请求发出时**的端点 `(feed_url, feed_kind)` 作为条件
 （`FeedEndpoint`）。请求在途时配置把同一 source 改到另一端点（并清空验证器），旧响应的写回命中 0 行，不会把 A 的 ETag
@@ -169,8 +170,11 @@ struct FeedEntryMeta {
 
 ### 4.3 published_at 时间窗口过滤
 
-`app.publish.candidate_window_days`（默认 7）控制候选时间窗口：早于窗口的条目**不**进入
-`feed_entries`，仅向 tracing 输出 `entry_out_of_window` 事件。这是 v0.2 引入的能力。
+`[publish].candidate_window_days` 控制发现时允许入库的稿龄。旧配置省略或显式设为 0 时保留历史稿。随附的新安装示例显式设为 7。已有配置若曾手写正数，升级后会按该数值过滤。设为 7 时，来源发布时间早于本次抓取开始前 7×24 小时的条目在链接规范化、哈希和数据库写入前跳过。恰在下界、时间未知或标为未来的条目继续走常规去重。调窄窗口只影响后续发现，已入库的条目可继续抽取和发布。
+
+`ingest` 和 `run` 的回执中，`entries_discovered` 包含本次检查过的旧稿，`entries_out_of_window` 单列其中因稿龄跳过的数量。开启 debug 日志可看到 `entry_out_of_window` 和来源发布时间。每日选稿仍由 `candidate_window_hours` 单独控制，默认 48 小时。补发时若历史稿尚未入库，先放宽发现窗口重新抓取，再调整选稿窗口。[发布选稿](./04-publish.md) · [用户验收 J-41 至 J-43](../operations/user-journeys.md)
+
+HTTP 200 的条目全部处理成功后，来源库将 ETag、Last-Modified 与本次跳过条目中最新的 UTC 秒一起保存。下次窗口仍排除这些条目时沿用条件请求。窗口可能覆盖其中任一条时，无条件拉取正文；秒级边界重合也拉取。来源在无条件补抓时误回 304，本次记为来源失败，保留原证据，下轮继续补抓。已从上游 feed 移出的历史稿需要另有原文或上游归档。[发现规则](../../crates/runtime/src/flows/ingest/window.rs) · [存储写回](../../crates/storage/src/repo/feed_source_sql.rs)
 
 ## 5. 三层去重
 
@@ -180,6 +184,8 @@ struct FeedEntryMeta {
 
 `UNIQUE(source_id, feed_entry_uid)` SQL 约束在 INSERT 时拦截重复 GUID。命中**不产生新行**，
 runtime 聚合一条 `entry_dedup_skipped` event。
+
+来源重复返回 HTTP 200 时，UID 与链接命中仍分别计数。每个来源只保留两组脱敏 JSON 的字节数与前缀；解析与留档判定完成后即释放原始响应体。后续条目写库失败时，已观察到的重复项仍进入本轮事件，已提交的条目计入入库数。[事件格式与上限](./07-observability.md#52-截断) · [混合重复和部分失败验收](../operations/user-journeys.md)
 
 ### 5.2 第二层：normalized_link
 
@@ -197,14 +203,12 @@ INSERT 直接写入 `feed_entries`：数据库以 `(source_id, feed_entry_uid)` 
 
 ```text
 1. 加载 active feed_sources（过滤 --category）
-2. 并发抓取（concurrency = app.feed.concurrent_feeds，默认 4）
+2. 并发抓取（http.concurrent_feeds）
 3. 每个源：
    a. HTTP fetch with conditional request
    b. parse → FeedEntryMeta 列表
-   c. 对每个 entry：
-      - 一层 UID check（INSERT ON CONFLICT DO NOTHING）
-      - 二层 link_hash check（SELECT）
-      - 通过 → INSERT feed_entries (state='discovered') 然后 UPDATE state='pending_fetch'
+   c. 顺序处理每个有效链接：一次 INSERT 裁决 UID 与 canonical link_hash，新增行直接进入 pending_fetch。
+      其他存储错误停止该源。报错前已提交的行保留，etag 和 last_modified 等待下次成功抓取再推进。
 4. 聚合 run_events，更新 feed_sources.last_fetched_at / etag / last_modified
 5. （可选）继续到 extract 阶段（默认开启，--skip-fetch 关闭）
 ```
@@ -213,6 +217,7 @@ INSERT 直接写入 `feed_entries`：数据库以 `(source_id, feed_entry_uid)` 
 
 - feed 抓取使用滚动 JoinSet，存活任务数由 `http.concurrent_feeds` 控制
 - 每个 source 内串行处理 entry（避免对同源批量并发）
+- SQLite 与 PostgreSQL 的写入器在首条有效记录时领取连接，每提交或裁决 64 条即交还连接池，失败或该源写完也会归还。每条 INSERT 独立提交。运行时只接收新增、UID 重复、链接重复或存储错误。[写入实现](../../crates/storage/src/repo/feed_entry_insert.rs)
 - `IngestSummary` 增量统计所有源，只保留最先收集的 32 条失败样例 `failure_samples`；不再提供全量 `per_source`。panic/cancel 单列 `tasks_panicked`，不丢失失败计数。
 - ingest **不**进入 extract 的 batch 循环；extract 由 `--max-batches` 控制（见 [./02-extract.md](./02-extract.md)）
 

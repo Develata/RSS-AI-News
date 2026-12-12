@@ -157,6 +157,8 @@ rss-ai-news --category ai backfill --target ai --date-from 2026-05-01 \
     --prompt-version-tag exp-v2 --model gpt-4o --batch-size 50
 ```
 
+三个入口的时间窗均按 UTC 日历日计算。SQLite 对 `CURRENT_TIMESTAMP`、UTC RFC3339 和带数字偏移的 RFC3339 共用 [backfill_window.rs](../../crates/storage/src/repo/backfill_window.rs)。先剥离小数再换算整秒，避免把午夜前的最后一微秒舍入到次日。PostgreSQL 使用原生 `TIMESTAMPTZ`。选择时间来自条目或文章的 `created_at`，与来源发布时间和发现窗口独立。
+
 ### 5.1 `--target extract`
 
 调用 `feed_entry_repo.reset_failed_in_window(...)`：
@@ -167,6 +169,7 @@ rss-ai-news --category ai backfill --target ai --date-from 2026-05-01 \
   与 `--target ai` 的文章映射同源：文章经 `origin_feed_entry_id` 落到同一条目）；分类须已配置，否则报错。不给 `--category`
   时仍覆盖全部分类。计数（`examined`、`discovered_skipped`）与重置、遗留恢复都用同一条件
 - 动作：state 重置回 `PendingFetch`，清理 `lease_*` 与 `attempt_count`
+- 统计、失败重置、可选遗留恢复及剩余计数共享一个事务。步骤报错时本次队列写入一起回滚。重跑不会清空已回队条目的新进度。开库、配置版本和启动事件在事务之外。
 - 不动 `Persisted` 行（已成功的不重做）
 - 不写新 `articles`/`raw_artifacts`
 - **旧版遗留的 `discovered` 行（DR-S4，2026-11-24）**：v0.1.0–v0.5.2 的这条 backfill 把 `failed` 重置成 `discovered`，
@@ -189,40 +192,24 @@ rss-ai-news --category ai backfill --target ai --date-from 2026-05-01 \
 
 ### 5.2 `--target ai`
 
-步骤（`flows/backfill.rs::ai`）：
+迁移 `0014` 后，新实验在入队时保存可重建请求的输入。普通任务继续采用执行时的配置。旧版本的反例保留在[升级前调查](../reports/ai-backfill-2026-12-12.md)。
 
-1. **选分类**：全局 `--category`；只配置一个分类时可省略，多个分类时必须给出。
-2. **prompt 版本行**：`rule_versions.get_or_create(kind='prompt', tag, description, sha)`。tag 默认
-   `backfill-<unix-ts>`；sha 由所选分类的生效模板（省略 / 空串 = 内置默认模板）派生，不含 model。
-   已有 active 的 `prompt` 行时新行为 `pending`，backfill 不激活它；同 tag 已存在则复用。
-3. **扫描**：窗内（`created_at`，与 §5.1 相同的 UTC 日历日窗口，两端日期都含）**所选分类**的非 `retired` article，
-   按 id 分页。文章按来源条目归属分类（`articles.origin_feed_entry_id → feed_entries.source_id → feed_sources.category_key`，与 AI claim
-   同一映射；其它分类被 dedup 到该文章上的条目不算）。2026-11-24 前不按分类过滤（DR-S7），与 CLI 契约
-   「`--category` 仅处理该分类」不符；现按 CLI 契约收窄。
-4. **插入**：每篇插入 `pending` 的 `article_ai_results`（新 prompt_version、当前 v1 schema、
-   `model_id = --model` 或全局 `[ai].model`）；`(article_id, prompt_version, output_schema_version, model_id)`
-   冲突跳过并计数。同一事务内，仍为 `persisted` 的 article 推进到 `ai_pending`（新插入，或冲突的
-   已有行为 `pending` / `running` 时），使该任务成功后能推进 article（成功 release 只推进
-   `ai_pending` / `ai_done`）；其它状态（`ai_done`、`ready_for_publish`、`published` 等）不改。
-   2026-11-21 前的实现不改 article 状态，留在 `persisted` 的 article 会占住 task_gen 的扫描窗口（C3）；
-   这类存量由 ai-run task_gen 的冲突对账收敛（[./03-ai.md](./03-ai.md) §5.1）。
+#### 创建与重入
 
-返回 `BackfillAiSummary { new_prompt_version_id, articles_scanned, ai_tasks_inserted, ai_tasks_conflict }`。
+1. 先选定分类。单分类可以省略 `--category`。模板与首选模型取分类生效值，显式非空 `--model` 优先。分类 `base_url` 优先于 `OPENAI_BASE_URL`。入队不调用模型，无需密钥。无有效 HTTP(S) 路由、标签为空白或去掉首尾空白后等于 `default` 时，CLI 在打开写库前拒绝。修复跳过状态走独立路径，无需路由。
+2. 标签默认 `backfill-<unix-ts>`。恢复时显式复用原标签，避免跨秒产生新版本。版本与实验定义在同一事务创建，`kind='prompt'`、`status='pending'`，空库也不抢占普通任务的 active。相同标签只接受同一 pending 版本、同一模板摘要、同一定义及摘要。说明文字和日期窗口不参与定义。遇到冲突退出 1，提示换标签或复原配置。此时尚未写入本次文章任务，开库迁移、配置和 schema 登记、运行事件有独立生命周期。
+3. 时间窗按 §5.1 的 UTC 日历日，依据 `articles.created_at`。按 `articles.origin_feed_entry_id → feed_entries.source_id → feed_sources.category_key` 筛选非 retired 文章，跨分类去重条目不改变原文归属。按 ID 分页，每页 1 至 128 篇。已离开 persisted 且同身份任务存在时直接计冲突，避免重复传输正文和渲染。仍为 persisted 的行保留事务内对账。
+4. 任务身份仍为 `(article_id, prompt_version, output_schema_version, model_id)`。每篇任务与输入一起写入。新建或已有 pending/running 任务时，同一事务把 persisted 推到 ai_pending。其余状态不回退。中途失败保留已提交的前缀。同定义重跑只补缺项，原任务保留首次输入，即使文章已修订。若要分析修订后的内容，使用新标签。
 
-`--repair-publish-skipped` 是 `--target ai` 的另一种模式：不执行上面的步骤 2–4，只按已有结果修复所选分类、窗内的历史
-`publish_skipped` 文章，见 [./03-ai.md](./03-ai.md) §8.1（DR-S6b）。
+回执保留 `new_prompt_version_id`、`new_prompt_version_tag`、`model_id`、`articles_scanned`、`ai_tasks_inserted` 与 `ai_tasks_conflict`。`--repair-publish-skipped` 只用已有结果修复状态，见 [plan/03 §8.1](./03-ai.md)。
 
-后续该分类的 `ai-run` 按 `feed_sources.category_key` claim 这些行，使用该分类**当前**的模板
-与凭证，链首模型为行内 `model_id`。不覆盖已有结果；成功后推进处于 `ai_pending` / `ai_done` 的 article，
-以及原结果已把它过滤成 `publish_skipped`、而本次是保留结果的 article（只向上，DR-S6，见 [./03-ai.md](./03-ai.md) §5.3）；
-已就绪、已发布与 retired 的文章不回退。
+#### 输入、执行和结果
 
-**已知限制（2026-10-16 登记，生产未使用，暂不修复）**：
-- `model_id` 取全局模型而非分类有效模型：自带 `base_url` / 模型的分类会用全局模型名调用
-  自己的 endpoint，可能触发 `ModelUnavailable` 后走该分类的 fallback 链。
-- 版本行描述的模板（sha）未必等于 ai-run 实际使用的模板。
-
-分类过滤已在 2026-11-24 补上（DR-S7，见上文步骤 3）；需要用于生产前，仍先补模型来源与版本语义的设计说明再改实现。
+- `ai_backfill_definitions` 每个实验存一份定义，含分类、schema、渲染器版本、系统消息、模板、首选模型、规范化备用链、正文字符上限、生成参数以及最终请求地址的 SHA-256。定义中不保存明文服务地址或 API 密钥。
+- `article_ai_results` 的 `input_origin='pinned'` 表示回填。`input_json` 包含文章和版本 ID、定义摘要、原始标题、按字符截断后的正文，以及链上各模型请求体的 SHA-256。定义和单篇输入另有各自的摘要。运行时重算并核对身份、模板、请求字节、服务地址与租约预算。密钥可轮换。执行时的分类门槛决定状态推进。
+- 每次模型调用前，按任务 ID、领取次数和链内序号登记 `ai_backfill_attempts`，含模型、请求摘要和门槛。登记失败时不发送。应答后记录结果，超时、连接错误或丢失回执保留 `unknown`。日志写入失败按释放失败处理，原任务由过期租约回收。307 等重定向按 `http_status` 记录，客户端不会把正文再次 POST 到 Location。成功模型看 `effective_model_id`。请求摘要能复核客户端构造的字节，不能证明服务端执行、输出确定性或恰好一次投递。
+- `live` 是新普通任务。只有输入列为空且无对应实验定义时才能按现场配置执行。`legacy` 表示迁移前来源未知，只有四元组 `(kind, version_tag, description, payload_sha256)` 精确等于 `(prompt, default, default prompt version, 0)` 且无固定输入、摘要或实验定义时，才视为内置普通版本。升级不推断旧模板，缺证据的非内置任务在处理时返回 `ai_input_blocked` 并保留原尝试次数。其余旧行、缺失或不一致的输入，以及地址或预算不匹配时暂停，详见[排障](../operations/troubleshooting.md#ai_input_blocked)。
+- 定义、截断正文和尝试记录随业务数据保存，会增加存储占用，不受 `raw_artifacts` 的 TTL 清理。删除任务会级联删除尝试记录。当前没有自动清理实验定义或处置无法恢复行的命令。降级会丢失证据，限制见[存储迁移](./05-storage.md)。
 
 ### 5.3 与 reindex 的边界
 
@@ -295,3 +282,9 @@ exit code 详表见 [./11-error-and-recovery.md](./11-error-and-recovery.md)。
 | Readability / Fallback 策略链 | [`crates/extractor/src/strategy.rs`](../../crates/extractor/src/strategy.rs) |
 
 代码路径过时时在 [../map/architecture-diff.md](../map/architecture-diff.md) 登记漂移。
+
+## 筛稿后的回填
+
+启用 [Jev 筛稿](./18-typed-decision.md#9-正式筛稿) 时，首个 AI 回填任务依照同一规则读取已有判断。保持离线，不请求 Jev。预算为 0 时缺判断的稿件也会应用不确定策略。已拦截的文章不会因删除路由或普通回填而自动放行。
+
+`rss-ai-news -C ai backfill --target ai --rescreened-only --prompt-version-tag reviewed-01` 只放行本分类、日期范围内有强制跳过证据、仍为 `publish_skipped` 且尚无 AI 行的文章。状态复核、固定输入、推进到 `ai_pending` 同事务。禁止与 `--repair-publish-skipped` 共用，拒绝 extract。历史筛选结论不改写。该命令不会把已发布稿件退回队列。

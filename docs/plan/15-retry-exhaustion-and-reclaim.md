@@ -146,7 +146,7 @@ WHERE state IN (<可领取态>)
   AND (lease_expires_at IS NULL OR lease_expires_at < $now)
 ```
 
-- 可领取态：feed `('pending_fetch')`；ai `('pending')`；publish
+- 可领取态：feed `('pending_fetch')`；ai `('pending')` 且 `input_block_reason IS NULL`（暂停的回填任务同时排除在 sweep 和 I9.ai 之外）；publish
   `('pending','snapshot_frozen','rendered','stored_local')`。
 - `COALESCE` 保留行上既有的真实错误（retryable release 已写过）；仅对从未留过错误的行
   （如首次尝试即崩溃）落兜底文案。

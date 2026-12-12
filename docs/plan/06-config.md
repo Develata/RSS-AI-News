@@ -69,7 +69,7 @@ pub struct EnvConfig {
 | `[database]` | `driver` ∈ {`sqlite`, `postgres`} / `sqlite_path` / `max_connections` / `busy_timeout_ms` | 是 |
 | `[http]` | UA / 超时 / 重试 / 并发数 | 是 |
 | `[ai]` | `enabled` / 模型 / token / 温度 / `[ai.rate_limit]` | 是 |
-| `[publish]` | GitHub 目标 / `local_output_dir` / `include_unscored` / `max_items_per_report`（`NonZeroU32`）/ `min_importance_score`（`Score0To100`）/ `candidate_window_hours` | 是 |
+| `[publish]` | GitHub 目标 / `local_output_dir` / `include_unscored` / `max_items_per_report`（`NonZeroU32`）/ `min_importance_score`（`Score0To100`）/ 入库稿龄 `candidate_window_days`（0 或省略保留历史）/ 日报选稿 `candidate_window_hours`（默认 48） | 是 |
 | `[publish.template]` | `path_template` / `frontmatter_template` / `report_template` / `item_template` | 是 |
 | `[dedup]` | `enable_link_dedup` / `enable_content_dedup` / `link_normalizer_version`（均为保留字段，见下文 warning 表） | 是 |
 | `[extractor]` | `strategy_order` / `max_body_bytes`（HTML 抓取上限）/ `feed_max_body_bytes`（feed 抓取上限，可缺省→回退 `max_body_bytes`）/ `min_body_chars` | 是（`feed_max_body_bytes` 可缺省） |
@@ -374,3 +374,7 @@ warning 为 `code=prompt_template`、`field=category.ai_override.prompt_template
 字段（app 级 warning 无此字段）；message 固定，不回显模板内容。"标识符"指 ASCII
 `[A-Za-z_][A-Za-z0-9_]*` 紧接 `}`；JSON 示例、`{ title }`、`{摘要}` 等不触发。不阻断运行（exit 0）。
 Artifact 的存储、TTL 与引用处理以 [10-replay-and-backfill.md §3](./10-replay-and-backfill.md#3-raw_artifacts-留档策略) 为准。
+
+## 可选筛稿和旧快照终结
+
+分类文件的 `[category.screening]` 及可选 `approval`、`routes` 见[筛稿配置](./18-typed-decision.md#9-正式筛稿)。应用 `[publish].stale_snapshot_hours` 只接受正整数，省略时关闭[旧快照终结](./04-publish.md#旧快照自动终结)。
