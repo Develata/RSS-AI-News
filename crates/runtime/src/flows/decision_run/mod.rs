@@ -741,6 +741,27 @@ fn add_input_tokens(total: u64, tokens: u64) -> u64 {
     })
 }
 
+/// A directed screening request uses the same guarded task and refund paths
+/// as the periodic runner. Never claim unrelated rows to fill this one slot.
+pub(crate) async fn screen_one(
+    deps: Arc<DecisionRunDeps>,
+    plan: Arc<CategoryPlan>,
+    row: ClaimedDecision,
+    owner: Arc<str>,
+    row_deadline: Instant,
+) -> TaskOutcome {
+    task::process(task::TaskInput {
+        deps,
+        plan,
+        row,
+        owner,
+        row_deadline,
+        category_index: 0,
+        calls: Arc::new(AtomicU64::new(0)),
+    })
+    .await
+}
+
 #[cfg(test)]
 mod token_tests {
     #[test]

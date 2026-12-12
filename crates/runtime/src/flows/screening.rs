@@ -1,0 +1,259 @@
+//! One screening budget per category and invocation. Prepare a bounded page
+//! outside the transaction. Score ties preserve the original candidate order.
+use super::decision_run::{CategoryPlan, DecisionRunDeps, screen_one};
+use rss_ai_news_decision::screening::{self, Action, Mode, Screening, Unsure, Workflow};
+use rss_ai_news_storage::{
+    DecisionResultRepo, DecisionResultRepository, StorageError, build_owner_id,
+    repo::screening::{Evidence, ScreeningRepo, Verdict},
+};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use time::OffsetDateTime;
+
+pub struct ScreeningPlan {
+    pub max_state_chars: u32,
+    pub policy: Screening,
+    pub category: Arc<CategoryPlan>,
+    pub repo: ScreeningRepo,
+    pub client: Option<Arc<DecisionRunDeps>>,
+}
+
+pub(super) struct Pass<'a> {
+    pub plan: &'a ScreeningPlan,
+    left: u32,
+    deadline: Instant,
+    stopped: Option<&'static str>,
+    fingerprint: String,
+}
+impl ScreeningPlan {
+    pub(super) fn start(&self, batch: u32) -> Pass<'_> {
+        let key = &self.category.identity;
+        Pass {
+            plan: self,
+            left: self.policy.jev_max_requests.unwrap_or(batch),
+            deadline: Instant::now()
+                + Duration::from_secs(self.policy.jev_budget_seconds.unwrap_or(60).into()),
+            stopped: None,
+            fingerprint: self
+                .policy
+                .fingerprint(&key.policy_version, &key.execution_key),
+        }
+    }
+}
+impl Pass<'_> {
+    async fn fetch(&mut self, id: i64) -> Result<Option<&'static str>, StorageError> {
+        if let Some(reason) = self.stopped {
+            return Ok(Some(reason));
+        }
+        if self.left == 0 || Instant::now() >= self.deadline {
+            return Ok(Some("budget"));
+        }
+        let Some(deps) = &self.plan.client else {
+            return Ok(Some("missing"));
+        };
+        let plan = &self.plan.category;
+        let owner: Arc<str> = build_owner_id().into();
+        let now = Instant::now();
+        let deadline = self
+            .deadline
+            .min(now + Duration::from_secs(deps.settings.lease_seconds.into()));
+        let repo = &self.plan.repo;
+        let result = tokio::time::timeout_at(deadline.into(), async {
+            deps.decision_repo
+                .upsert_policy(
+                    &plan.identity.policy_version,
+                    &plan.canonical_policy_json,
+                    OffsetDateTime::now_utc(),
+                )
+                .await?;
+            let Some(row) = repo
+                .claim(
+                    id,
+                    &plan.identity,
+                    &deps.execution.requested_model,
+                    &owner,
+                    deps.settings.lease_seconds,
+                    deps.settings.max_attempts,
+                )
+                .await?
+            else {
+                return Ok::<_, StorageError>(None);
+            };
+            self.left -= 1;
+            Ok(Some(
+                screen_one(deps.clone(), plan.clone(), row, owner, deadline).await,
+            ))
+        })
+        .await;
+        match result {
+            Err(_) => self.stopped = Some("budget"),
+            Ok(Err(e)) => return Err(e),
+            Ok(Ok(Some(r))) if r.rate_limited => self.stopped = Some("rate_limited"),
+            Ok(Ok(Some(r))) if r.abort.is_some() || r.pause => self.stopped = Some("failed"),
+            _ => {}
+        }
+        Ok(self.stopped)
+    }
+
+    async fn assess(&mut self, id: i64, mut ev: Evidence) -> Result<Verdict, StorageError> {
+        let plan = self.plan;
+        let key = &plan.category.identity;
+        let config = &plan.policy;
+        let route = config
+            .routes
+            .iter()
+            .find(|r| r.sources.contains(&ev.source_key));
+        let action = route.map_or(Action::Llm, |r| r.action);
+        let mut reason = "missing";
+        let mut scores = None;
+        if action == Action::Llm {
+            ev.id = None;
+            ev.answers_json = None;
+            ev.reported_model = None;
+        } else {
+            if ev.state.as_deref().is_none_or(|s| s == "pending") {
+                if let Some(cause) = self.fetch(id).await? {
+                    reason = cause;
+                }
+                if let Some(new) = plan.repo.evidence(id, key).await? {
+                    // Do not apply a route chosen before the HTTP call to a new source.
+                    if new.source_key != ev.source_key {
+                        return Err(StorageError::Conflict {
+                            table: "feed_sources".into(),
+                            key: id.to_string(),
+                        });
+                    }
+                    ev = new;
+                }
+            }
+            if ev.id.is_some()
+                && (ev.provider.as_deref() != Some("jev")
+                    || ev.category_key.as_deref() != Some(&key.category_key)
+                    || ev
+                        .requested_model
+                        .as_ref()
+                        .is_none_or(|m| format!("jev:{m}") != key.execution_key))
+            {
+                reason = "identity_mismatch";
+            } else if ev.state.as_deref() == Some("succeeded") {
+                // A valid answer for another revision cannot rank this article.
+                // Reuse decision-run's bounded reader, including SQLite NUL handling.
+                if let Some(expected) = ev.state_sha256.as_deref() {
+                    let article = DecisionResultRepo::new_with_storage(plan.repo.0.clone())
+                        .load_article(id, plan.max_state_chars)
+                        .await?;
+                    if article.is_some_and(|a| {
+                        screening::input_sha256(&a.title, &a.body_text) == expected
+                    }) {
+                        scores = screening::scores(
+                            &plan.category.questions,
+                            ev.requested_model.as_deref().unwrap_or_default(),
+                            ev.reported_model.as_deref().unwrap_or_default(),
+                            ev.answers_json.as_deref().unwrap_or_default(),
+                        );
+                        reason = "malformed";
+                    } else {
+                        reason = "input_mismatch";
+                    }
+                } else {
+                    reason = "missing_input";
+                }
+            } else if ev.state.as_deref() == Some("failed")
+                || (reason == "missing" && ev.last_error_kind.is_some())
+            {
+                reason = "failed";
+            }
+        }
+        let unsure = config.on_unsure == Unsure::Dispatch;
+        let (pass, mut why) = match (action, scores, route) {
+            (Action::Llm, _, _) => (true, "route_llm"),
+            (Action::Gate, Some(s), Some(r)) => match s.gate(r) {
+                Some(true) => (true, "valuable"),
+                Some(false) => (false, "rejectable"),
+                None => (unsure, "uncertain"),
+            },
+            (Action::TopK, Some(_), _) => (true, "in_quota"),
+            _ => (unsure, reason),
+        };
+        let mut enforce = config.mode == Mode::Enforce;
+        if action != Action::Llm
+            && !config.approved(&key.policy_version, ev.reported_model.as_deref())
+        {
+            enforce = false;
+            why = if config
+                .approval
+                .as_ref()
+                .is_some_and(|a| a.policy_version != key.policy_version)
+            {
+                "not_approved_policy"
+            } else {
+                "model_not_approved"
+            };
+            tracing::warn!(
+                article_id = id,
+                reason = why,
+                "screening approval mismatch; observing"
+            );
+        }
+        Ok(Verdict {
+            answers_sha256: ev
+                .answers_json
+                .as_ref()
+                .map(|a| hex::encode(Sha256::digest(a.as_bytes()))),
+            evidence: ev,
+            pass,
+            reason: why,
+            mode: if enforce { "enforce" } else { "observe" },
+            route: route.map_or_else(|| "".into(), |r| r.name.clone()),
+            action: match action {
+                Action::Gate => "gate",
+                Action::TopK => "top_k",
+                Action::Llm => "llm",
+            },
+            workflow: if config.workflow == Workflow::JevGate {
+                "jev_gate"
+            } else {
+                "jev_routed"
+            },
+            score: scores.map(|s| s.rank()),
+            keep: scores.map(|s| s.keep),
+            importance: scores.map(|s| s.importance),
+            quota: route.and_then(|r| r.k.map(|k| (k, r.period_hours.unwrap_or(24)))),
+            fingerprint: self.fingerprint.clone(),
+        })
+    }
+
+    /// Only reorder a fully consumed prefix. The caller keeps its original
+    /// keyset cursor, so neither the fresh nor the backlog side can lose rows.
+    pub async fn prepare<T>(
+        &mut self,
+        rows: &mut [T],
+        id: impl Fn(&T) -> i64,
+    ) -> Result<HashMap<i64, Verdict>, StorageError> {
+        let mut verdicts = HashMap::new();
+        for row in rows.iter() {
+            let article = id(row);
+            if let Some(ev) = self
+                .plan
+                .repo
+                .evidence(article, &self.plan.category.identity)
+                .await?
+            {
+                verdicts.insert(article, self.assess(article, ev).await?);
+            }
+        }
+        let rank = |row: &T| {
+            verdicts
+                .get(&id(row))
+                .filter(|v| v.quota.is_some())
+                .and_then(|v| v.score)
+                .unwrap_or(-1.)
+        };
+        rows.sort_by(|a, b| rank(b).total_cmp(&rank(a)));
+        Ok(verdicts)
+    }
+}

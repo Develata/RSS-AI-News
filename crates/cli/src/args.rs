@@ -399,6 +399,9 @@ pub struct BackfillArgs {
     /// 不建新 prompt 版本、不入队 AI 任务；已发布与 retired 的文章不动
     #[arg(long = "repair-publish-skipped")]
     pub repair_publish_skipped: bool,
+    /// 只重新放行有 Jev 拦截记录且仍处于 publish_skipped、没有 AI 行的文章
+    #[arg(long, conflicts_with = "repair_publish_skipped")]
+    pub rescreened_only: bool,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]

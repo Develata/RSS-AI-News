@@ -47,6 +47,8 @@ pub struct BackfillCommandSummary {
     pub model_id: Option<String>,
     pub articles_scanned: u32,
     pub ai_tasks_inserted: u32,
+    #[serde(skip_serializing_if = "zero_screened")]
+    pub screened_out: u32,
     pub ai_tasks_conflict: u32,
 }
 
@@ -60,6 +62,9 @@ pub struct PublishSkippedRepairSummary {
     pub to_ai_done: u32,
 }
 
+fn zero_screened(n: &u32) -> bool {
+    *n == 0
+}
 impl CommandSummary for BackfillCommandSummary {
     fn render_pretty(&self, writer: &mut dyn Write) -> io::Result<()> {
         writeln!(writer, "Backfill completed:")?;
@@ -107,6 +112,9 @@ impl CommandSummary for BackfillCommandSummary {
                 repair.to_ai_done
             )?;
         }
+        if self.screened_out > 0 {
+            writeln!(writer, "  Screened out:          {}", self.screened_out)?;
+        }
         writeln!(writer, "  Articles scanned:      {}", self.articles_scanned)?;
         writeln!(
             writer,
@@ -128,6 +136,9 @@ impl CommandSummary for BackfillCommandSummary {
 /// tasks, each after migrating the database.
 pub fn validate_target_flags(args: &BackfillArgs) -> Result<(), CliError> {
     let mismatch = match args.target {
+        BackfillTarget::Extract if args.rescreened_only => {
+            Some(("--rescreened-only", "ai", "extract"))
+        }
         BackfillTarget::Extract if args.repair_publish_skipped => {
             Some(("--repair-publish-skipped", "ai", "extract"))
         }
@@ -196,6 +207,7 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
                 model_id: None,
                 articles_scanned: 0,
                 ai_tasks_inserted: 0,
+                screened_out: 0,
                 ai_tasks_conflict: 0,
             })
         }
@@ -243,6 +255,7 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
                     model_id: None,
                     articles_scanned: 0,
                     ai_tasks_inserted: 0,
+                    screened_out: 0,
                     ai_tasks_conflict: 0,
                 });
             }
@@ -257,9 +270,17 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
             })?;
             let endpoint_sha256 = BackfillInputOptions::endpoint_digest(base)?;
             let prompt_template = effective.prompt_template;
+            let screening = if args.rescreened_only {
+                None
+            } else {
+                super::screening::prepare(&loaded, category)?
+            };
             let pool = open_write_storage(&loaded).await?;
             let ctx = build_backfill_deps(&loaded, &pool)?;
-            let flow = BackfillFlow::new(ctx.clone());
+            let flow = BackfillFlow::new(ctx.clone()).with_screening(
+                screening.map(|s| s.build(&loaded, &pool, false)),
+                args.rescreened_only,
+            );
             // F15-3: 同 ai_run，走 active_rule_or_register 读路径
             let output_schema_version = ctx
                 .rule_version_repo
@@ -299,6 +320,7 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
                 model_id: Some(model_id),
                 articles_scanned: summary.articles_scanned,
                 ai_tasks_inserted: summary.ai_tasks_inserted,
+                screened_out: summary.screened_out,
                 ai_tasks_conflict: summary.ai_tasks_conflict,
             })
         }
@@ -430,6 +452,7 @@ mod tests {
             model: None,
             include_legacy_discovered: false,
             repair_publish_skipped: false,
+            rescreened_only: false,
         }
     }
 
@@ -473,6 +496,7 @@ mod tests {
             model: Some("gpt-4o".to_string()),
             include_legacy_discovered: false,
             repair_publish_skipped: false,
+            rescreened_only: false,
         };
         let options = build_backfill_ai_options(
             &args,
@@ -524,6 +548,7 @@ mod tests {
             model_id: Some("gpt-4o".to_string()),
             articles_scanned: 5,
             ai_tasks_inserted: 5,
+            screened_out: 0,
             ai_tasks_conflict: 0,
         };
         let mut buf = Vec::new();
@@ -551,6 +576,7 @@ mod tests {
             model_id: None,
             articles_scanned: 0,
             ai_tasks_inserted: 0,
+            screened_out: 0,
             ai_tasks_conflict: 0,
         };
         let mut buf = Vec::new();
@@ -582,6 +608,7 @@ mod tests {
             model_id: None,
             articles_scanned: 0,
             ai_tasks_inserted: 0,
+            screened_out: 0,
             ai_tasks_conflict: 0,
         };
         let mut buf = Vec::new();
@@ -609,6 +636,7 @@ mod tests {
             model_id: None,
             articles_scanned: 0,
             ai_tasks_inserted: 0,
+            screened_out: 0,
             ai_tasks_conflict: 0,
         };
         let mut buf = Vec::new();

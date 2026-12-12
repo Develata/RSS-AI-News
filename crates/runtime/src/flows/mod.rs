@@ -10,6 +10,7 @@ pub mod rebuild_report;
 pub mod recent_entries;
 pub mod reindex;
 pub mod replay;
+pub mod screening;
 
 pub use ai_run::{
     AiProcessSummary, AiRunFlow, AiRunOptions, AiRunSummary, AiTaskOutcome, AiTaskStatus,

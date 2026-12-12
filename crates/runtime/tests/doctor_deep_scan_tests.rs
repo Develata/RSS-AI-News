@@ -489,3 +489,21 @@ async fn insert_publish_item(
     .await
     .expect("publish item")
 }
+
+#[tokio::test]
+async fn i10_publish_skip_needs_ai_or_enforced_screening_evidence() {
+    let pool = make_pool().await;
+    let storage = StoragePool::Sqlite(pool.clone());
+    let id = insert_article(&pool, "publish_skipped").await;
+    let scan = || async {
+        violations(
+            &run(&storage, &retry_config()).await.unwrap(),
+            InvariantId::I10,
+        )
+    };
+    assert_eq!(scan().await, 1);
+    sqlx::query("INSERT INTO screening_outcomes(article_id,category_key,source_key,route_name,action,workflow,mode,verdict,reason,policy_version,execution_key,rule_fingerprint,created_at)
+        VALUES (?,'ai','source','test','gate','jev_gate','enforce','skip','rejectable','test','jev:test',?,CURRENT_TIMESTAMP)")
+        .bind(id).bind("a".repeat(64)).execute(&pool).await.unwrap();
+    assert_eq!(scan().await, 0);
+}

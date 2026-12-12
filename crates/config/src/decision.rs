@@ -13,6 +13,7 @@ use serde::Deserialize;
 pub struct DecisionSections {
     pub app: Option<toml::Value>,
     pub categories: Vec<CategoryDecisionSection>,
+    pub screening: Vec<CategoryDecisionSection>,
 }
 
 #[derive(Clone)]
@@ -56,6 +57,8 @@ struct CategoryPart {
 struct CategoryInner {
     key: String,
     #[serde(default)]
+    screening: Option<toml::Value>,
+    #[serde(default)]
     decision: Option<toml::Value>,
 }
 
@@ -68,10 +71,18 @@ pub(crate) fn extract(
         .map_err(|error| ("app.toml".to_string(), error))?
         .decision;
     let mut categories = Vec::new();
+    let mut screening = Vec::new();
     for (file, content) in category_contents {
         let source = format!("categories/{file}");
         let part =
             toml::from_str::<CategoryPart>(content).map_err(|error| (source.clone(), error))?;
+        if let Some(value) = part.category.screening {
+            screening.push(CategoryDecisionSection {
+                source: source.clone(),
+                category_key: part.category.key.clone(),
+                value,
+            });
+        }
         if let Some(value) = part.category.decision {
             categories.push(CategoryDecisionSection {
                 source,
@@ -80,7 +91,11 @@ pub(crate) fn extract(
             });
         }
     }
-    Ok(DecisionSections { app, categories })
+    Ok(DecisionSections {
+        app,
+        categories,
+        screening,
+    })
 }
 
 #[cfg(test)]

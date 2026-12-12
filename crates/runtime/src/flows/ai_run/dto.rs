@@ -57,6 +57,7 @@ pub struct AiRunSummary {
 
 #[derive(Debug, Default, Clone)]
 pub struct TaskGenSummary {
+    pub screened_out: u32,
     pub scanned: u32,
     pub inserted: u32,
     pub conflict_skipped: u32,

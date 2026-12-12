@@ -17,6 +17,7 @@ pub enum InvariantId {
     I9Feed,
     I9Ai,
     I9Publish,
+    I10,
 }
 
 impl InvariantId {
@@ -34,6 +35,7 @@ impl InvariantId {
             Self::I9Feed => "I9.feed",
             Self::I9Ai => "I9.ai",
             Self::I9Publish => "I9.publish",
+            Self::I10 => "I10",
         }
     }
 
@@ -48,6 +50,7 @@ impl InvariantId {
             Self::I5 => "articles.published => successful publish record",
             Self::I6 => "publish_records.published_* => articles.published",
             Self::I8 => "no expired running AI leases",
+            Self::I10 => "publish_skipped => AI result or enforced screening skip",
             Self::I9Feed => "no claimable feed_entries with exhausted retry budget",
             Self::I9Ai => "no claimable article_ai_results with exhausted retry budget",
             Self::I9Publish => "no claimable publish_records with exhausted retry budget",
@@ -260,6 +263,17 @@ pub async fn run(pool: &StoragePool, retry: &RetryConfig) -> Result<DeepScanRepo
             "#,
             lease_filter: Some(lease.unleased_or_expired),
             max_attempts: Some(retry.ai_max_attempts),
+        },
+        Spec {
+            id: InvariantId::I10,
+            select: r#"
+                SELECT a.id AS primary_id,'article_id=' || CAST(a.id AS TEXT) || ' missing skip evidence' AS message
+                FROM articles a WHERE a.state='publish_skipped'
+                AND NOT EXISTS(SELECT 1 FROM article_ai_results r WHERE r.article_id=a.id AND r.state IN ('filtered','succeeded'))
+                AND NOT EXISTS(SELECT 1 FROM screening_outcomes s WHERE s.article_id=a.id AND s.verdict='skip' AND s.mode='enforce')
+            "#,
+            lease_filter: None,
+            max_attempts: None,
         },
         Spec {
             id: InvariantId::I9Publish,

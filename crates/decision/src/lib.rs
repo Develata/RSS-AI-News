@@ -4,8 +4,7 @@
 //! It assists the generative summary pipeline and never replaces it. The crate
 //! is self-contained so the feature can be removed whole: the config crate only
 //! passes the raw sections through, and validate-config calls
-//! [`config::validate_sections`]. `decision-run` (ADR 0011) is the only flow
-//! that calls a provider.
+//! [`config::validate_sections`]. `decision-run` (ADR 0011) and opt-in screening share the same provider task.
 
 pub mod client;
 pub mod config;
@@ -16,6 +15,7 @@ pub mod provider;
 pub mod question;
 pub mod replay;
 pub mod response;
+pub mod screening;
 
 pub use client::{
     ClientSettings, DecisionClient, DecisionRequest, Exchange, RawInfo, SentState, SystemOneClient,

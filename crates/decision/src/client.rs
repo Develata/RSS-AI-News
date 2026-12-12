@@ -378,7 +378,7 @@ impl DecisionClient for SystemOneClient {
         let body = truncate_chars(request.body, settings.max_state_chars as usize);
         let state = provider::state_value(request.title, body);
         let sent = SentState {
-            state_sha256: hex::encode(Sha256::digest(state.to_string().as_bytes())),
+            state_sha256: state_sha256(&state),
             body_chars: u32::try_from(body.chars().count()).unwrap_or(u32::MAX),
             body_truncated: body.len() < request.body.len(),
         };
@@ -516,6 +516,10 @@ fn systemone_url(base: &Url) -> Result<Url, DecisionError> {
     }
     root.join("v1/systemone")
         .map_err(|_| DecisionError::InvalidConfig("invalid base_url".to_string()))
+}
+
+pub(crate) fn state_sha256(state: &serde_json::Value) -> String {
+    hex::encode(Sha256::digest(state.to_string().as_bytes()))
 }
 
 /// At most `max_chars` Unicode scalar values, cut on a char boundary.

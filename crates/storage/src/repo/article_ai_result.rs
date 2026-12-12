@@ -216,6 +216,15 @@ pub trait ArticleAiResultRepository: Send + Sync + super::ai_input::AiInputRepos
         now: OffsetDateTime,
     ) -> Result<InsertPendingOutcome, StorageError>;
 
+    /// Explicit release of an enforced first-pass skip. Never reopens published articles.
+    async fn release_screened(
+        &self,
+        input: &super::ai_input::HashedInput,
+        item: &NewAiResult,
+        category: &str,
+        now: OffsetDateTime,
+    ) -> Result<bool, StorageError>;
+
     /// 同事务：release 成功 AI 结果，并按 AI 输出派生推进 articles.state。
     async fn release_success_and_advance_article(
         &self,

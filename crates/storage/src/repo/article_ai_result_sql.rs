@@ -476,3 +476,8 @@ repair_queries!(
     REPAIR_PUBLISH_SKIPPED_SQLITE_SQL,
     sqlite_backfill_window!("created_at", "$2", "$3")
 );
+
+pub(super) const HELD_SCREENING: &str = "
+SELECT EXISTS (SELECT 1 FROM screening_outcomes s
+ WHERE s.article_id=$1 AND s.mode='enforce' AND s.verdict='skip'
+ AND NOT EXISTS (SELECT 1 FROM article_ai_results WHERE article_id=$1))";

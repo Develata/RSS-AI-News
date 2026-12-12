@@ -77,15 +77,32 @@ pub struct BackfillAiSummary {
     pub articles_scanned: u32,
     pub ai_tasks_inserted: u32,
     pub ai_tasks_conflict: u32,
+    pub screened_out: u32,
 }
 
 pub struct BackfillFlow {
+    screening: Option<super::screening::ScreeningPlan>,
+    rescreened_only: bool,
     ctx: Arc<BackfillDeps>,
 }
 
 impl BackfillFlow {
     pub fn new(ctx: Arc<BackfillDeps>) -> Self {
-        Self { ctx }
+        Self {
+            ctx,
+            screening: None,
+            rescreened_only: false,
+        }
+    }
+
+    pub fn with_screening(
+        mut self,
+        plan: Option<super::screening::ScreeningPlan>,
+        rescreened_only: bool,
+    ) -> Self {
+        self.screening = plan;
+        self.rescreened_only = rescreened_only;
+        self
     }
 
     pub async fn extract(
@@ -238,9 +255,10 @@ impl BackfillFlow {
         let mut after_id = 0;
         // The query now projects bounded article text. Avoid buffering an unbounded CLI batch.
         let batch_size = opts.batch_size.clamp(1, 128);
+        let mut screening = self.screening.as_ref().map(|s| s.start(batch_size));
 
         loop {
-            let rows = self
+            let mut rows = self
                 .ctx
                 .article_repo
                 .list_in_window_for_backfill(
@@ -250,6 +268,7 @@ impl BackfillFlow {
                     batch_size,
                     after_id,
                     rss_ai_news_storage::repo::article::BackfillProjection {
+                        rescreened_only: self.rescreened_only,
                         max_input_chars: opts.input.max_input_chars,
                         prompt_version: prompt_version_id,
                         schema: opts.output_schema_version,
@@ -259,6 +278,10 @@ impl BackfillFlow {
                 .await?;
             let Some(last) = rows.last() else { break };
             after_id = last.article_id;
+            let verdicts = match screening.as_mut() {
+                Some(pass) => pass.prepare(&mut rows, |row| row.article_id).await?,
+                None => Default::default(),
+            };
             for row in rows {
                 summary.articles_scanned += 1;
                 if row.already_enqueued {
@@ -275,13 +298,30 @@ impl BackfillFlow {
                 // C3: a still-`persisted` article moves to `ai_pending` with its
                 // task, so the task's success can advance it.
                 let now = OffsetDateTime::now_utc();
-                let inserted = self
-                    .ctx
-                    .ai_result_repo
-                    .insert_backfill_pending(&input, &item, now)
-                    .await?
-                    .ai_result_id
-                    .is_some();
+                let inserted = if self.rescreened_only {
+                    self.ctx
+                        .ai_result_repo
+                        .release_screened(&input, &item, &opts.category_key, now)
+                        .await?
+                } else if let (Some(s), Some(v)) = (&self.screening, verdicts.get(&item.article_id))
+                {
+                    let outcome = s
+                        .repo
+                        .commit(&s.category.identity, &item, Some(&input), v, None, now)
+                        .await?;
+                    if outcome.ai_result_id.is_none() && outcome.article_advanced {
+                        summary.screened_out += 1;
+                        continue;
+                    }
+                    outcome.ai_result_id.is_some()
+                } else {
+                    self.ctx
+                        .ai_result_repo
+                        .insert_backfill_pending(&input, &item, now)
+                        .await?
+                        .ai_result_id
+                        .is_some()
+                };
                 if inserted {
                     summary.ai_tasks_inserted += 1;
                 } else {
@@ -300,6 +340,7 @@ impl BackfillFlow {
                 Some(json!({
                     "articles_scanned": summary.articles_scanned,
                     "ai_tasks_inserted": summary.ai_tasks_inserted,
+                    "screened_out":summary.screened_out,
                     "ai_tasks_conflict": summary.ai_tasks_conflict,
                 })),
             )

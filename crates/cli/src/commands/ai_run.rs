@@ -23,6 +23,8 @@ pub struct AiRunCommandSummary {
     pub categories: Vec<String>,
     pub task_gen_scanned: u32,
     pub task_gen_inserted: u32,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub task_gen_screened_out: u32,
     pub task_gen_conflict_skipped: u32,
     pub process_claimed: u32,
     pub process_succeeded: u32,
@@ -60,12 +62,17 @@ pub struct AiCategoryFailure {
     pub exit_code_value: i32,
 }
 
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
 impl AiRunCommandSummary {
     /// Adds one category's result to a multi-category total.
     fn absorb(&mut self, other: AiRunCommandSummary) {
         self.categories.extend(other.categories);
         self.task_gen_scanned += other.task_gen_scanned;
         self.task_gen_inserted += other.task_gen_inserted;
+        self.task_gen_screened_out += other.task_gen_screened_out;
         self.task_gen_conflict_skipped += other.task_gen_conflict_skipped;
         self.process_claimed += other.process_claimed;
         self.process_succeeded += other.process_succeeded;
@@ -188,6 +195,13 @@ impl CommandSummary for AiRunCommandSummary {
                 self.process_input_blocked
             )?;
         }
+        if self.task_gen_screened_out > 0 {
+            writeln!(
+                writer,
+                "  Screened out:          {}",
+                self.task_gen_screened_out
+            )?;
+        }
         writeln!(writer, "  Task-gen scanned:      {}", self.task_gen_scanned)?;
         writeln!(
             writer,
@@ -255,6 +269,7 @@ pub(super) async fn run_with_metrics(
     // exit 78 before any storage is opened, migrated or written.
     if let [category] = categories.as_slice() {
         loaded.ai_credentials_for_category(&category.category.key)?;
+        super::screening::prepare(&loaded, category)?;
     }
     let pool = open_write_storage(&loaded).await?;
     run_categories(&loaded, &pool, &categories, args, metrics).await
@@ -322,6 +337,8 @@ async fn run_category(
     // W14-B：按选定板块解析有效凭证（override 非空 > 全局 env），缺失即
     // fail-fast（错误只含 env 变量名），单 client 静态装配。
     let ai_credentials = loaded.ai_credentials_for_category(&category.category.key)?;
+    let screening =
+        super::screening::prepare(loaded, category)?.map(|s| s.build(loaded, pool, true));
     let ctx = build_ai_deps(loaded, pool, ai_credentials)?;
     let rule_version_repo = rss_ai_news_storage::RuleVersionRepo::new_with_storage(pool.clone());
 
@@ -389,6 +406,7 @@ async fn run_category(
     }
 
     let summary = AiRunFlow::new(ctx)
+        .with_screening(screening)
         .with_metrics(metrics)
         .run(AiRunOptions {
             task_gen_batch_size: args.batch_size,
@@ -421,6 +439,7 @@ async fn run_category(
         categories: vec![category.category.key.clone()],
         task_gen_scanned: summary.task_gen.scanned,
         task_gen_inserted: summary.task_gen.inserted,
+        task_gen_screened_out: summary.task_gen.screened_out,
         task_gen_conflict_skipped: summary.task_gen.conflict_skipped,
         process_claimed: summary.process.claimed,
         process_succeeded: summary.process.succeeded,

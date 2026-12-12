@@ -42,6 +42,7 @@ mod reindex_job_sql;
 pub mod replay;
 pub mod rule_version;
 pub mod run_event;
+pub mod screening;
 
 /// SQLite window bound for TEXT `created_at` columns: UTC truncated to whole
 /// seconds as `YYYY-MM-DD HH:MM:SS`, the `CURRENT_TIMESTAMP` layout. The

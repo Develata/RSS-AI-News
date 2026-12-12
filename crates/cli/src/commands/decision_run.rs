@@ -196,7 +196,7 @@ impl CommandSummary for DecisionRunCommandSummary {
     }
 }
 
-fn config_error(source: &str, field: &str, message: impl Into<String>) -> CliError {
+pub(super) fn config_error(source: &str, field: &str, message: impl Into<String>) -> CliError {
     CliError::Config(config::ConfigError::ValidationFailed {
         report: config::DiagnosticReport::new(vec![config::Diagnostic::new(
             source.to_string(),
@@ -206,7 +206,7 @@ fn config_error(source: &str, field: &str, message: impl Into<String>) -> CliErr
     })
 }
 
-fn issues_error(source: &str, issues: Vec<rss_ai_news_decision::Issue>) -> CliError {
+pub(super) fn issues_error(source: &str, issues: Vec<rss_ai_news_decision::Issue>) -> CliError {
     CliError::Config(config::ConfigError::ValidationFailed {
         report: config::DiagnosticReport::new(
             issues
@@ -219,7 +219,7 @@ fn issues_error(source: &str, issues: Vec<rss_ai_news_decision::Issue>) -> CliEr
     })
 }
 
-fn settings(loaded: &LoadedConfig) -> Result<DecisionSettings, CliError> {
+pub(super) fn settings(loaded: &LoadedConfig) -> Result<DecisionSettings, CliError> {
     let section = loaded.decision.app.as_ref().ok_or_else(|| {
         config_error(
             "app.toml",

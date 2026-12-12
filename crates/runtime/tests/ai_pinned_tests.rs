@@ -369,3 +369,6 @@ async fn only_the_builtin_legacy_prompt_runs_alongside_hash_only_experiments() {
     assert_eq!(calls[0]["model"], "original");
     assert_eq!(calls[0]["messages"][1]["content"], "changed title");
 }
+
+#[path = "common/screening.rs"]
+mod screening;

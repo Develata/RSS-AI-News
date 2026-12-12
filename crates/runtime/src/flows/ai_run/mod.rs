@@ -25,11 +25,16 @@ mod release;
 pub use dto::*;
 
 pub struct AiRunFlow {
+    screening: Option<super::screening::ScreeningPlan>,
     metrics: Option<rss_ai_news_observability::SharedMetrics>,
     ctx: Arc<AiDeps>,
 }
 
 impl AiRunFlow {
+    pub fn with_screening(mut self, screening: Option<super::screening::ScreeningPlan>) -> Self {
+        self.screening = screening;
+        self
+    }
     pub fn with_metrics(
         mut self,
         metrics: Option<rss_ai_news_observability::SharedMetrics>,
@@ -39,7 +44,11 @@ impl AiRunFlow {
     }
 
     pub fn new(ctx: Arc<AiDeps>) -> Self {
-        Self { ctx, metrics: None }
+        Self {
+            ctx,
+            metrics: None,
+            screening: None,
+        }
     }
 
     /// Phase 1：为 `articles.state='persisted'` 的文章创建 pending AI 任务。
@@ -83,6 +92,7 @@ impl AiRunFlow {
         };
         let mut summary = TaskGenSummary::default();
         let mut pass = TaskGenPass {
+            screening: self.screening.as_ref().map(|s| s.start(page_size)),
             page_size,
             window,
             backlog_cursor: 0,
@@ -142,6 +152,7 @@ impl AiRunFlow {
                     "phase": "task_gen",
                     "scanned": summary.scanned,
                     "inserted": summary.inserted,
+                    "screened_out": summary.screened_out,
                     "fresh_advanced": summary.fresh_advanced,
                     "fresh_first": fresh_first,
                     "conflict_skipped": summary.conflict_skipped,
@@ -165,7 +176,7 @@ impl AiRunFlow {
         side: TaskGenSide,
         quota: u32,
         opts: &AiRunOptions,
-        pass: &mut TaskGenPass,
+        pass: &mut TaskGenPass<'_>,
         summary: &mut TaskGenSummary,
     ) -> SideOutcome {
         let mut outcome = SideOutcome::default();
@@ -204,7 +215,7 @@ impl AiRunFlow {
                         .await
                 }
             };
-            let candidates = match listed {
+            let mut candidates = match listed {
                 Ok(candidates) => candidates,
                 Err(error) => {
                     tracing::error!("failed to list AI task candidates: {error}");
@@ -215,10 +226,32 @@ impl AiRunFlow {
             };
             let page_len = candidates.len();
             let failed_before = summary.insert_failed;
+            let mut verdicts = std::collections::HashMap::new();
+            if let Some(screening) = pass.screening.as_mut() {
+                candidates.truncate((quota - outcome.handled) as usize);
+                if let Some(last) = candidates.last() {
+                    match side {
+                        TaskGenSide::Backlog => pass.backlog_cursor = last.article_id,
+                        TaskGenSide::Fresh => pass.fresh_cursor = last.article_id,
+                    }
+                }
+                match screening.prepare(&mut candidates, |c| c.article_id).await {
+                    Ok(page) => verdicts = page,
+                    Err(e) => {
+                        tracing::error!("failed to prepare screening: {e}");
+                        summary.list_error = Some(e.error_kind().to_string());
+                        pass.stopped = true;
+                        return outcome;
+                    }
+                }
+            }
+            let consumed = candidates.len();
             for candidate in candidates {
-                match side {
-                    TaskGenSide::Backlog => pass.backlog_cursor = candidate.article_id,
-                    TaskGenSide::Fresh => pass.fresh_cursor = candidate.article_id,
+                if pass.screening.is_none() {
+                    match side {
+                        TaskGenSide::Backlog => pass.backlog_cursor = candidate.article_id,
+                        TaskGenSide::Fresh => pass.fresh_cursor = candidate.article_id,
+                    }
                 }
                 summary.scanned += 1;
                 let item = NewAiResult {
@@ -230,7 +263,22 @@ impl AiRunFlow {
                 // Batch size 1 records which side the advanced article belongs
                 // to (its own window membership), atomically with the advance
                 // (R2-B1).
-                let inserted = if pass.page_size == 1 {
+                let inserted = if let (Some(plan), Some(v)) =
+                    (&self.screening, verdicts.get(&item.article_id))
+                {
+                    let mark = (pass.page_size == 1).then_some(ShareMark {
+                        category_key: &opts.category_key,
+                        stage: ShareStage::TaskGen,
+                        side: if candidate.in_window {
+                            ShareSide::Fresh
+                        } else {
+                            ShareSide::Backlog
+                        },
+                    });
+                    plan.repo
+                        .commit(&plan.category.identity, &item, None, v, mark.as_ref(), now)
+                        .await
+                } else if pass.page_size == 1 {
                     let mark = ShareMark {
                         category_key: &opts.category_key,
                         stage: ShareStage::TaskGen,
@@ -254,6 +302,8 @@ impl AiRunFlow {
                     Ok(insert) => {
                         if insert.ai_result_id.is_some() {
                             summary.inserted += 1;
+                        } else if insert.article_advanced && !insert.reconciled {
+                            summary.screened_out += 1;
                         } else {
                             summary.conflict_skipped += 1;
                         }
@@ -292,7 +342,7 @@ impl AiRunFlow {
             if outcome.handled >= quota {
                 return outcome;
             }
-            if page_len < pass.page_size as usize {
+            if consumed == page_len && page_len < pass.page_size as usize {
                 outcome.exhausted = true;
                 return outcome;
             }
@@ -567,7 +617,8 @@ enum TaskGenSide {
 }
 
 /// State shared by the sides of one task_gen pass.
-struct TaskGenPass {
+struct TaskGenPass<'a> {
+    screening: Option<super::screening::Pass<'a>>,
     page_size: u32,
     window: FreshWindow,
     /// C3 keyset cursor of the backlog (id-ordered) list.

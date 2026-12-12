@@ -24,6 +24,7 @@ pub fn assert_complete(mut names: Vec<String>) {
             "reindex_jobs",
             "rule_versions",
             "run_events",
+            "screening_outcomes",
         ]
     );
 }

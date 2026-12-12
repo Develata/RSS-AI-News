@@ -23,6 +23,7 @@ pub mod recent_entries;
 pub mod reindex;
 pub mod replay;
 pub mod run;
+mod screening;
 pub mod validate_config;
 
 /// Invocation-level checks that must pass before anything with a side effect

@@ -209,3 +209,82 @@ async fn pg_0014_guards_incomplete_backfills_and_preserves_results() {
     verify_0014(ctx.storage_pool()).await;
     ctx.cleanup().await;
 }
+
+async fn screening_down(db: &StoragePool) -> Result<(), MigrateError> {
+    match db {
+        StoragePool::Sqlite(p) => sqlx::migrate!("../../migrations/sqlite").undo(p, 14).await,
+        StoragePool::Postgres(p) => {
+            let mut conn = p.acquire().await.unwrap();
+            let result = sqlx::migrate!("../../migrations/postgres")
+                .undo(&mut *conn, 14)
+                .await;
+            conn.close().await.unwrap();
+            result
+        }
+    }
+}
+async fn screening_up(db: &StoragePool) {
+    match db {
+        StoragePool::Sqlite(p) => {
+            sqlx::migrate!("../../migrations/sqlite")
+                .run_to(15, p)
+                .await
+        }
+        StoragePool::Postgres(p) => {
+            sqlx::migrate!("../../migrations/postgres")
+                .run_to(15, p)
+                .await
+        }
+    }
+    .unwrap();
+}
+
+async fn verify_screening_retention(db: &StoragePool) {
+    screening_down(db).await.unwrap();
+    assert!(!table_exists(db, "screening_outcomes").await.unwrap());
+    screening_up(db).await;
+    execute(db, include_str!("fixtures/v0.7.1/business.sql")).await;
+    execute(db,"INSERT INTO screening_outcomes(article_id,category_key,source_key,route_name,action,
+        workflow,mode,verdict,reason,policy_version,execution_key,rule_fingerprint,created_at)
+        VALUES(100,'ai','source','papers','gate','jev_gate','enforce','skip','rejectable','fixture',
+        'jev:fixture','0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',CURRENT_TIMESTAMP)").await;
+    let error = screening_down(db).await.unwrap_err();
+    assert!(
+        matches!(error, MigrateError::ExecuteMigration(_, 15)),
+        "{error:?}"
+    );
+    assert_eq!(
+        applied_migration_versions(db)
+            .await
+            .unwrap()
+            .last()
+            .copied(),
+        Some(15)
+    );
+    assert_eq!(
+        count(
+            db,
+            "SELECT COUNT(*) FROM screening_outcomes WHERE article_id=100 AND verdict='skip'"
+        )
+        .await,
+        1
+    );
+}
+#[tokio::test]
+async fn sqlite_0015_preserves_first_screen_evidence_on_downgrade() {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let db = StoragePool::Sqlite(pool);
+    screening_up(&db).await;
+    verify_screening_retention(&db).await;
+}
+#[tokio::test]
+#[ignore = "requires Docker PostgreSQL fixture"]
+async fn pg_0015_preserves_first_screen_evidence_on_downgrade() {
+    let ctx = common::pg::make_pg_test_pool().await;
+    verify_screening_retention(ctx.storage_pool()).await;
+    ctx.cleanup().await;
+}

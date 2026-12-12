@@ -130,6 +130,14 @@ const PINNED_UP_MIGRATIONS: &[(&str, &str)] = &[
         "migrations/postgres/0014_ai_backfill_inputs.up.sql",
         "b17c815e8082fb2e73bf36e70db08c62d29fe49f9a239d15de108d2d5d9c9990",
     ),
+    (
+        "migrations/sqlite/0015_screening_outcomes.up.sql",
+        "38b8ca111905f08c0039f0415945b1e0e52655f6f0996d61f77237ca451bd231",
+    ),
+    (
+        "migrations/postgres/0015_screening_outcomes.up.sql",
+        "7a75b87e0777773f7d26f23078231caa11e9aaacc45c18f5511acdb266a96f74",
+    ),
 ];
 
 fn repo_root() -> std::path::PathBuf {

@@ -419,6 +419,38 @@ impl ArticleAiResultRepository for ArticleAiResultRepo {
         }
     }
 
+    async fn release_screened(
+        &self,
+        input: &HashedInput,
+        item: &NewAiResult,
+        category: &str,
+        now: OffsetDateTime,
+    ) -> Result<bool, StorageError> {
+        macro_rules! release {
+            ($begin:expr)=>{{
+                let mut tx=$begin.await?;
+                let changed=sqlx::query(r#"UPDATE articles SET state='ai_pending',updated_at=$1
+                    WHERE id=$2 AND state='publish_skipped'
+                      AND EXISTS (SELECT 1 FROM screening_outcomes s WHERE s.article_id=$2
+                        AND s.mode='enforce' AND s.verdict='skip' AND s.category_key=$3)
+                      AND EXISTS(SELECT 1 FROM feed_entries fe JOIN feed_sources fs ON fs.id=fe.source_id
+                        WHERE fe.id=articles.origin_feed_entry_id AND fs.category_key=$3)
+                      AND NOT EXISTS (SELECT 1 FROM article_ai_results WHERE article_id=$2)"#)
+                    .bind(now).bind(item.article_id).bind(category).execute(&mut *tx).await?;
+                if changed.rows_affected()==0 {tx.rollback().await?;return Ok(false)}
+                sqlx::query(INSERT_BACKFILL_PENDING_SQL).bind(item.article_id).bind(item.prompt_version)
+                    .bind(item.output_schema_version).bind(&item.model_id).bind(&input.json).bind(&input.sha256)
+                    .fetch_one(&mut *tx).await?;
+                tx.commit().await?;
+                Ok(true)
+            }}
+        }
+        match &self.pool {
+            StoragePool::Sqlite(p) => release!(p.begin_with("BEGIN IMMEDIATE")),
+            StoragePool::Postgres(p) => release!(p.begin()),
+        }
+    }
+
     async fn release_success_and_advance_article(
         &self,
         id: i64,
@@ -854,6 +886,15 @@ async fn sqlite_insert_backfill_pending(
     now: OffsetDateTime,
 ) -> Result<InsertPendingOutcome, StorageError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    // Closing a route must not silently re-open a previously blocked article.
+    let held: bool = sqlx::query_scalar(super::article_ai_result_sql::HELD_SCREENING)
+        .bind(item.article_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if held {
+        tx.rollback().await?;
+        return Ok(conflict_outcome(Some("publish_skipped"), false));
+    }
     let inserted_id = sqlx::query_scalar::<_, i64>(INSERT_BACKFILL_PENDING_SQL)
         .bind(item.article_id)
         .bind(item.prompt_version)
@@ -1384,6 +1425,15 @@ async fn pg_insert_backfill_pending(
         .bind(item.article_id)
         .fetch_one(&mut *tx)
         .await?;
+    // Closing a route must not silently re-open a previously blocked article.
+    let held: bool = sqlx::query_scalar(super::article_ai_result_sql::HELD_SCREENING)
+        .bind(item.article_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if held {
+        tx.rollback().await?;
+        return Ok(conflict_outcome(Some("publish_skipped"), false));
+    }
     let inserted_id = sqlx::query_scalar::<_, i64>(INSERT_BACKFILL_PENDING_SQL)
         .bind(item.article_id)
         .bind(item.prompt_version)

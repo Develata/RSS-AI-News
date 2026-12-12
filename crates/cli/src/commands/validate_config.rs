@@ -58,6 +58,11 @@ pub async fn run(cli: &Cli) -> Result<ValidateConfigSummary, CliError> {
     config::audit_ai_credentials(&loaded)?;
     let mut warnings = config::validate::config_warnings(&loaded);
     warnings.extend(decision_warnings(&loaded)?);
+    for c in &loaded.categories {
+        if let Some(w) = super::screening::prepare(&loaded, c)?.and_then(|p| p.warning()) {
+            warnings.push(w);
+        }
+    }
     Ok(ValidateConfigSummary {
         config_dir: cli.config_dir.display().to_string(),
         category_count: loaded.categories.len() as u32,

@@ -69,6 +69,7 @@ pub struct ArticleAiTaskCandidate {
 /// to detect already-enqueued articles in the same read.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BackfillProjection<'a> {
+    pub rescreened_only: bool,
     pub max_input_chars: u32,
     pub prompt_version: i64,
     pub schema: i64,
@@ -454,6 +455,12 @@ WHERE a.state <> 'retired' AND a.id > $1 AND "#,
             $window,
             r#"
   AND fs.category_key = $5
+  AND (NOT $10 OR (
+      a.state='publish_skipped'
+      AND EXISTS(SELECT 1 FROM screening_outcomes s WHERE s.article_id=a.id
+          AND s.category_key=$5 AND s.mode='enforce' AND s.verdict='skip')
+      AND NOT EXISTS(SELECT 1 FROM article_ai_results r WHERE r.article_id=a.id)
+  ))
 ORDER BY a.id ASC
 LIMIT $4
 "#
@@ -911,6 +918,7 @@ async fn sqlite_list_in_window_for_backfill(
         .bind(projection.prompt_version)
         .bind(projection.schema)
         .bind(projection.model)
+        .bind(projection.rescreened_only)
         .fetch_all(pool)
         .await
         .map_err(StorageError::from)
@@ -1142,6 +1150,7 @@ async fn pg_list_in_window_for_backfill(
         .bind(projection.prompt_version)
         .bind(projection.schema)
         .bind(projection.model)
+        .bind(projection.rescreened_only)
         .fetch_all(pool)
         .await
         .map_err(StorageError::from)
