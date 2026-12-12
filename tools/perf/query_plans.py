@@ -13,13 +13,14 @@ SINCE = "2025-12-31T00:00:00Z"
 # Parameter order follows each production constant's numbered placeholders.
 QUERIES = (
     ("feed_entry_sql.rs", "CLAIM_PENDING_FETCH_SQLITE_SQL",
-     ["owner", LEASE_END, NOW, NOW, 5, 50, "[]", NOW]),
+     ["owner", LEASE_END, NOW, NOW, 5, 50, "[]", NOW, None]),
     ("article_ai_result_sql.rs", "CLAIM_AI_PENDING_SQLITE_SQL",
      ["owner", LEASE_END, NOW, NOW, NOW, 3, "ai", 20]),
     ("feed_entry_sql.rs", "LIST_RECENT_FEED_ENTRIES_SQLITE_SQL",
      ["ai", SINCE, 1767225600, 0, None, 0, 80]),
-    ("article.rs", "LIST_ARTICLES_PERSISTED_FOR_AI_TASK_GEN_SQL", [0, "ai", 50]),
-    ("publish_item.rs", "SELECT_AI_PATH_CANDIDATES_SQL", [30, "ai", SINCE, NOW, 30]),
+    ("article.rs", "LIST_FRESH_FOR_AI_TASK_GEN_SQLITE_SQL", ["ai", SINCE, NOW, 50, 0]),
+    ("select_publish_ai.sql", "SELECT_AI_PATH_SQLITE_SQL",
+     [30, "ai", "2025-12-31T00:00:00", "2026-01-02T00:00:00.000000000", 30]),
     ("raw_artifact.rs", "SELECT_RAW_ARTIFACT_BY_KEY_SQL", ["html_payload", "1"]),
     ("publish_record_sql.rs", "CLAIM_PUBLISH_SQLITE_SQL",
      ["owner", LEASE_END, NOW, "rendered", NOW, 5, 1]),
@@ -70,15 +71,41 @@ def seed_fixture(db):
     db.execute("ANALYZE")
 
 
+def publish_ai_statement(dialect):
+    directory = ROOT / "crates/storage/src/repo"
+    if dialect == "sqlite":
+        prefix = (directory / "publish_entries.sqlite.sql").read_text()
+    elif dialect == "pg":
+        macro = (directory / "mod.rs").read_text()
+        prefix = re.search(r'\(pg\) => \{\s*"(WITH publish_entries.*?)"', macro, re.S)[1]
+        prefix = prefix.replace("\\\n", " ")
+    else:
+        raise ValueError(f"unknown SQL dialect {dialect}")
+    declarations = (directory / "publish_item.rs").read_text()
+    join, alias = re.search(
+        rf'select_publish_ai!\(\s*{dialect},\s*"([^"]*)",\s*"([^"]*)",?\s*\)',
+        declarations,
+    ).groups()
+    return "".join((
+        prefix, (directory / "select_publish_ai.sql").read_text(), join,
+        (directory / "select_publish_ai_winner.sql").read_text(), alias,
+        (directory / "select_publish_ai_window.sql").read_text(),
+    ))
+
+
 def explain(db, filename, name, values):
-    source = (ROOT / "crates/storage/src/repo" / filename).read_text()
-    match = re.search(r"const " + re.escape(name) + r': &str = r#"(.*?)"#;',
-                      source, re.DOTALL)
-    if match is None:
-        return {"query": name, "error": "constant not found"}
+    if filename == "select_publish_ai.sql":
+        statement = publish_ai_statement("sqlite")
+    else:
+        source = (ROOT / "crates/storage/src/repo" / filename).read_text()
+        match = re.search(r"const " + re.escape(name) + r': &str = r#"(.*?)"#;',
+                          source, re.DOTALL)
+        if match is None:
+            return {"query": name, "error": "constant not found"}
+        statement = match[1]
     params = {str(index): value for index, value in enumerate(values, start=1)}
     try:
-        rows = db.execute("EXPLAIN QUERY PLAN " + match[1], params)
+        rows = db.execute("EXPLAIN QUERY PLAN " + statement, params)
         return {"query": name, "plan": [row[3] for row in rows]}
     except sqlite3.Error as error:
         return {"query": name, "error": str(error)}
