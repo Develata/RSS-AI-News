@@ -2,7 +2,7 @@
 //! 在真实 PG 16-alpine 容器上能：
 //!   1. 启容器（首次）/ 复用容器（二次）
 //!   2. CREATE 独立 schema
-//!   3. 在该 schema 内 apply 全量 migration（12 张用户表 + `_sqlx_migrations`）
+//!   3. 在该 schema 内 apply 全量 migration 并核对每张表名
 //!   4. 两个并发 `PgTestContext` 互相不可见对方建的表
 //!
 //! 这条 smoke 是 P3-C-1..P3-C-4 所有 PG-only 测试的前置依赖。fixture 一旦
@@ -11,6 +11,8 @@
 //! 默认 `#[ignore]`，需要 docker。
 
 mod common;
+#[path = "common/migration_tables.rs"]
+mod migration_tables;
 
 use common::pg::make_pg_test_pool;
 use sqlx::Row;
@@ -33,20 +35,16 @@ async fn pg_fixture_creates_isolated_schema_with_full_migrations() {
         "search_path={search_path:?} should include schema={schema:?}"
     );
 
-    // 2) 该 schema 下用户表数 = 13（0001+0002 共建 10 张，0006 加 2 张，0009 加
-    //    ai_fresh_share_state），加 `_sqlx_migrations` = 14
-    let table_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::BIGINT FROM information_schema.tables \
+    // 2) 该 schema 必须含有本次构建的全部表
+    let names = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.tables \
          WHERE table_schema = $1 AND table_type = 'BASE TABLE'",
     )
     .bind(&schema)
-    .fetch_one(pool)
+    .fetch_all(pool)
     .await
-    .expect("count tables in per-test schema");
-    assert_eq!(
-        table_count, 14,
-        "per-test schema should contain 13 user tables (10 core + 2 decision-run, ADR 0011, + ai_fresh_share_state) + _sqlx_migrations, got {table_count}"
-    );
+    .expect("list tables in per-test schema");
+    migration_tables::assert_complete(names);
 
     // 3) `public` schema 必须为空（migration 没污染默认 schema）
     let public_user_tables: i64 = sqlx::query_scalar(

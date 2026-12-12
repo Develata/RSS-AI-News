@@ -7,6 +7,8 @@
 //! attempt may charge the stage budget or drop the recovery mark.
 
 mod common;
+#[path = "publish_remote_recovery/resume.rs"]
+mod resume;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -899,6 +901,71 @@ fn db_corruption() -> StorageError {
 
 #[async_trait]
 impl PublishRecordRepository for UnrecordedReceipts {
+    async fn lock_local_install(
+        &self,
+        id: i64,
+        temp: &str,
+        path: &str,
+    ) -> Result<rss_ai_news_storage::LocalInstallDecision, StorageError> {
+        self.inner.lock_local_install(id, temp, path).await
+    }
+    async fn find_remote_destination_holder_exact(
+        &self,
+        member: &WriteAuthorization<'_>,
+    ) -> Result<Option<i64>, StorageError> {
+        self.inner
+            .find_remote_destination_holder_exact(member)
+            .await
+    }
+    async fn create_if_new_with_inputs(
+        &self,
+        item: &NewPublishRecord,
+        inputs: &str,
+    ) -> Result<Option<i64>, StorageError> {
+        self.inner.create_if_new_with_inputs(item, inputs).await
+    }
+    async fn frozen_inputs(&self, id: i64) -> Result<Option<String>, StorageError> {
+        self.inner.frozen_inputs(id).await
+    }
+    async fn rendered_artifact(
+        &self,
+        id: i64,
+    ) -> Result<Option<rss_ai_news_storage::StoredRenderArtifact>, StorageError> {
+        self.inner.rendered_artifact(id).await
+    }
+    async fn rendered_artifact_metadata(
+        &self,
+        id: i64,
+    ) -> Result<Option<rss_ai_news_storage::StoredRenderArtifactMetadata>, StorageError> {
+        self.inner.rendered_artifact_metadata(id).await
+    }
+    async fn commit_rendered_artifact(
+        &self,
+        id: i64,
+        owner: &str,
+        now: OffsetDateTime,
+        artifact: &rss_ai_news_storage::NewRenderArtifact<'_>,
+    ) -> Result<bool, StorageError> {
+        self.inner
+            .commit_rendered_artifact(id, owner, now, artifact)
+            .await
+    }
+    async fn commit_local_store_exact(
+        &self,
+        commit: &LocalStoreCommit<'_>,
+    ) -> Result<LocalStoreOutcome, StorageError> {
+        self.inner.commit_local_store_exact(commit).await
+    }
+    async fn authorize_remote_write_exact(
+        &self,
+        owner: &str,
+        members: &[WriteAuthorization<'_>],
+        now: OffsetDateTime,
+    ) -> Result<AuthorizeOutcome, StorageError> {
+        self.inner
+            .authorize_remote_write_exact(owner, members, now)
+            .await
+    }
     async fn create_if_new(&self, item: &NewPublishRecord) -> Result<Option<i64>, StorageError> {
         self.inner.create_if_new(item).await
     }
@@ -4119,23 +4186,25 @@ async fn settle_reports_every_legacy_record_and_counts_what_it_caps() {
     let (_dir, pool) = make_test_pool().await;
     let first = seed_stored_local(&pool).await;
     make_failed_unknown(&pool, first, None, None).await;
-    let copy = |n: i64| {
+    let copy = |range: std::ops::Range<i64>| {
         let pool = pool.clone();
         async move {
-            let id: i64 = sqlx::query_scalar(
-                "INSERT INTO publish_records (idempotency_key, category_key, report_date, \
+            let mut tx = pool.begin().await.unwrap();
+            for n in range {
+                let id: i64 = sqlx::query_scalar(
+                    "INSERT INTO publish_records (idempotency_key, category_key, report_date, \
                  target_timezone, render_version, selection_policy_version, state, remote_target, \
                  last_error_kind, local_stored_at) SELECT 'legacy-copy-' || ?, category_key, \
                  report_date, target_timezone, render_version, selection_policy_version, 'failed', \
                  remote_target, last_error_kind, local_stored_at FROM publish_records WHERE id = ? \
                  RETURNING id",
-            )
-            .bind(n)
-            .bind(first)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-            sqlx::query(
+                )
+                .bind(n)
+                .bind(first)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+                sqlx::query(
                 "INSERT INTO publish_items (publish_record_id, position, article_id, \
                  article_ai_result_id, frozen_title, frozen_summary, frozen_tags_json, frozen_score, \
                  frozen_canonical_link, frozen_source_display_name) SELECT ?, position, article_id, \
@@ -4145,14 +4214,14 @@ async fn settle_reports_every_legacy_record_and_counts_what_it_caps() {
             )
             .bind(id)
             .bind(first)
-            .execute(&pool)
+            .execute(&mut *tx)
             .await
             .unwrap();
+            }
+            tx.commit().await.unwrap();
         }
     };
-    for n in 0..60 {
-        copy(n).await;
-    }
+    copy(0..60).await;
     let target = SettleTarget::new(vec![], vec![]);
 
     flow_for(&pool, target.clone(), None, 3, 30)
@@ -4168,9 +4237,7 @@ async fn settle_reports_every_legacy_record_and_counts_what_it_caps() {
     );
     assert!(target.lookups().is_empty());
 
-    for n in 60..520 {
-        copy(n).await;
-    }
+    copy(60..520).await;
     sqlx::query("DELETE FROM run_events")
         .execute(&pool)
         .await

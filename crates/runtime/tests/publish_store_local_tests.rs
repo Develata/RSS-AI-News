@@ -416,6 +416,7 @@ struct Interrupted {
     inner: LocalFsTarget,
     die_after_staging: bool,
     fail_renames: std::sync::atomic::AtomicUsize,
+    rename_gate: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
 }
 
 impl Interrupted {
@@ -424,6 +425,7 @@ impl Interrupted {
             inner: LocalFsTarget::new(dir.to_path_buf()),
             die_after_staging: true,
             fail_renames: std::sync::atomic::AtomicUsize::new(0),
+            rename_gate: None,
         })
     }
 
@@ -432,6 +434,7 @@ impl Interrupted {
             inner: LocalFsTarget::new(dir.to_path_buf()),
             die_after_staging: false,
             fail_renames: std::sync::atomic::AtomicUsize::new(times),
+            rename_gate: None,
         })
     }
 }
@@ -475,6 +478,10 @@ impl rss_ai_news_publish::PublishTarget for Interrupted {
         local_path: &str,
     ) -> Result<rss_ai_news_publish::StagedRename, rss_ai_news_publish::PublishError> {
         use std::sync::atomic::Ordering;
+        if let Some(gate) = &self.rename_gate {
+            gate.0.notify_one();
+            gate.1.notified().await;
+        }
         if self
             .fail_renames
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
@@ -662,6 +669,87 @@ async fn a_superseded_pending_rename_is_discarded() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "newer report");
     assert_eq!(pending_rename(&pool, older).await, None);
     assert!(!Path::new(&temp).exists(), "discarded");
+}
+
+#[tokio::test]
+async fn a_delayed_local_install_cannot_overwrite_a_later_committed_report() {
+    let (_dir, pool) = make_test_pool().await;
+    let older = seed_rendered_publish_record(&pool, None, fixed_time()).await;
+    let newer = seed_rendered_publish_record(&pool, None, fixed_time()).await;
+    let output = tempfile::tempdir().unwrap();
+    let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    let mut delayed = Interrupted::fails_renames(output.path(), 0);
+    Arc::get_mut(&mut delayed).unwrap().rename_gate = Some(gate.clone());
+    let older_flow = flow(pool.clone(), delayed);
+    let newer_flow = flow(
+        pool.clone(),
+        Arc::new(LocalFsTarget::new(output.path().into())),
+    );
+    let mut first = store_opts(fixed_time());
+    first.report_title = "FIRST REPORT".into();
+    first.path_template = Some("latest.md".into());
+    let mut second = first.clone();
+    second.report_title = "SECOND REPORT".into();
+    let deadline = std::time::Duration::from_secs(10);
+    let install_newer = async {
+        gate.0.notified().await;
+        let mut install = std::pin::pin!(newer_flow.store_local_record(newer, second));
+        // Give the unprotected implementation time to install the newer file first.
+        let concurrent =
+            tokio::time::timeout(std::time::Duration::from_millis(500), &mut install).await;
+        gate.1.notify_one();
+        match concurrent {
+            Ok(result) => result,
+            Err(_) => install.await,
+        }
+    };
+    let (older_result, newer_result) = tokio::time::timeout(deadline, async {
+        tokio::join!(older_flow.store_local_record(older, first), install_newer)
+    })
+    .await
+    .unwrap();
+    assert_eq!(older_result.status, PublishStoreLocalStatus::PublishedLocal);
+    assert_eq!(newer_result.status, PublishStoreLocalStatus::PublishedLocal);
+    let bytes = std::fs::read_to_string(output.path().join("latest.md")).unwrap();
+    assert!(
+        bytes.contains("SECOND REPORT") && !bytes.contains("FIRST REPORT"),
+        "{bytes}"
+    );
+    assert_eq!(pending_rename(&pool, older).await, None);
+    assert_eq!(pending_rename(&pool, newer).await, None);
+}
+
+#[tokio::test]
+async fn cancelling_the_caller_preserves_the_installation_lock_until_rename_is_acknowledged() {
+    let (_dir, pool) = make_test_pool().await;
+    let id = seed_rendered_publish_record(&pool, None, fixed_time()).await;
+    let output = tempfile::tempdir().unwrap();
+    let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    let mut delayed = Interrupted::fails_renames(output.path(), 0);
+    Arc::get_mut(&mut delayed).unwrap().rename_gate = Some(gate.clone());
+    let flow = flow(pool.clone(), delayed);
+    let mut opts = store_opts(fixed_time());
+    opts.path_template = Some("latest.md".into());
+    let mut caller = Box::pin(flow.store_local_record(id, opts));
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::select! {
+            () = gate.0.notified() => {}
+            _ = &mut caller => panic!("caller returned before installation"),
+        }
+        assert!(pending_rename(&pool, id).await.is_some());
+        drop(caller);
+        gate.1.notify_one();
+        while pending_rename(&pool, id).await.is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("installation must finish even when the waiting caller is dropped");
+    assert!(
+        std::fs::read_to_string(output.path().join("latest.md"))
+            .unwrap()
+            .contains("Daily AI")
+    );
 }
 
 fn flow(pool: SqlitePool, target: Arc<dyn rss_ai_news_publish::PublishTarget>) -> PublishFlow {
@@ -883,8 +971,36 @@ async fn pending_renames_beyond_one_pass_are_counted() {
     let output_dir = tempfile::tempdir().unwrap();
     let dir = std::fs::canonicalize(output_dir.path()).unwrap();
     let old = OffsetDateTime::now_utc() - time::Duration::hours(1);
+    // The maintenance limit is per pending path. Freeze a real record once,
+    // then clone the same fixture with distinct report and staging paths.
+    let first = seed_rendered_publish_record(&pool, None, rendered_at).await;
+    let mut tx = pool.begin().await.unwrap();
     for n in 0..502 {
-        let id = seed_rendered_publish_record(&pool, None, rendered_at).await;
+        let id = if n == 0 {
+            first
+        } else {
+            let id:i64=sqlx::query_scalar(
+                "INSERT INTO publish_records (idempotency_key,category_key,report_date,target_timezone,
+                    render_version,selection_policy_version,state,snapshot_frozen_at,rendered_at)
+                 SELECT 'rename-'||?,category_key,report_date,target_timezone,render_version,
+                    selection_policy_version,'rendered',snapshot_frozen_at,rendered_at
+                 FROM publish_records WHERE id=? RETURNING id"
+            ).bind(n).bind(first).fetch_one(&mut *tx).await.unwrap();
+            sqlx::query(
+                "INSERT INTO publish_items(publish_record_id,position,article_id,
+                article_ai_result_id,frozen_title,frozen_summary,frozen_tags_json,frozen_score,
+                frozen_canonical_link,frozen_source_display_name)
+                SELECT ?,position,article_id,article_ai_result_id,frozen_title,frozen_summary,
+                    frozen_tags_json,frozen_score,frozen_canonical_link,frozen_source_display_name
+                FROM publish_items WHERE publish_record_id=?",
+            )
+            .bind(id)
+            .bind(first)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            id
+        };
         sqlx::query(
             "UPDATE publish_records SET state = 'published_local', local_path = ?, \
              local_pending_rename = ?, local_stored_at = ? WHERE id = ?",
@@ -901,10 +1017,20 @@ async fn pending_renames_beyond_one_pass_are_counted() {
         )
         .bind(old)
         .bind(id)
-        .execute(&pool)
+        .execute(&mut *tx)
         .await
         .unwrap();
     }
+    tx.commit().await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM publish_records WHERE local_pending_rename IS NOT NULL"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        502
+    );
     let flow = short_lease_flow(
         pool.clone(),
         Arc::new(LocalFsTarget::new(output_dir.path().to_path_buf())),

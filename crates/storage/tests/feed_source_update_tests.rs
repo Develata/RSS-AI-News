@@ -11,6 +11,68 @@ const SEEDED: rss_ai_news_storage::FeedEndpoint<'static> = rss_ai_news_storage::
 
 use common::{make_test_pool, seed_source};
 
+#[tokio::test]
+async fn stale_config_sync_preserves_the_latest_representation_and_upgrade_keeps_history_retryable()
+{
+    let (_dir, pool) = make_test_pool().await;
+    let id = seed_source(&pool).await;
+    let repo = FeedSourceRepo::new(pool.clone());
+    let mut config_snapshot = repo.find_by_id(id).await.unwrap().unwrap();
+    let mut complete_source = config_snapshot.clone();
+    complete_source.source_key = "complete".into();
+    complete_source.etag = Some("complete-feed".into());
+    let complete_id = repo.upsert(&complete_source).await.unwrap();
+    let now = OffsetDateTime::now_utc();
+    let receipt = rss_ai_news_storage::FeedRepresentation {
+        etag: Some("partial-feed"),
+        last_modified: Some("partial-date"),
+        newest_omitted_unix_s: Some(123),
+    };
+    assert!(
+        repo.record_representation(id, SEEDED, receipt, now, now)
+            .await
+            .unwrap()
+    );
+    config_snapshot.display_name = "Renamed during fetch".into();
+    assert_eq!(repo.upsert_config(&config_snapshot).await.unwrap(), id);
+    let updated = repo.find_by_id(id).await.unwrap().unwrap();
+    assert_eq!(updated.display_name, config_snapshot.display_name);
+    assert_eq!(updated.etag.as_deref(), receipt.etag);
+    assert_eq!(updated.last_modified.as_deref(), receipt.last_modified);
+    assert_eq!(updated.newest_omitted_unix_s, Some(123));
+    let migrator = sqlx::migrate!("../../migrations/sqlite");
+    migrator.undo(&pool, 12).await.unwrap();
+    let validators: (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT etag, last_modified FROM feed_sources WHERE id = ?")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(validators, (None, None));
+    migrator.run(&pool).await.unwrap();
+    let complete = repo.find_by_id(complete_id).await.unwrap().unwrap();
+    assert_eq!(complete.etag.as_deref(), Some("complete-feed"));
+    assert_eq!(complete.newest_omitted_unix_s, None);
+    assert!(
+        repo.record_representation(id, SEEDED, receipt, now, now)
+            .await
+            .unwrap()
+    );
+    config_snapshot.feed_url = "https://example.test/moved".into();
+    repo.upsert_config(&config_snapshot).await.unwrap();
+    let moved = repo.find_by_id(id).await.unwrap().unwrap();
+    assert_eq!(
+        (moved.etag, moved.last_modified, moved.newest_omitted_unix_s),
+        (None, None, None)
+    );
+    assert!(
+        !repo
+            .record_representation(id, SEEDED, receipt, now, now)
+            .await
+            .unwrap()
+    );
+}
+
 type SourceFetchState = (
     Option<String>,
     Option<String>,

@@ -367,7 +367,8 @@ async fn process_run_start_maintenance_reclaims_then_sweeps_exhausted_row() {
     let (_dir, pool) = make_test_pool().await;
     let article_id = seed_persisted_article(&pool, "ai-exhaust-sweep", "title", "body").await;
     let client = Arc::new(MockAiClient::default());
-    let flow = flow(pool.clone(), Arc::clone(&client));
+    let metrics = Arc::new(rss_ai_news_observability::InMemoryMetrics::default());
+    let flow = flow(pool.clone(), Arc::clone(&client)).with_metrics(Some(metrics.clone()));
     flow.task_gen(&opts()).await;
     let ai_result_id = ai_result_id_by_article(&pool, article_id).await;
     let expired = OffsetDateTime::now_utc() - Duration::seconds(120);
@@ -404,6 +405,12 @@ async fn process_run_start_maintenance_reclaims_then_sweeps_exhausted_row() {
     .expect("retry_budget_swept event should exist");
     assert_eq!(swept_severity, "warn");
     assert!(swept_context.contains(r#""count":1"#));
+    let table = &[("table", "article_ai_results")];
+    assert_eq!(metrics.counter_total("rss_lease_reclaimed_total", table), 1);
+    assert_eq!(
+        metrics.counter_total("rss_retry_budget_swept_total", table),
+        1
+    );
 }
 
 #[tokio::test]

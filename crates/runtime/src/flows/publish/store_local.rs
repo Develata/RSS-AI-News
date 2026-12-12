@@ -2,7 +2,7 @@
 
 use rss_ai_news_domain::error::ClassifiedError;
 use rss_ai_news_publish::{PublishError, StagedRename};
-use rss_ai_news_report::RenderConfig;
+use rss_ai_news_report::{RenderConfig, ReportError};
 use rss_ai_news_storage::{
     ClaimRequest, LocalPathHolder, LocalStoreCommit, LocalStoreOutcome, PublishAdvanceExtras,
     PublishState, PublishTimestampField, TerminalAdvanceOutcome, TerminalAdvanceStatus,
@@ -11,6 +11,7 @@ use rss_ai_news_storage::{
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
 
+use super::artifact::{DeliveryTarget, report_for_delivery};
 use super::dto::{PublishStoreLocalOptions, PublishStoreLocalOutcome, PublishStoreLocalStatus};
 use super::{OwnershipGuard, PublishFlow, render_templates_from_ctx, rendered_timestamp};
 use crate::RuntimeError;
@@ -116,7 +117,7 @@ pub(super) struct RenamePass {
 
 impl PublishFlow {
     pub async fn store_local(&self, opts: PublishStoreLocalOptions) -> PublishStoreLocalOutcome {
-        self.store_local_record_inner(None, opts).await
+        self.store_local_record_inner(None, Some(opts)).await
     }
 
     pub async fn store_local_record(
@@ -124,15 +125,20 @@ impl PublishFlow {
         publish_record_id: i64,
         opts: PublishStoreLocalOptions,
     ) -> PublishStoreLocalOutcome {
-        self.store_local_record_inner(Some(publish_record_id), opts)
+        self.store_local_record_inner(Some(publish_record_id), Some(opts))
             .await
+    }
+
+    pub(super) async fn store_local_record_exact(&self, id: i64) -> PublishStoreLocalOutcome {
+        self.store_local_record_inner(Some(id), None).await
     }
 
     async fn store_local_record_inner(
         &self,
         publish_record_id: Option<i64>,
-        opts: PublishStoreLocalOptions,
+        opts: Option<PublishStoreLocalOptions>,
     ) -> PublishStoreLocalOutcome {
+        let exact = opts.is_none();
         let emitter = RunEventEmitter {
             run_id: &self.ctx.run.run_id,
             stage: "publish",
@@ -141,7 +147,9 @@ impl PublishFlow {
 
         // W15 §5：publish CLI 断点续跑时 store_local 可能是本次 run 的首次
         // claim（record 停在 rendered），同样接 ① + ②（codex W15-P4 复审）。
-        self.run_publish_maintenance(&emitter).await;
+        if opts.is_some() {
+            self.run_publish_maintenance(&emitter).await;
+        }
 
         let now = OffsetDateTime::now_utc();
         let owner = build_owner_id();
@@ -222,63 +230,44 @@ impl PublishFlow {
             }
         }
 
-        let render_config = RenderConfig {
-            category_display_name: opts.category_display_name,
-            report_title: opts.report_title,
-            generated_at: rendered_timestamp(claimed.rendered_at, opts.generated_at),
-            templates: render_templates_from_ctx(&self.ctx, opts.path_template.as_deref()),
+        let legacy = || {
+            opts.map(|opts| RenderConfig {
+                category_display_name: opts.category_display_name,
+                report_title: opts.report_title,
+                generated_at: rendered_timestamp(claimed.rendered_at, opts.generated_at),
+                templates: render_templates_from_ctx(&self.ctx, opts.path_template.as_deref()),
+            })
         };
-        let report = match rss_ai_news_report::rebuild_markdown(
-            self.ctx.publish_record_repo.as_ref(),
-            self.ctx.publish_item_repo.as_ref(),
-            claimed.id,
-            &render_config,
-        )
-        .await
-        {
-            Ok(report) => report,
-            Err(error) => {
-                self.fail_claimed(claimed.id, &owner, &error, PHASE, now, &emitter)
-                    .await;
-                return PublishStoreLocalOutcome {
-                    publish_record_id: claimed.id,
-                    status: PublishStoreLocalStatus::Failed {
-                        error_kind: error.error_kind().to_string(),
-                    },
-                    local_path: None,
-                    item_count: 0,
-                };
-            }
-        };
+        let (report, article_ids) =
+            match report_for_delivery(&self.ctx, &claimed, DeliveryTarget::Local, legacy).await {
+                Ok(report) => report,
+                Err(error) => {
+                    if let ReportError::FrozenEvidence(message) = &error {
+                        self.release_evidence_refusal(
+                            claimed.id,
+                            &owner,
+                            PublishState::Rendered,
+                            message,
+                            false,
+                            &emitter,
+                        )
+                        .await;
+                    } else {
+                        self.fail_claimed(claimed.id, &owner, &error, PHASE, now, &emitter)
+                            .await;
+                    }
+                    return PublishStoreLocalOutcome {
+                        publish_record_id: claimed.id,
+                        status: PublishStoreLocalStatus::Failed {
+                            error_kind: error.error_kind().to_string(),
+                        },
+                        local_path: None,
+                        item_count: 0,
+                    };
+                }
+            };
 
-        let items = match self
-            .ctx
-            .publish_item_repo
-            .list_by_publish_record(claimed.id)
-            .await
-        {
-            Ok(items) => items,
-            Err(error) => {
-                self.release_classified_failure(
-                    claimed.id,
-                    &owner,
-                    &error,
-                    "store_local.list_items",
-                    now,
-                    &emitter,
-                )
-                .await;
-                return PublishStoreLocalOutcome {
-                    publish_record_id: claimed.id,
-                    status: PublishStoreLocalStatus::Failed {
-                        error_kind: error.error_kind().to_string(),
-                    },
-                    local_path: None,
-                    item_count: 0,
-                };
-            }
-        };
-        let item_count = items.len() as u32;
+        let item_count = article_ids.len() as u32;
 
         // B2 / R8 D2: the report is written to a temp file next to its final
         // path; one transaction then checks that no record of another
@@ -306,6 +295,25 @@ impl PublishFlow {
                 Some(staged.temp_path),
                 PublishAdvanceExtras::default(),
             ),
+            None if exact => {
+                self.release_evidence_refusal(
+                    claimed.id,
+                    &owner,
+                    PublishState::Rendered,
+                    "local target cannot stage a write before checking path ownership",
+                    false,
+                    &emitter,
+                )
+                .await;
+                return PublishStoreLocalOutcome {
+                    publish_record_id: claimed.id,
+                    status: PublishStoreLocalStatus::Failed {
+                        error_kind: "frozen_publish_evidence".into(),
+                    },
+                    local_path: None,
+                    item_count,
+                };
+            }
             None => {
                 // A target that cannot stage writes in place first.
                 match self.ctx.publish_target_local.publish(&report).await {
@@ -329,11 +337,7 @@ impl PublishFlow {
             }
         };
         let local_only = claimed.remote_target.is_none();
-        let promote_article_ids: Vec<i64> = if local_only {
-            items.into_iter().map(|item| item.article_id).collect()
-        } else {
-            Vec::new()
-        };
+        let promote_article_ids: Vec<i64> = if local_only { article_ids } else { Vec::new() };
         let Some(local_path) = local_path else {
             // No local file (a target that records none): nothing to hold.
             return self
@@ -354,23 +358,25 @@ impl PublishFlow {
         } else {
             PublishState::StoredLocal
         };
-        let committed = self
-            .ctx
-            .publish_record_repo
-            .commit_local_store(&LocalStoreCommit {
-                id: claimed.id,
-                owner: &owner,
-                category_key: &claimed.category_key,
-                local_path: &local_path,
-                pending_rename: pending_rename.as_deref(),
-                to,
-                promote_article_ids,
-                extras,
-                // R9 Q7: the commit's own time (the storage orders it after
-                // the path's earlier stores), not the claim's.
-                now: OffsetDateTime::now_utc(),
-            })
-            .await;
+        let commit = LocalStoreCommit {
+            id: claimed.id,
+            owner: &owner,
+            category_key: &claimed.category_key,
+            local_path: &local_path,
+            pending_rename: pending_rename.as_deref(),
+            to,
+            promote_article_ids,
+            extras,
+            // R9 Q7: the commit's own time (the storage orders it after
+            // the path's earlier stores), not the claim's.
+            now: OffsetDateTime::now_utc(),
+        };
+        let repo = self.ctx.publish_record_repo.as_ref();
+        let committed = if exact {
+            repo.commit_local_store_exact(&commit).await
+        } else {
+            repo.commit_local_store(&commit).await
+        };
         let discard = || async {
             if let Some(temp) = &pending_rename {
                 self.ctx
@@ -397,6 +403,7 @@ impl PublishFlow {
                         &local_path,
                         &holder,
                         item_count,
+                        exact,
                         now,
                         &emitter,
                     )
@@ -457,9 +464,7 @@ impl PublishFlow {
         emitter: &RunEventEmitter<'_>,
     ) -> Option<RenameLeftReason> {
         match self
-            .ctx
-            .publish_target_local
-            .commit_staged_local(temp, local_path)
+            .install_committed_local(publish_record_id, temp, local_path)
             .await
         {
             Ok(StagedRename::Missing) => {
@@ -489,27 +494,7 @@ impl PublishFlow {
                     .await;
                 Some(RenameLeftReason::ReportMissing)
             }
-            Ok(StagedRename::Renamed | StagedRename::AlreadyInPlace) => {
-                match self
-                    .ctx
-                    .publish_record_repo
-                    .clear_pending_rename(publish_record_id, temp)
-                    .await
-                {
-                    Ok(_) => None,
-                    Err(error) => {
-                        tracing::warn!(
-                            publish_record_id,
-                            ?error,
-                            "pending rename done but not cleared; the next run clears it"
-                        );
-                        Some(RenameLeftReason::Failed(format!(
-                            "renamed, but the mark was not cleared: {}",
-                            error.display_user()
-                        )))
-                    }
-                }
-            }
+            Ok(StagedRename::Renamed | StagedRename::AlreadyInPlace) => None,
             Err(error) => {
                 emitter
                     .emit(
@@ -521,17 +506,17 @@ impl PublishFlow {
                             "report recorded but not yet in place at {local_path}: {}; later \
                              maintenance runs retry it; while the cause of a refusal remains the \
                              mark stays, unless a newer commit of the same path supersedes it",
-                            error.display_user()
+                            error.message
                         ),
                         Some(json!({
                             "phase": "store_local",
                             "local_path": local_path,
                             "temp_path": temp,
-                            "error_kind": error.error_kind(),
+                            "error_kind": error.kind,
                         })),
                     )
                     .await;
-                Some(RenameLeftReason::Failed(error.display_user()))
+                Some(RenameLeftReason::Failed(error.message))
             }
         }
     }
@@ -575,32 +560,6 @@ impl PublishFlow {
                 .await;
         }
         for rename in pending {
-            if rename.superseded {
-                self.ctx
-                    .publish_target_local
-                    .discard_staged_local(&rename.temp_path)
-                    .await;
-                if let Err(error) = self
-                    .ctx
-                    .publish_record_repo
-                    .clear_pending_rename(rename.id, &rename.temp_path)
-                    .await
-                {
-                    tracing::warn!(
-                        publish_record_id = rename.id,
-                        ?error,
-                        "pending rename not cleared"
-                    );
-                    pass.left.insert(
-                        rename.id,
-                        RenameLeftReason::Failed(format!(
-                            "superseded, but the mark was not cleared: {}",
-                            error.display_user()
-                        )),
-                    );
-                }
-                continue;
-            }
             if let Some(reason) = self
                 .finish_pending_rename(rename.id, &rename.temp_path, &rename.local_path, emitter)
                 .await
@@ -803,19 +762,36 @@ impl PublishFlow {
         local_path: &str,
         holder: &LocalPathHolder,
         item_count: u32,
+        exact: bool,
         now: OffsetDateTime,
         emitter: &RunEventEmitter<'_>,
     ) -> PublishStoreLocalOutcome {
-        let message = format!(
-            "local path {local_path} already holds the report of category {} (publish record \
+        let message = if exact {
+            format!(
+                "local path {local_path} is held by publish record {} (category {}); record {publish_record_id} keeps its frozen snapshot",
+                holder.id, holder.category_key
+            )
+        } else {
+            format!(
+                "local path {local_path} already holds the report of category {} (publish record \
              {}); category {category_key} would overwrite it. Add {{category_key}} to the path \
              template so each category writes its own files",
-            holder.category_key, holder.id
-        );
-        if let Err(persist_err) = self
-            .ctx
-            .publish_record_repo
-            .release_permanent_failure(
+                holder.category_key, holder.id
+            )
+        };
+        let repo = self.ctx.publish_record_repo.as_ref();
+        let released = if exact {
+            repo.release_ownership_conflict(
+                publish_record_id,
+                owner,
+                PublishState::Rendered,
+                &message,
+                LOCAL_PATH_CONFLICT,
+                now,
+            )
+            .await
+        } else {
+            repo.release_permanent_failure(
                 publish_record_id,
                 owner,
                 &message,
@@ -825,12 +801,13 @@ impl PublishFlow {
                 now,
             )
             .await
-        {
+        };
+        if let Err(persist_err) = released {
             tracing::warn!(
                 publish_record_id,
                 phase = "store_local.local_path_check",
                 ?persist_err,
-                "release_permanent_failure 持久化失败；lease 回收仍可兜底"
+                "local path refusal could not be recorded"
             );
         }
         emitter

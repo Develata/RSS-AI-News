@@ -12,17 +12,17 @@ use rss_ai_news_publish::{
     PublishError, PublishTarget, PublishedArtifact, REMOTE_WRITE_UNVERIFIED_KIND, WriteGuard,
     with_request_deadline,
 };
-use rss_ai_news_report::{RenderConfig, ReportError, load_frozen_items, render_markdown};
+use rss_ai_news_report::{RenderConfig, ReportError};
 use rss_ai_news_storage::{
-    AuthorizeOutcome, ClaimRequest, ClaimedPublishRecord, PublishAdvanceExtras,
-    PublishItemRepository, PublishState, PublishTimestampField, TerminalAdvanceOutcome,
-    TerminalAdvanceStatus, UnverifiedWriteUpdate, WriteAuthorization, build_owner_id,
-    lease_expires_at,
+    AuthorizeOutcome, ClaimRequest, ClaimedPublishRecord, PublishAdvanceExtras, PublishState,
+    PublishTimestampField, TerminalAdvanceOutcome, TerminalAdvanceStatus, UnverifiedWriteUpdate,
+    WriteAuthorization, build_owner_id, lease_expires_at,
 };
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
 use tokio::time::Instant;
 
+use super::artifact::{DeliveryTarget, report_for_delivery};
 use super::dto::{
     PublishRemoteBatchOptions, PublishRemoteBatchOutcome, PublishRemoteOptions,
     PublishRemoteOutcome, PublishRemoteStatus,
@@ -445,6 +445,7 @@ struct LeaseGuard<'a> {
     repo: &'a dyn rss_ai_news_storage::PublishRecordRepository,
     owner: &'a str,
     members: Vec<GuardMember>,
+    exact: bool,
     authorizations: std::sync::atomic::AtomicUsize,
     refusal: std::sync::Mutex<Option<GuardRefusal>>,
 }
@@ -454,11 +455,13 @@ impl<'a> LeaseGuard<'a> {
         repo: &'a dyn rss_ai_news_storage::PublishRecordRepository,
         owner: &'a str,
         members: Vec<GuardMember>,
+        exact: bool,
     ) -> Self {
         Self {
             repo,
             owner,
             members,
+            exact,
             authorizations: std::sync::atomic::AtomicUsize::new(0),
             refusal: std::sync::Mutex::new(None),
         }
@@ -489,9 +492,16 @@ impl<'a> LeaseGuard<'a> {
             .iter()
             .map(GuardMember::authorization)
             .collect::<Vec<_>>();
-        self.repo
-            .authorize_remote_write(self.owner, &authorizations, OffsetDateTime::now_utc())
-            .await
+        let now = OffsetDateTime::now_utc();
+        if self.exact {
+            self.repo
+                .authorize_remote_write_exact(self.owner, &authorizations, now)
+                .await
+        } else {
+            self.repo
+                .authorize_remote_write(self.owner, &authorizations, now)
+                .await
+        }
     }
 }
 
@@ -629,9 +639,8 @@ enum RemotePreparationError {
 }
 
 async fn prepare_remote_report(
-    item_repo: &dyn PublishItemRepository,
-    claimed: &ClaimedPublishRecord,
-    config: &RenderConfig,
+    delivery: impl Future<Output = Result<(RenderedReport, Vec<i64>), ReportError>>,
+    id: i64,
     deadline: Instant,
     emitter: &RunEventEmitter<'_>,
     phase: &'static str,
@@ -647,21 +656,12 @@ async fn prepare_remote_report(
                 "publish_started",
                 "info",
                 Some("publish_record"),
-                Some(claimed.id),
+                Some(id),
                 "remote publish started",
                 Some(json!({ "phase": phase })),
             )
             .await;
-        let frozen = load_frozen_items(item_repo, claimed.id).await?;
-        let report = render_markdown(
-            claimed.id,
-            &claimed.category_key,
-            &claimed.report_date,
-            &frozen,
-            config,
-        )?;
-        let article_ids = frozen.into_iter().map(|item| item.article_id).collect();
-        Ok((report, article_ids))
+        delivery.await
     })
     .await
     .map_err(|_| RemotePreparationError::Timeout)?
@@ -718,8 +718,52 @@ fn mismatch_status(error: &PublishError) -> PublishRemoteStatus {
 }
 
 impl PublishFlow {
+    async fn refuse_target_drift(
+        &self,
+        claimed: &ClaimedPublishRecord,
+        owner: &str,
+        target: &dyn PublishTarget,
+        context: ReleaseContext<'_>,
+        phase: &'static str,
+        emitter: &RunEventEmitter<'_>,
+    ) -> Option<PublishRemoteStatus> {
+        let error = target_drift(claimed, target)?;
+        match self.ctx.publish_record_repo.frozen_inputs(claimed.id).await {
+            Ok(Some(_)) => {
+                self.release_evidence_refusal(
+                    claimed.id,
+                    owner,
+                    PublishState::StoredLocal,
+                    &error.to_string(),
+                    context.recovering,
+                    emitter,
+                )
+                .await
+            }
+            Ok(None) => {
+                self.release_publish_error_for_record(
+                    claimed.id, owner, &error, context, phase, emitter,
+                )
+                .await
+            }
+            Err(error) => {
+                let error_kind = self
+                    .release_preparation_error(
+                        claimed.id,
+                        owner,
+                        &RemotePreparationError::Report(ReportError::Storage(error)),
+                        context,
+                        emitter,
+                    )
+                    .await;
+                return Some(PublishRemoteStatus::Failed { error_kind });
+            }
+        }
+        Some(mismatch_status(&error))
+    }
+
     pub async fn publish_remote(&self, opts: PublishRemoteOptions) -> PublishRemoteOutcome {
-        self.publish_remote_inner(None, opts).await
+        self.publish_remote_inner(None, Some(opts)).await
     }
 
     /// 只领取指定 `publish_record_id`（且处于 `StoredLocal`）的记录；单分类
@@ -729,14 +773,18 @@ impl PublishFlow {
         publish_record_id: i64,
         opts: PublishRemoteOptions,
     ) -> PublishRemoteOutcome {
-        self.publish_remote_inner(Some(publish_record_id), opts)
+        self.publish_remote_inner(Some(publish_record_id), Some(opts))
             .await
+    }
+
+    pub(super) async fn publish_remote_record_exact(&self, id: i64) -> PublishRemoteOutcome {
+        self.publish_remote_inner(Some(id), None).await
     }
 
     async fn publish_remote_inner(
         &self,
         publish_record_id: Option<i64>,
-        opts: PublishRemoteOptions,
+        opts: Option<PublishRemoteOptions>,
     ) -> PublishRemoteOutcome {
         let emitter = RunEventEmitter {
             run_id: &self.ctx.run.run_id,
@@ -760,7 +808,10 @@ impl PublishFlow {
         // W15 §5：publish CLI 断点续跑时 publish_remote 可能是本次 run 的
         // 首次 claim（record 停在 stored_local），同样接 ① + ②（codex
         // W15-P4 复审）。
-        self.run_publish_maintenance(&emitter).await;
+        let exact = opts.is_none();
+        if !exact {
+            self.run_publish_maintenance(&emitter).await;
+        }
 
         if let Some(status) = self
             .rate_limited_send(target.as_ref(), publish_record_id.into_iter(), &emitter)
@@ -828,22 +879,37 @@ impl PublishFlow {
         };
 
         let unverified_write = has_unverified_write(&claimed);
+        if exact && unverified_write {
+            self.release_evidence_refusal(claimed.id, &owner, PublishState::StoredLocal,
+                "an earlier write became unverified; resume again to check the recorded destination read-only",
+                true, &emitter).await;
+            return PublishRemoteOutcome {
+                publish_record_id: claimed.id,
+                status: PublishRemoteStatus::Failed {
+                    error_kind: REMOTE_WRITE_UNVERIFIED_KIND.into(),
+                },
+                commit_sha: None,
+                remote_target: None,
+                item_count: 0,
+            };
+        }
         // R6: C0, the candidate set at claim.
         let claimed_candidates = claimed.unverified_candidates();
         let unsent = ReleaseContext::unsent(&claimed_candidates, unverified_write, true);
-        if let Some(error) = target_drift(&claimed, target.as_ref()) {
-            self.release_publish_error_for_record(
-                claimed.id,
+        if let Some(status) = self
+            .refuse_target_drift(
+                &claimed,
                 &owner,
-                &error,
+                target.as_ref(),
                 unsent,
                 "publish_remote",
                 &emitter,
             )
-            .await;
+            .await
+        {
             return PublishRemoteOutcome {
                 publish_record_id: claimed.id,
-                status: mismatch_status(&error),
+                status,
                 commit_sha: None,
                 remote_target: None,
                 item_count: 0,
@@ -869,16 +935,17 @@ impl PublishFlow {
             };
         }
 
-        let render_config = RenderConfig {
-            category_display_name: opts.category_display_name,
-            report_title: opts.report_title,
-            generated_at: rendered_timestamp(claimed.rendered_at, opts.generated_at),
-            templates: render_templates_from_ctx(&self.ctx, opts.path_template.as_deref()),
+        let render_config = || {
+            opts.map(|opts| RenderConfig {
+                category_display_name: opts.category_display_name,
+                report_title: opts.report_title,
+                generated_at: rendered_timestamp(claimed.rendered_at, opts.generated_at),
+                templates: render_templates_from_ctx(&self.ctx, opts.path_template.as_deref()),
+            })
         };
         let (report, promote_article_ids) = match prepare_remote_report(
-            self.ctx.publish_item_repo.as_ref(),
-            &claimed,
-            &render_config,
+            report_for_delivery(&self.ctx, &claimed, DeliveryTarget::Remote, render_config),
+            claimed.id,
             deadline,
             &emitter,
             "publish_remote",
@@ -934,6 +1001,7 @@ impl PublishFlow {
             self.ctx.publish_record_repo.as_ref(),
             &owner,
             vec![member.clone()],
+            exact,
         );
         // Gates in order: R4-1 recovery check (read-only, before any write)
         // → R5-4 hold on a changed destination → R5-5 read-only holder check
@@ -959,7 +1027,7 @@ impl PublishFlow {
             Some(result) => result,
             None => {
                 if let Err(status) = self
-                    .gate_remote_write(&member, &owner, unsent, "publish_remote", &emitter)
+                    .gate_remote_write(&member, &owner, unsent, exact, "publish_remote", &emitter)
                     .await
                 {
                     return PublishRemoteOutcome {
@@ -1275,19 +1343,20 @@ impl PublishFlow {
             let recovering = has_unverified_write(claimed);
             let claimed_candidates = claimed.unverified_candidates();
             let unsent = ReleaseContext::unsent(&claimed_candidates, recovering, false);
-            if let Some(error) = target_drift(claimed, target.as_ref()) {
-                self.release_publish_error_for_record(
-                    claimed.id,
+            if let Some(status) = self
+                .refuse_target_drift(
+                    claimed,
                     &owner,
-                    &error,
+                    target.as_ref(),
                     unsent,
                     "publish_remote_batch",
                     &emitter,
                 )
-                .await;
+                .await
+            {
                 outcomes.push(PublishRemoteOutcome {
                     publish_record_id: claimed.id,
-                    status: mismatch_status(&error),
+                    status,
                     commit_sha: None,
                     remote_target: None,
                     item_count: 0,
@@ -1316,16 +1385,17 @@ impl PublishFlow {
                 continue;
             }
 
-            let render_config = RenderConfig {
-                category_display_name: item.category_display_name,
-                report_title: item.report_title,
-                generated_at: rendered_timestamp(claimed.rendered_at, item.generated_at),
-                templates: render_templates_from_ctx(&self.ctx, item.path_template.as_deref()),
+            let render_config = || {
+                Some(RenderConfig {
+                    category_display_name: item.category_display_name,
+                    report_title: item.report_title,
+                    generated_at: rendered_timestamp(claimed.rendered_at, item.generated_at),
+                    templates: render_templates_from_ctx(&self.ctx, item.path_template.as_deref()),
+                })
             };
             let (report, promote_article_ids) = match prepare_remote_report(
-                self.ctx.publish_item_repo.as_ref(),
-                claimed,
-                &render_config,
+                report_for_delivery(&self.ctx, claimed, DeliveryTarget::Remote, render_config),
+                claimed.id,
                 deadline,
                 &emitter,
                 "publish_remote_batch",
@@ -1493,6 +1563,7 @@ impl PublishFlow {
                     &item.member,
                     &owner,
                     item.context(false),
+                    false,
                     "publish_remote_batch",
                     &emitter,
                 )
@@ -1525,6 +1596,7 @@ impl PublishFlow {
             self.ctx.publish_record_repo.as_ref(),
             &owner,
             prepared.iter().map(|item| item.member.clone()).collect(),
+            false,
         );
 
         let result = if Instant::now() >= deadline {
@@ -1755,16 +1827,19 @@ impl PublishFlow {
         member: &GuardMember,
         owner: &str,
         context: ReleaseContext<'_>,
+        exact: bool,
         phase: &'static str,
         emitter: &RunEventEmitter<'_>,
     ) -> Result<(), PublishRemoteStatus> {
         let authorization = member.authorization();
-        match self
-            .ctx
-            .publish_record_repo
-            .find_remote_destination_holder(&authorization)
-            .await
-        {
+        let repo = self.ctx.publish_record_repo.as_ref();
+        let holder = if exact {
+            repo.find_remote_destination_holder_exact(&authorization)
+                .await
+        } else {
+            repo.find_remote_destination_holder(&authorization).await
+        };
+        match holder {
             Ok(None) => Ok(()),
             Ok(Some(holder)) => {
                 self.release_path_conflict(
@@ -1976,10 +2051,8 @@ impl PublishFlow {
     ) {
         let now = OffsetDateTime::now_utc();
         let message = format!(
-            "remote path {path} is held by publish record {holder} of another category \
-             (published there, or its write there is unverified) or earlier in the same batch; \
-             record {publish_record_id} sends nothing until the path templates or the prefix \
-             stop sharing it"
+            "remote path {path} is held by publish record {holder}; \
+             record {publish_record_id} keeps its snapshot and cannot send to that path"
         );
         let decision = release_decision(
             &PublishError::WriteNotConfirmed {
@@ -2455,6 +2528,18 @@ impl PublishFlow {
         emitter: &RunEventEmitter<'_>,
     ) -> String {
         match error {
+            RemotePreparationError::Report(ReportError::FrozenEvidence(message)) => {
+                self.release_evidence_refusal(
+                    publish_record_id,
+                    owner,
+                    PublishState::StoredLocal,
+                    message,
+                    context.recovering,
+                    emitter,
+                )
+                .await;
+                "frozen_publish_evidence".to_string()
+            }
             RemotePreparationError::Report(error) if context.recovering && error.is_retryable() => {
                 self.release_unverified_recovery(
                     publish_record_id,
@@ -2703,56 +2788,6 @@ mod deadline_tests {
     use super::*;
     use rss_ai_news_storage::*;
 
-    struct ReadyAfterDeadline(Instant);
-    #[async_trait::async_trait]
-    impl PublishItemRepository for ReadyAfterDeadline {
-        async fn select_ai_path_candidates(
-            &self,
-            _: &str,
-            _: i32,
-            _: OffsetDateTime,
-            _: OffsetDateTime,
-            _: std::num::NonZeroU32,
-        ) -> Result<Vec<PublishCandidateRow>, StorageError> {
-            unreachable!()
-        }
-        async fn select_ai_off_passthrough_candidates(
-            &self,
-            _: &str,
-            _: OffsetDateTime,
-            _: OffsetDateTime,
-            _: std::num::NonZeroU32,
-        ) -> Result<Vec<PublishCandidateRow>, StorageError> {
-            unreachable!()
-        }
-        async fn freeze_snapshot(
-            &self,
-            _: i64,
-            _: &str,
-            _: Vec<FreezeSnapshotItem>,
-            _: Vec<i64>,
-            _: OffsetDateTime,
-        ) -> Result<FreezeSnapshotOutcome, StorageError> {
-            unreachable!()
-        }
-        async fn list_by_publish_record(
-            &self,
-            _: i64,
-        ) -> Result<Vec<rss_ai_news_domain::model::PublishItem>, StorageError> {
-            // Reproduce a single poll that consumes the remaining budget without
-            // yielding, as synchronous rendering can do. No polling timer race.
-            while Instant::now() < self.0 {
-                std::thread::sleep(self.0.saturating_duration_since(Instant::now()));
-            }
-            Ok(vec![])
-        }
-        async fn find_snapshot_ownership_conflict(
-            &self,
-            _: i64,
-        ) -> Result<Option<SnapshotOwnershipConflict>, StorageError> {
-            unreachable!()
-        }
-    }
     struct NoopEvents;
     #[async_trait::async_trait]
     impl RunEventRepository for NoopEvents {
@@ -2762,34 +2797,26 @@ mod deadline_tests {
     }
     #[tokio::test]
     async fn preparation_ready_after_deadline_is_rejected() {
-        let claimed = ClaimedPublishRecord {
-            id: 1,
-            idempotency_key: "test".into(),
-            category_key: "ai".into(),
-            report_date: "2026-09-10".into(),
-            target_timezone: "UTC".into(),
-            render_version: 1,
-            selection_policy_version: 1,
-            state: "stored_local".into(),
-            remote_target: None,
-            attempt_count: 1,
-            rendered_at: None,
-            last_error_kind: None,
-            unverified_write_path: None,
-            unverified_write_blob_shas: None,
-            unverified_write_authorized_at: None,
-        };
-        let config = RenderConfig {
-            category_display_name: "AI".into(),
-            report_title: "Daily".into(),
-            generated_at: OffsetDateTime::now_utc(),
-            templates: Default::default(),
-        };
         let deadline = Instant::now() + StdDuration::from_millis(20);
+        // One poll may finish synchronous report preparation after its deadline.
+        let delivery = async {
+            while Instant::now() < deadline {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            }
+            Ok((
+                RenderedReport {
+                    publish_record_id: 1,
+                    category_key: "ai".into(),
+                    report_date: "2026-09-10".into(),
+                    relative_path: "report.md".into(),
+                    markdown_content: String::new(),
+                },
+                Vec::new(),
+            ))
+        };
         let result = prepare_remote_report(
-            &ReadyAfterDeadline(deadline),
-            &claimed,
-            &config,
+            delivery,
+            1,
             deadline,
             &RunEventEmitter {
                 run_id: "test",

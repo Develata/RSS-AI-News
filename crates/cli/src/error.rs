@@ -93,6 +93,10 @@ pub enum CliError {
     #[error("reindex requires --target unless --abort is given")]
     ReindexTargetRequired,
     #[error(
+        "reindex --abort cannot be combined with --dry-run; remove --abort and specify --target to preview a reindex"
+    )]
+    ReindexAbortDryRun,
+    #[error(
         "reindex upgrades global rules and cannot be restricted by --category; remove --category"
     )]
     ReindexCategoryFilterUnsupported,
@@ -131,6 +135,8 @@ pub enum CliError {
         "publish --from-record takes the category and the date from the record; remove {flag}; nothing was run"
     )]
     PublishFromRecordConflict { flag: &'static str },
+    #[error("publish --resume-record uses the original record and destination; remove {flag}")]
+    PublishResumeConflict { flag: &'static str },
     /// R21-2: `rebuild-report --to-registered-path` for a record whose
     /// registered report path cannot be written; nothing was written.
     #[error(
@@ -149,10 +155,11 @@ impl CliError {
         match self {
             Self::CommandContext { source, .. } => source.error_kind(),
             Self::Config(_) => "config",
+            Self::Runtime(RuntimeError::PublishResumeRefused { .. }) => "publish_resume_refused",
             Self::Runtime(_) => "runtime",
             Self::Io(_) => "io",
             Self::Storage(_) => "storage",
-            Self::DryRunUnsupported { .. } => "dry_run_unsupported",
+            Self::DryRunUnsupported { .. } | Self::ReindexAbortDryRun => "dry_run_unsupported",
             Self::ReindexAbortInvalidJobId { .. } => "reindex_abort_invalid_job_id",
             Self::ReindexTargetRequired => "reindex_target_required",
             Self::ReindexCategoryFilterUnsupported => "reindex_category_filter_unsupported",
@@ -171,6 +178,7 @@ impl CliError {
             Self::PublishConflict { .. } => "publish_conflict",
             Self::RebuildOutputNotARegularFile { .. } => "rebuild_output_not_a_regular_file",
             Self::PublishFromRecordConflict { .. } => "publish_from_record_conflict",
+            Self::PublishResumeConflict { .. } => "publish_resume_conflict",
             Self::RebuildRegisteredPathUnusable { .. } => "rebuild_registered_path_unusable",
             Self::DatabaseIdentityRefused { .. } => "database_identity_refused",
         }
@@ -184,11 +192,13 @@ impl CliError {
             // `ReindexTargetRequired` 与 `ReindexAbortInvalidJobId` 都是 clap
             // 没接住的输入校验失败，归类参数错误。
             Self::ReindexTargetRequired
+            | Self::ReindexAbortDryRun
             | Self::ReindexCategoryFilterUnsupported
             | Self::BackfillFlagRequiresTarget { .. }
             | Self::ReindexAbortInvalidJobId { .. }
             | Self::RecentEntriesCategoryRequired
             | Self::PublishFromRecordConflict { .. }
+            | Self::PublishResumeConflict { .. }
             | Self::DryRunUnsupported { .. } => ExitCode::UserError,
             Self::Runtime(_)
             | Self::Io(_)
@@ -227,9 +237,9 @@ impl CliError {
             Self::ReindexTargetRequired => {
                 "reindex requires --target unless --abort is given".to_string()
             }
-            Self::ReindexCategoryFilterUnsupported | Self::BackfillFlagRequiresTarget { .. } => {
-                self.to_string()
-            }
+            Self::ReindexCategoryFilterUnsupported
+            | Self::ReindexAbortDryRun
+            | Self::BackfillFlagRequiresTarget { .. } => self.to_string(),
             Self::MigrateBlockedByRunningReindex { .. } => self.to_string(),
             Self::MigrateCheckPending {
                 pending,
@@ -266,6 +276,7 @@ impl CliError {
                  then run again)"
             ),
             Self::PublishFromRecordConflict { .. }
+            | Self::PublishResumeConflict { .. }
             | Self::RebuildRegisteredPathUnusable { .. }
             | Self::DatabaseIdentityRefused { .. } => self.to_string(),
         };
@@ -284,6 +295,7 @@ impl CliError {
             Self::CommandContext { command, .. } => command,
             Self::DryRunUnsupported { command } => command,
             Self::ReindexAbortInvalidJobId { .. }
+            | Self::ReindexAbortDryRun
             | Self::ReindexTargetRequired
             | Self::ReindexCategoryFilterUnsupported => "reindex",
             Self::BackfillFlagRequiresTarget { .. } => "backfill",
@@ -296,7 +308,8 @@ impl CliError {
             Self::ReplayArtifactNotFound { .. } => "replay",
             Self::PublishRecordNotFound { .. }
             | Self::PublishConflict { .. }
-            | Self::PublishFromRecordConflict { .. } => "publish",
+            | Self::PublishFromRecordConflict { .. }
+            | Self::PublishResumeConflict { .. } => "publish",
             Self::RebuildRegisteredPathUnusable { .. } => "rebuild-report",
             Self::DatabaseIdentityRefused { .. } => "database-identity",
             _ => "unknown",

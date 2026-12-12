@@ -1,3 +1,7 @@
+// Defined before the repository modules so all three backfill operations
+// expand the same UTC day predicate at compile time.
+#[macro_use]
+mod backfill_window;
 pub mod article;
 pub mod article_ai_result;
 mod article_ai_result_impl;
@@ -7,11 +11,24 @@ mod decision_result_impl;
 mod decision_result_sql;
 pub mod feed_entry;
 mod feed_entry_impl;
+mod feed_entry_insert;
 mod feed_entry_sql;
 pub mod feed_source;
 mod feed_source_impl;
 mod feed_source_sql;
+// The same source-time projection drives publication selection and recovery.
+macro_rules! publish_entries {
+    (sqlite) => {
+        include_str!("publish_entries.sqlite.sql")
+    };
+    (pg) => {
+        "WITH publish_entries AS (SELECT id, source_id, summary_raw, published_at, \
+         COALESCE(published_at, discovered_at) AS source_time FROM feed_entries) "
+    };
+}
+mod publish_artifact;
 pub mod publish_item;
+mod publish_local_install;
 pub mod publish_record;
 mod publish_record_impl;
 mod publish_record_sql;
@@ -26,16 +43,18 @@ pub mod rule_version;
 pub mod run_event;
 
 /// SQLite window bound for TEXT `created_at` columns: UTC truncated to whole
-/// seconds as `YYYY-MM-DD HH:MM:SS`, the `CURRENT_TIMESTAMP` layout. SQL
-/// compares it with `replace(substr(created_at, 1, 19), 'T', ' ')`, which maps
-/// both `CURRENT_TIMESTAMP` rows and sqlx's UTC RFC3339 rows to the same
-/// layout, so whole-second (e.g. midnight) windows compare instants exactly.
+/// seconds as `YYYY-MM-DD HH:MM:SS`, the `CURRENT_TIMESTAMP` layout. The
+/// backfill window also normalizes numeric offsets in the stored value.
 /// SQLite's `datetime()` is avoided: 3.46 rounds `23:59:59.999999` into the
 /// next day.
 pub(crate) fn sqlite_utc_seconds(value: time::OffsetDateTime) -> String {
+    sqlite_seconds_with_separator(value, ' ')
+}
+
+fn sqlite_seconds_with_separator(value: time::OffsetDateTime, separator: char) -> String {
     let value = value.to_offset(time::UtcOffset::UTC);
     format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        "{:04}-{:02}-{:02}{separator}{:02}:{:02}:{:02}",
         value.year(),
         u8::from(value.month()),
         value.day(),
@@ -43,6 +62,23 @@ pub(crate) fn sqlite_utc_seconds(value: time::OffsetDateTime) -> String {
         value.minute(),
         value.second()
     )
+}
+
+// Source keys carry their original 0–9 fractional digits. For an inclusive
+// upper endpoint, every spelling of its instant sorts <= the nine-digit key.
+// For the lower endpoint, every spelling sorts >= the shortest equivalent.
+fn sqlite_publish_until(at: time::OffsetDateTime) -> String {
+    format!(
+        "{}.{:09}",
+        sqlite_seconds_with_separator(at, 'T'),
+        at.nanosecond()
+    )
+}
+
+fn sqlite_publish_since(at: time::OffsetDateTime) -> String {
+    let mut bound = sqlite_publish_until(at);
+    bound.truncate(bound.trim_end_matches('0').trim_end_matches('.').len());
+    bound
 }
 
 pub use article::EntryPersistOutcome;
@@ -61,8 +97,8 @@ pub(crate) fn sqlite_stored_deadline(at: time::OffsetDateTime) -> time::OffsetDa
 }
 
 /// The `now` SQLite deadline predicates compare against: UTC, rounded down
-/// to a whole millisecond (see [`sqlite_stored_deadline`]).
-pub(crate) fn sqlite_instant_cutoff(now: time::OffsetDateTime) -> time::OffsetDateTime {
+/// to a whole millisecond, matching the precision of stored deadlines.
+pub fn sqlite_instant_cutoff(now: time::OffsetDateTime) -> time::OffsetDateTime {
     let now = now.to_offset(time::UtcOffset::UTC);
     now - time::Duration::nanoseconds(i64::from(now.nanosecond() % 1_000_000))
 }
@@ -99,18 +135,21 @@ pub use decision_result::{
 };
 pub use feed_entry::{
     ClaimedFeedEntry, FeedEntry, FeedEntryInsertOutcome, FeedEntryRepo, FeedEntryRepository,
-    LinkHashReindexCandidate, NewFeedEntry, RecentFeedEntry, RecentFeedEntryFilter,
-    RecentFeedEntryRepository, ResetFailedFilter, ResetFailedOutcome, UpdateLinkHashOutcome,
+    FeedEntryWriter, LinkHashReindexCandidate, NewFeedEntry, RecentFeedEntry,
+    RecentFeedEntryFilter, RecentFeedEntryRepository, ResetFailedFilter, ResetFailedOutcome,
+    UpdateLinkHashOutcome,
 };
-pub use feed_source::FeedEndpoint;
+pub use feed_source::{FeedEndpoint, FeedRepresentation};
 pub use feed_source::{
     FeedSourceRepo, FeedSourceRepository, LeaseGuardedWriteOutcome, RecentFeedSourceHealth,
     RecentFeedSourceHealthRepository,
 };
+pub use publish_artifact::{NewRenderArtifact, StoredRenderArtifact, StoredRenderArtifactMetadata};
 pub use publish_item::{
     FreezeSnapshotItem, FreezeSnapshotOutcome, FreezeSnapshotStatus, PublishCandidateRow,
     PublishItemRepo, PublishItemRepository, SnapshotOwnershipConflict,
 };
+pub use publish_local_install::{LocalInstallDecision, LocalInstallGuard};
 pub use publish_record::{
     AbsentConfirmation, AuthorizeOutcome, ClaimedPublishRecord, ConfirmFoundOutcome,
     FailedUnknownRecord, LocalPathHolder, LocalStoreCommit, LocalStoreOutcome,

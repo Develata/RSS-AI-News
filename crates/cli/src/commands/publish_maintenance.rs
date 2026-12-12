@@ -115,11 +115,19 @@ impl CommandSummary for PublishMaintenanceCommandSummary {
 }
 
 pub async fn run(cli: &Cli) -> Result<PublishMaintenanceCommandSummary, CliError> {
+    run_with_metrics(cli, None).await
+}
+
+pub(super) async fn run_with_metrics(
+    cli: &Cli,
+    metrics: Option<rss_ai_news_observability::SharedMetrics>,
+) -> Result<PublishMaintenanceCommandSummary, CliError> {
     let loaded = config::load_skip_env_checks(&cli.config_dir, None, cli.to_cli_overrides())?;
     let pool = open_write_storage(&loaded).await?;
     // Local renames only: no remote target is needed or contacted.
     let ctx = build_publish_deps(&loaded, &pool, true)?;
-    let left = PublishFlow::new(ctx).publish_maintenance().await?;
+    let flow = PublishFlow::new(ctx).with_metrics(metrics);
+    let left = flow.publish_maintenance().await?;
     Ok(PublishMaintenanceCommandSummary {
         pending_renames_left: left.into_iter().map(PendingRenameEntry::from).collect(),
     })

@@ -114,9 +114,8 @@ pub async fn run(
 
     let items = ctx
         .publish_item_repo
-        .list_by_publish_record(record.id)
-        .await?
-        .len();
+        .count_by_publish_record(record.id)
+        .await?;
     let markdown_bytes = u32::try_from(report.markdown_content.len()).unwrap_or(u32::MAX);
     let output = match registered {
         Some(path) => Some((path, "--to-registered-path")),

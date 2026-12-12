@@ -207,8 +207,8 @@ impl Command {
         match self {
             // Read-only pools (may read a remote PostgreSQL); no feed / AI /
             // GitHub calls.
-            Self::Reindex(_)
-            | Self::ValidateConfig
+            Self::Reindex(args) => args.abort.is_none(),
+            Self::ValidateConfig
             | Self::RecentEntries(_)
             | Self::Replay(_)
             | Self::DatabaseIdentity => true,
@@ -287,6 +287,10 @@ pub struct PublishOneArgs {
     /// 分类与报告日期取自发布记录 <ID>，等同 --category <其分类> publish --date <其日期>；不能与 --category 或 --date 同用
     #[arg(long = "from-record", value_name = "ID", conflicts_with = "date")]
     pub from_record: Option<i64>,
+    /// 按原发布记录 ID 继续冻结后的阶段；已发布时返回原回执
+    #[arg(long, value_name = "ID", value_parser = clap::value_parser!(i64).range(1..),
+        conflicts_with_all = ["from_record", "date", "force", "local_only"])]
+    pub resume_record: Option<i64>,
 }
 
 /// `publish-audit` (R7 L3 / R8, ADR 0012 §3). Without a flag it lists the
@@ -524,7 +528,7 @@ pub struct RunArgs {
     /// ai-run 阶段每批任务数（默认 20）
     #[arg(long = "ai-batch-size", value_parser = clap::value_parser!(u32).range(1..=10_000))]
     pub ai_batch_size: Option<u32>,
-    /// 发布的报告日期 YYYY-MM-DD，默认今天（UTC）
+    /// 发布的报告日期 YYYY-MM-DD，默认取发布时区（--timezone 或 [publish].target_timezone）的当天
     #[arg(long = "publish-date")]
     pub publish_date: Option<String>,
     /// 最多处理的批数：ingest 计一份，ai-run 每个分类各计一份；0 = 不限（publish 不受影响）

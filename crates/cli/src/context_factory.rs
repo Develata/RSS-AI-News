@@ -49,7 +49,7 @@ pub async fn open_reindex_abort_storage(loaded: &LoadedConfig) -> Result<Storage
     Ok(pool)
 }
 
-async fn build_write_pool(loaded: &LoadedConfig) -> Result<StoragePool, CliError> {
+pub(crate) async fn build_write_pool(loaded: &LoadedConfig) -> Result<StoragePool, CliError> {
     let app = &loaded.app;
     let url = resolve_storage_url(loaded)?;
     Ok(StoragePool::build(

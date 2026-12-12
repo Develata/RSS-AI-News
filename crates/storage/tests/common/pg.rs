@@ -26,7 +26,7 @@
 //!     的命名同模式，三层叠加防碰撞）
 //!   * 一个 `StoragePool::Postgres` pool，URL 嵌入 `search_path=<schema>`，
 //!     此 pool 所有新连接自动落到该 schema
-//!   * 全量 migration 已 apply 完毕（schema 内有 11 张表 + `_sqlx_migrations`）
+//!   * 全量 migration 已 apply 完毕，表名由 `pg_fixture_smoke_tests` 核对
 //!   * `Drop` 时 detach 一个 `DROP SCHEMA ... CASCADE` task；失败静默
 //!     （容器退出时整体清理兜底）
 //!

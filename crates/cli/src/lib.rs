@@ -12,18 +12,18 @@ use clap::Parser;
 
 pub use exit_code::ExitCode;
 
-use std::sync::Arc;
+use rss_ai_news_observability::MetricsEndpoint;
 
 use crate::{
     args::Cli,
-    commands::dispatch,
+    commands::dispatch_checked,
     output::{OutputFormat, OutputWriter},
 };
 
-fn spawn_metrics_server(raw_bind: &str) {
+async fn start_metrics_endpoint(raw_bind: &str) -> Option<MetricsEndpoint> {
     let bind = raw_bind.trim();
     if bind.is_empty() {
-        return;
+        return None;
     }
     let addr: std::net::SocketAddr = match bind.parse() {
         Ok(addr) => addr,
@@ -31,15 +31,16 @@ fn spawn_metrics_server(raw_bind: &str) {
             eprintln!(
                 "[observability] --metrics-bind {bind:?} 不是合法 SocketAddr: {error}; 跳过 metrics server"
             );
-            return;
+            return None;
         }
     };
-    let recorder = Arc::new(rss_ai_news_observability::PrometheusMetrics::new());
-    tokio::spawn(async move {
-        if let Err(error) = rss_ai_news_observability::serve_metrics(addr, recorder).await {
-            eprintln!("[observability] metrics server exited: {error}");
+    match MetricsEndpoint::bind(addr).await {
+        Ok(endpoint) => Some(endpoint),
+        Err(error) => {
+            eprintln!("[observability] --metrics-bind {addr} 监听失败: {error}");
+            None
         }
-    });
+    }
 }
 
 pub async fn run() -> ExitCode {
@@ -68,10 +69,13 @@ pub async fn run_with(cli: Cli) -> ExitCode {
                     log_file: cli.log_file.clone(),
                 },
             );
-            // F15-14 W9-F2: --metrics-bind 非空时启动 prometheus `/metrics`
-            // 后台服务（空 registry；业务 instrumentation 为后续追踪项）。
-            spawn_metrics_server(&cli.metrics_bind);
-            (guard, dispatch(cli, &mut writer).await)
+            let endpoint = start_metrics_endpoint(&cli.metrics_bind).await;
+            let recorder = endpoint.as_ref().map(MetricsEndpoint::shared_recorder);
+            let result = dispatch_checked(cli, &mut writer, recorder).await;
+            if let Some(endpoint) = endpoint {
+                endpoint.shutdown().await;
+            }
+            (guard, result)
         }
     };
     match result {

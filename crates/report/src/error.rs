@@ -15,6 +15,8 @@ pub enum ReportError {
     InvalidTagsJson(String),
     #[error("render failed: {0}")]
     RenderFailed(String),
+    #[error("cannot verify the frozen publish record: {0}")]
+    FrozenEvidence(String),
     /// A repository read failed. Kept typed (not stringified) so callers can
     /// tell a transient DB failure (pool timeout, busy, dropped connection)
     /// from a business verdict and route it through the retryable release.
@@ -37,6 +39,7 @@ impl ClassifiedError for ReportError {
             Self::InvalidScore(_) => "score_invalid",
             Self::InvalidTagsJson(_) => "tags_json_invalid",
             Self::RenderFailed(_) => "render_failed",
+            Self::FrozenEvidence(_) => "frozen_publish_evidence",
             Self::Storage(error) => error.error_kind(),
         }
     }

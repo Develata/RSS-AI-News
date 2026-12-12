@@ -113,6 +113,7 @@ async fn reindex_abort_with_dry_run_is_rejected_before_opening_storage() {
         unreachable!()
     };
     let error = reindex::run(&cli, args).await.unwrap_err();
+    assert_eq!(error.exit_code(), rss_ai_news_cli::ExitCode::UserError);
     assert!(
         error
             .to_string()

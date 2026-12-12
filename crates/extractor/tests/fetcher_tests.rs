@@ -7,9 +7,13 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const HTML_BODY: &str = "<!doctype html><html><body><article>Hello</article></body></html>";
 
 fn task(server: &MockServer, path: &str) -> ArticleFetchTask {
+    article_task(format!("{}{}", server.uri(), path))
+}
+
+fn article_task(normalized_link: String) -> ArticleFetchTask {
     ArticleFetchTask {
         feed_entry_id: 42,
-        normalized_link: format!("{}{}", server.uri(), path),
+        normalized_link,
         title_raw: "Example".to_string(),
         summary_raw: None,
         timeout: Duration::from_secs(2),
@@ -97,6 +101,68 @@ async fn returns_too_large_when_body_exceeds_limit() {
 }
 
 #[tokio::test]
+async fn rejects_known_oversize_without_waiting_for_body() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let request = article_task(format!("http://{}/article", listener.local_addr().unwrap()));
+    let (done, wait) = tokio::sync::oneshot::channel();
+    let server = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 1024];
+        assert!(socket.read(&mut buf).await.unwrap() > 0);
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        // Only headers arrive. The socket stays open until fetch_html returns.
+        wait.await.unwrap();
+    };
+    let fetch = async {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let outcome = ReqwestHtmlFetcher::with_client(client, 1024)
+            .fetch_html(&request)
+            .await;
+        done.send(()).unwrap();
+        outcome.unwrap_err()
+    };
+    let ((), error) = tokio::join!(server, fetch);
+    assert_eq!(error, ExtractorError::TooLarge { bytes: 1_000_000 });
+}
+
+#[tokio::test]
+async fn gzip_limit_applies_to_the_decoded_body_in_both_directions() {
+    // Gzip encodings of "x" and 100 copies of "x" respectively.
+    for (encoded, cap, fits) in [
+        ("1f8b08000000000002ffab00008316dc8c01000000", 1, true),
+        (
+            "1f8b08000000000002ffaba8a03d00008f5d0e5e64000000",
+            24,
+            false,
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(hex::decode(encoded).unwrap())
+                    .insert_header("Content-Encoding", "gzip"),
+            )
+            .mount(&server)
+            .await;
+        let result = ReqwestHtmlFetcher::new(cap)
+            .unwrap()
+            .fetch_html(&task(&server, "/article"))
+            .await;
+        if fits {
+            assert_eq!(result.unwrap().body_bytes, b"x");
+        } else {
+            assert!(matches!(result, Err(ExtractorError::TooLarge { bytes }) if bytes > cap));
+        }
+    }
+}
+
+#[tokio::test]
 async fn returns_timeout_on_slow_server() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -139,7 +205,8 @@ async fn body_at_limit_is_preserved_exactly() {
 
 async fn status_429(retry_after: Option<&str>) -> ExtractorError {
     let server = MockServer::start().await;
-    let mut response = ResponseTemplate::new(429);
+    // Rate-limit feedback must win even when the diagnostic body exceeds the cap.
+    let mut response = ResponseTemplate::new(429).set_body_bytes(vec![b'x'; 1025]);
     if let Some(value) = retry_after {
         response = response.insert_header("Retry-After", value);
     }

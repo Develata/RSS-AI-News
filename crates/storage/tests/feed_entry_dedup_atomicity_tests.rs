@@ -6,6 +6,54 @@ use rss_ai_news_storage::{
 use sqlx::sqlite::SqlitePoolOptions;
 use time::OffsetDateTime;
 
+#[tokio::test]
+async fn source_writer_amortizes_checkouts_and_yields_large_feeds() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let (dir, observer) = common::make_test_pool().await;
+    let id = common::seed_source(&observer).await;
+    let checkouts = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&checkouts);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .before_acquire(move |_, _| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Ok(true) })
+        })
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("test.sqlite")))
+        .await
+        .unwrap();
+    let entry = new_entry(id, "repeat", "https://example.test/source", "same-hash");
+    let repo = FeedEntryRepo::new(pool);
+    let before = checkouts.load(Ordering::Relaxed);
+    let mut writer = repo.writer();
+    for i in 0..193 {
+        let outcome = writer.insert(&entry).await.unwrap();
+        if i == 0 {
+            assert!(matches!(outcome, FeedEntryInsertOutcome::Inserted(_)));
+            let visible: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM feed_entries")
+                .fetch_one(&observer)
+                .await
+                .unwrap();
+            assert_eq!(
+                visible, 1,
+                "the first insert must commit while the writer is alive"
+            );
+        } else {
+            assert_eq!(outcome, FeedEntryInsertOutcome::UidDuplicate);
+        }
+    }
+    let count = checkouts.load(Ordering::Relaxed) - before;
+    println!("193 feed-entry writes used {count} pool checkouts");
+    assert!(
+        (2..=8).contains(&count),
+        "193 entries used {count} pool checkouts"
+    );
+}
+
 fn new_entry(source_id: i64, uid: &str, normalized_link: &str, link_hash: &str) -> NewFeedEntry {
     NewFeedEntry {
         source_id,

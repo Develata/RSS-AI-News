@@ -21,6 +21,98 @@ fn until_future() -> OffsetDateTime {
     OffsetDateTime::now_utc() + Duration::days(365)
 }
 
+// A window inside one second catches RFC3339 text ordering and millisecond
+// rounding. Test both selection paths, including offset and discovery fallback.
+#[tokio::test]
+async fn sqlite_publish_window_compares_source_instants_at_stored_precision() {
+    let (_dir, pool) = make_test_pool().await;
+    let repo = PublishItemRepo::new(pool.clone());
+    let second = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+    let since = second + Duration::nanoseconds(120_000_000);
+    let until = second + Duration::nanoseconds(120_000_100);
+
+    for ai in [true, false] {
+        let mut expected = Vec::new();
+        for (name, at, included) in [
+            ("before", since - Duration::NANOSECOND, false),
+            ("from", since, true),
+            ("inside", since + Duration::NANOSECOND, true),
+            ("until", until, true),
+            ("future", until + Duration::NANOSECOND, false),
+        ] {
+            let key = format!("{ai}-{name}");
+            let id = if ai {
+                seed_ai_article(&pool, "ai", &key, "ready_for_publish", 80, 1).await
+            } else {
+                seed_passthrough_article(&pool, "ai", &key, "persisted").await
+            };
+            if included {
+                expected.push(id);
+            }
+            if name == "inside" {
+                let offset = time::UtcOffset::from_hms(-15, -30, 0).unwrap();
+                sqlx::query("UPDATE feed_entries SET discovered_at = ? WHERE id = (SELECT origin_feed_entry_id FROM articles WHERE id = ?)")
+                    .bind(at.to_offset(offset))
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            } else {
+                set_feed_entry_published_at(&pool, id, at).await;
+            }
+        }
+        let rows = if ai {
+            repo.select_ai_path_candidates("ai", 0, since, until, LIMIT_10)
+                .await
+        } else {
+            repo.select_ai_off_passthrough_candidates("ai", since, until, LIMIT_10)
+                .await
+        }
+        .unwrap();
+        let mut actual: Vec<_> = rows.iter().map(|row| row.article_id).collect();
+        actual.sort_unstable();
+        assert_eq!(actual, expected, "AI path: {ai}");
+    }
+}
+
+#[tokio::test]
+async fn selection_uses_the_first_highest_scoring_eligible_result_per_article() {
+    let (_dir, pool) = make_test_pool().await;
+    let repo = PublishItemRepo::new(pool.clone());
+    let id = seed_ai_article(&pool, "ai", "ranked", "ready_for_publish", 60, 1).await;
+    let mut expected = None;
+    for (model, state, score, keep) in [
+        ("first", "succeeded", 85, 1),
+        ("tied", "succeeded", 85, 1),
+        ("filtered", "succeeded", 100, 0),
+        ("failed", "permanent_failed", 99, 1),
+    ] {
+        let result = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO article_ai_results(article_id, prompt_version, output_schema_version, \
+             model_id, state, importance_score, keep_decision) \
+             SELECT article_id, prompt_version, output_schema_version, ?, ?, ?, ? \
+             FROM article_ai_results WHERE article_id = ? ORDER BY id LIMIT 1 RETURNING id",
+        )
+        .bind(model)
+        .bind(state)
+        .bind(score)
+        .bind(keep)
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if model == "first" {
+            expected = Some(result);
+        }
+    }
+    let rows = repo
+        .select_ai_path_candidates("ai", 75, since_all(), until_future(), LIMIT_10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].article_ai_result_id, expected);
+}
+
 #[tokio::test]
 async fn select_ai_path_returns_only_ready_for_publish_with_keep_and_min_score() {
     let (_dir, pool) = make_test_pool().await;

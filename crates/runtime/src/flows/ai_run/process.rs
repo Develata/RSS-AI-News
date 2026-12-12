@@ -19,6 +19,7 @@ use super::release::{
 use super::{AiRunOptions, AiTaskOutcome};
 
 pub(super) async fn process_one(
+    metrics: Option<rss_ai_news_observability::SharedMetrics>,
     ctx: Arc<AiDeps>,
     owner: String,
     claimed: ClaimedAiResult,
@@ -101,7 +102,7 @@ pub(super) async fn process_one(
 
     for (attempt_index, model) in chain.iter().enumerate() {
         task.model_id.clone_from(model);
-        match run_model_attempt(&ctx, &task, attempt_index).await {
+        match run_model_attempt(&ctx, &task, attempt_index, metrics.as_deref()).await {
             Ok(attempt) => {
                 return finish_ai_success(
                     &ctx, &emitter, &owner, &claimed, &opts, attempt, model, &chain[0], &attempts,
@@ -163,8 +164,25 @@ async fn run_model_attempt(
     ctx: &AiDeps,
     task: &AiTask,
     attempt_index: usize,
+    metrics: Option<&dyn rss_ai_news_observability::MetricsRecorder>,
 ) -> Result<SuccessfulAttempt, AiError> {
-    let response = ctx.ai_client.invoke(task).await?;
+    let started = metrics.map(|_| std::time::Instant::now());
+    let response = ctx.ai_client.invoke(task).await;
+    if let (Some(metrics), Some(started)) = (metrics, started) {
+        let model = task.model_id.as_str();
+        let status = if response.is_ok() { "ok" } else { "error" };
+        metrics.histogram_observe(
+            "rss_ai_call_duration_seconds",
+            &[("model", model)],
+            started.elapsed().as_secs_f64(),
+        );
+        metrics.counter_inc(
+            "rss_ai_call_total",
+            &[("model", model), ("status", status)],
+            1,
+        );
+    }
+    let response = response?;
     let raw_artifact_id =
         write_ai_raw_response_artifact(ctx, task.article_ai_result_id, attempt_index, &response)
             .await;
@@ -250,7 +268,7 @@ fn success_outcome_from_response(
     })
 }
 
-fn truncate_chars(value: &mut String, max_chars: usize) {
+pub(super) fn truncate_chars(value: &mut String, max_chars: usize) {
     if let Some((end, _)) = value.char_indices().nth(max_chars) {
         value.truncate(end);
     }

@@ -745,14 +745,23 @@ async fn always_retention_keeps_html_even_when_a_strategy_panics() {
         vec![panicking],
     );
 
+    let metrics = rss_ai_news_observability::InMemoryMetrics::default();
     let summary = flow
-        .run(ExtractOptions {
-            batch_size: 1,
-            max_attempts: 5,
-            max_batches: 0,
-            category_key: None,
-        })
+        .run_with_metrics(
+            ExtractOptions {
+                batch_size: 1,
+                max_attempts: 5,
+                max_batches: 0,
+                category_key: None,
+            },
+            Some(&metrics),
+        )
         .await;
+    assert_eq!(metrics.counter_total("rss_extract_claimed_total", &[]), 1);
+    assert_eq!(
+        metrics.counter_total("rss_extract_entries_total", &[("outcome", "panicked")]),
+        1
+    );
     let artifact_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM raw_artifacts WHERE kind = 'html_payload'")
             .fetch_one(&pool)
@@ -1123,6 +1132,108 @@ async fn extract_live_tasks_are_bounded_by_concurrency() {
         peak <= 3,
         "{peak} context owners: only flow + 2 live tasks allowed"
     );
+}
+
+// Control the slow entry with a permit, so observing a later fetch proves it
+// crossed the batch boundary before the first entry finished.
+struct BatchGate {
+    slow_id: i64,
+    release: tokio::sync::Notify,
+    started: tokio::sync::mpsc::UnboundedSender<i64>,
+}
+
+#[async_trait]
+impl HtmlFetcher for BatchGate {
+    async fn fetch_html(&self, task: &ArticleFetchTask) -> Result<RawHtmlFetch, ExtractorError> {
+        self.started.send(task.feed_entry_id).unwrap();
+        if task.feed_entry_id == self.slow_id {
+            self.release.notified().await;
+        }
+        Ok(raw(task.feed_entry_id, b"<html>ok</html>"))
+    }
+}
+
+#[tokio::test]
+async fn extract_refills_idle_slot_within_lease_without_exceeding_batch_cap() {
+    let (_dir, pool) = make_test_pool().await;
+    let (_, source) = setup_base(&pool).await;
+    let mut ids = Vec::new();
+    for i in 0..5 {
+        ids.push(seed_at(&pool, source, &format!("rolling-{i}"), i).await);
+    }
+    let (started, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    let gate = Arc::new(BatchGate {
+        slow_id: ids[0],
+        release: Default::default(),
+        started,
+    });
+    let mut app = app_config(RetentionPolicy::Off, 1);
+    // Two slots, 5s HTTP + 5s margin. With one outstanding and two new
+    // entries, 2 waves fit exactly in the new lease.
+    app.lease.fetch_duration_seconds = 20;
+    let matching = [ids[0], ids[2], ids[3]];
+    let distinct = per_entry_success_strategy();
+    let strategy = MockStrategy {
+        strategy: ExtractorStrategy::Readability,
+        extract_fn: Box::new(move |task, bytes, url| {
+            let mut article = distinct.extract(task, bytes, url)?;
+            if matching.contains(&task.feed_entry_id) {
+                article.content_hash = "shared-body".to_string();
+            }
+            Ok(article)
+        }),
+    };
+    let deps = common::extract_deps(
+        pool.clone(),
+        Arc::new(app),
+        gate.clone(),
+        vec![Arc::new(strategy)],
+    );
+    let flow = ExtractFlow::new(Arc::new(deps));
+    let run = tokio::spawn(async move { flow.run(opts(2, 2)).await });
+    let origin = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let mut first = None;
+        while let Some(id) = calls.recv().await {
+            // Both entries in batch 2 share the slow entry's body. With one
+            // free slot the first has persisted before the other can start.
+            if [ids[2], ids[3]].contains(&id)
+                && let Some(origin) = first.replace(id)
+            {
+                return Some(origin);
+            }
+        }
+        None
+    })
+    .await;
+    gate.release.notify_one();
+    let summary = run.await.unwrap();
+    let origin = origin
+        .expect("second batch must run in the free slot")
+        .unwrap();
+    assert_eq!(
+        (
+            summary.batches_executed,
+            summary.claimed,
+            summary.persisted,
+            summary.dedup_skipped
+        ),
+        (2, 4, 2, 2)
+    );
+    assert!(summary.max_batches_reached);
+    let same_article: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM feed_entries slow
+         JOIN feed_entries fast ON slow.article_id = fast.article_id
+         JOIN articles a ON a.id = fast.article_id AND a.origin_feed_entry_id = fast.id
+         WHERE slow.id = ? AND fast.id = ?
+           AND slow.state = 'dedup_skipped' AND fast.state = 'persisted'",
+    )
+    .bind(ids[0])
+    .bind(origin)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(same_article, 1);
+    assert_eq!(entry_row(&pool, ids[4]).await.0, "pending_fetch");
 }
 
 // === Retry cooldown: retryable failures no longer stop the run ===

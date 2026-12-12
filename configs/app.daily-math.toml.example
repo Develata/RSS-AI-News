@@ -39,6 +39,8 @@ local_output_dir = "/opt/gitclone/rss-ai-news/server-configs/daily-math/output"
 include_unscored = true
 max_items_per_report = 30
 min_importance_score = 0
+# 新安装收录近 7 天及未注明发布时间的文章。归档用途设为 0，旧配置省略时同样保留历史稿。
+candidate_window_days = 7
 candidate_window_hours = 72
 
 [publish.template]

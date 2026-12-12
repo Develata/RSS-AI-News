@@ -169,24 +169,30 @@ impl CommandSummary for ReindexCommandSummary {
     }
 }
 
+pub(super) fn dry_run_mode(global: bool, args: &ReindexArgs) -> Result<bool, CliError> {
+    let dry_run = global || args.dry_run;
+    if dry_run && args.abort.is_some() {
+        return Err(CliError::ReindexAbortDryRun);
+    }
+    Ok(dry_run)
+}
+
 pub async fn run(cli: &Cli, args: &ReindexArgs) -> Result<ReindexCommandSummary, CliError> {
+    run_with_metrics(cli, args, None).await
+}
+
+pub(super) async fn run_with_metrics(
+    cli: &Cli,
+    args: &ReindexArgs,
+    metrics: Option<rss_ai_news_observability::SharedMetrics>,
+) -> Result<ReindexCommandSummary, CliError> {
     // Every reindex target upgrades a global rule. A filtered configuration is
     // not an authoritative list of sources to archive, and the hash scans are
     // global as well. Reject the misleading combination before opening storage.
     if cli.category.is_some() {
         return Err(CliError::ReindexCategoryFilterUnsupported);
     }
-    let dry_run = cli.dry_run || args.dry_run;
-    if dry_run && args.abort.is_some() {
-        return Err(config::ConfigError::ValidationFailed {
-            report: config::DiagnosticReport::new(vec![config::Diagnostic::new(
-                "cli",
-                "reindex.abort",
-                "reindex --abort cannot be combined with --dry-run",
-            )]),
-        }
-        .into());
-    }
+    let dry_run = dry_run_mode(cli.dry_run, args)?;
     // §4.8 line 290 abort 分支优先于 target 分支。clap 已通过 conflicts_with
     // 保证两者互斥；这里只需识别 `Some(job_id)` 即可。
     if let Some(raw) = &args.abort {
@@ -237,7 +243,7 @@ pub async fn run(cli: &Cli, args: &ReindexArgs) -> Result<ReindexCommandSummary,
 
     let mut outcomes = Vec::with_capacity(domain_targets.len());
     for target in domain_targets {
-        let flow = ReindexFlow::new(ctx.clone());
+        let flow = ReindexFlow::new(ctx.clone()).with_metrics(metrics.clone());
         let rule_fingerprint = reindex_rule_fingerprint(target, &categories);
         let outcome = run_single_target(
             flow,

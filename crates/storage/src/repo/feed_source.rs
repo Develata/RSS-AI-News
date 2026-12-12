@@ -54,6 +54,8 @@ pub trait RecentFeedSourceHealthRepository: Send + Sync {
 #[async_trait]
 pub trait FeedSourceRepository: Send + Sync {
     async fn upsert(&self, src: &FeedSource) -> Result<i64, StorageError>;
+    /// Synchronize configuration without replacing fetch state on an unchanged endpoint.
+    async fn upsert_config(&self, src: &FeedSource) -> Result<i64, StorageError>;
     async fn find_by_id(&self, id: i64) -> Result<Option<FeedSource>, StorageError>;
     async fn find_by_keys(
         &self,
@@ -124,6 +126,28 @@ pub trait FeedSourceRepository: Send + Sync {
         last_modified: Option<&str>,
         fetched_at: OffsetDateTime,
         success_at: OffsetDateTime,
+    ) -> Result<bool, StorageError> {
+        self.record_representation(
+            id,
+            endpoint,
+            FeedRepresentation {
+                etag,
+                last_modified,
+                newest_omitted_unix_s: None,
+            },
+            fetched_at,
+            success_at,
+        )
+        .await
+    }
+    /// Replace the validators and their discovery coverage together, after all entry writes succeed.
+    async fn record_representation(
+        &self,
+        id: i64,
+        endpoint: FeedEndpoint<'_>,
+        representation: FeedRepresentation<'_>,
+        fetched_at: OffsetDateTime,
+        success_at: OffsetDateTime,
     ) -> Result<bool, StorageError>;
     /// 304 write-back: like [`Self::update_after_fetch_success`], but `None`
     /// validators keep the stored values instead of clearing them.
@@ -151,6 +175,13 @@ pub trait FeedSourceRepository: Send + Sync {
 pub struct FeedEndpoint<'a> {
     pub feed_url: &'a str,
     pub feed_kind: rss_ai_news_domain::state::FeedKind,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FeedRepresentation<'a> {
+    pub etag: Option<&'a str>,
+    pub last_modified: Option<&'a str>,
+    pub newest_omitted_unix_s: Option<i64>,
 }
 
 #[derive(Debug, Clone)]

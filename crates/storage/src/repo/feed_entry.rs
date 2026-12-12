@@ -160,7 +160,33 @@ pub trait RecentFeedEntryRepository: Send + Sync {
 }
 
 #[async_trait]
+pub trait FeedEntryWriter: Send {
+    /// One atomic, independently committed insert. Dropping a writer releases
+    /// its connection and never rolls back an earlier successful call.
+    async fn insert(
+        &mut self,
+        entry: &NewFeedEntry,
+    ) -> Result<FeedEntryInsertOutcome, StorageError>;
+}
+
+#[async_trait]
+impl<R: FeedEntryRepository + ?Sized> FeedEntryWriter for &R {
+    async fn insert(
+        &mut self,
+        entry: &NewFeedEntry,
+    ) -> Result<FeedEntryInsertOutcome, StorageError> {
+        self.insert_deduplicated(entry).await
+    }
+}
+
+#[async_trait]
 pub trait FeedEntryRepository: Send + Sync {
+    /// A sequential write stream for one parsed feed. Adapters can amortize
+    /// pool acquisition; existing repositories retain their single-row behavior.
+    fn writer(&self) -> Box<dyn FeedEntryWriter + '_> {
+        Box::new(self)
+    }
+
     async fn insert_deduplicated(
         &self,
         entry: &NewFeedEntry,

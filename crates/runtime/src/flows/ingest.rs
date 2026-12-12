@@ -3,13 +3,13 @@ use std::time::Duration as StdDuration;
 
 use rss_ai_news_config::{CategoryConfig, SourceConfig, SourceSecrets};
 use rss_ai_news_domain::SecretString;
-use rss_ai_news_domain::dto::feed::{FeedEntryMeta, FeedFetchRequest};
+use rss_ai_news_domain::dto::feed::FeedFetchRequest;
 use rss_ai_news_domain::error::ClassifiedError;
-use rss_ai_news_domain::link_normalizer::normalize_link;
 use rss_ai_news_domain::model::FeedSource;
 use rss_ai_news_domain::state::{FeedKind, FeedSourceStatus};
 use rss_ai_news_feed::{TransportCharset, parse_feed_with_charset};
-use rss_ai_news_storage::{FeedEndpoint, FeedEntryInsertOutcome, NewFeedEntry, StorageError};
+use rss_ai_news_observability::MetricsRecorder;
+use rss_ai_news_storage::{FeedEndpoint, FeedRepresentation, StorageError};
 use serde_json::json;
 use time::OffsetDateTime;
 use tokio::task::JoinSet;
@@ -17,12 +17,18 @@ use tokio::task::JoinSet;
 use crate::artifact::ArtifactWriter;
 use crate::context::IngestDeps;
 use crate::events::RunEventEmitter;
+use crate::flows::ingest_metrics;
 use crate::flows::maintenance::purge_expired_artifacts;
+
+mod entries;
+mod window;
+use window::DiscoveryWindow;
 
 #[derive(Debug, Clone, Default)]
 pub struct IngestOptions {
     pub category_keys: Vec<String>,
     pub max_sources: Option<usize>,
+    pub candidate_window_days: u32,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -36,6 +42,7 @@ pub struct IngestSummary {
     pub tasks_panicked: u32,
     pub entries_discovered: u32,
     pub entries_inserted: u32,
+    pub entries_out_of_window: u32,
     pub entries_uid_dup: u32,
     pub entries_link_dup: u32,
     /// Sources whose failure came from our own storage (subset of `sources_failed`).
@@ -52,6 +59,7 @@ pub struct IngestSourceOutcome {
     pub status: IngestSourceStatus,
     pub entries_discovered: u32,
     pub entries_inserted: u32,
+    pub entries_out_of_window: u32,
     pub entries_uid_dup: u32,
     pub entries_link_dup: u32,
     pub error_kind: Option<String>,
@@ -72,6 +80,7 @@ struct SourceTask {
     category_key: String,
     source_key: String,
     source_id: i64,
+    newest_omitted_unix_s: Option<i64>,
     existing_etag: Option<String>,
     existing_last_modified: Option<String>,
     feed_url: String,
@@ -103,6 +112,20 @@ impl IngestFlow {
     }
 
     pub async fn run(&self, opts: IngestOptions) -> IngestSummary {
+        self.run_with_metrics(opts, None).await
+    }
+
+    /// Run once, optionally reporting process-local progress as work completes.
+    pub async fn run_with_metrics(
+        &self,
+        opts: IngestOptions,
+        metrics: Option<&dyn MetricsRecorder>,
+    ) -> IngestSummary {
+        if let Some(recorder) = metrics {
+            for category in self.selected_categories(&opts) {
+                ingest_metrics::start_category(recorder, &category.category.key);
+            }
+        }
         let emitter = RunEventEmitter {
             run_id: &self.ctx.run.run_id,
             stage: "ingest",
@@ -131,7 +154,7 @@ impl IngestFlow {
                 && let Some(result) = join_set.join_next().await
             {
                 match result {
-                    Ok(outcome) => summary.record(outcome),
+                    Ok(outcome) => summary.record(outcome, metrics),
                     Err(error) => {
                         tracing::error!("ingest source task panicked or was cancelled: {error}");
                         summary.tasks_panicked += 1;
@@ -141,7 +164,7 @@ impl IngestFlow {
             match self.resolve_source(category, source).await {
                 Ok(task) => {
                     let ctx = Arc::clone(&self.ctx);
-                    join_set.spawn(Self::process_source(ctx, task));
+                    join_set.spawn(Self::process_source(ctx, task, opts.candidate_window_days));
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -149,25 +172,29 @@ impl IngestFlow {
                         source_key = %source.key,
                         "failed to resolve feed source: {error}"
                     );
-                    summary.record(IngestSourceOutcome {
-                        source_id: 0,
-                        category_key: category.category.key.clone(),
-                        source_key: source.key.clone(),
-                        status: IngestSourceStatus::Failed,
-                        entries_discovered: 0,
-                        entries_inserted: 0,
-                        entries_uid_dup: 0,
-                        entries_link_dup: 0,
-                        error_kind: Some(error.error_kind().to_string()),
-                        storage_failed: true,
-                    });
+                    summary.record(
+                        IngestSourceOutcome {
+                            source_id: 0,
+                            category_key: category.category.key.clone(),
+                            source_key: source.key.clone(),
+                            status: IngestSourceStatus::Failed,
+                            entries_discovered: 0,
+                            entries_inserted: 0,
+                            entries_out_of_window: 0,
+                            entries_uid_dup: 0,
+                            entries_link_dup: 0,
+                            error_kind: Some(error.error_kind().to_string()),
+                            storage_failed: true,
+                        },
+                        metrics,
+                    );
                 }
             }
         }
 
         while let Some(result) = join_set.join_next().await {
             match result {
-                Ok(outcome) => summary.record(outcome),
+                Ok(outcome) => summary.record(outcome, metrics),
                 Err(error) => {
                     tracing::error!("ingest source task panicked or was cancelled: {error}");
                     summary.tasks_panicked += 1;
@@ -190,6 +217,7 @@ impl IngestFlow {
                     "tasks_panicked": summary.tasks_panicked,
                     "entries_discovered": summary.entries_discovered,
                     "entries_inserted": summary.entries_inserted,
+                    "entries_out_of_window": summary.entries_out_of_window,
                     "entries_uid_dup": summary.entries_uid_dup,
                     "entries_link_dup": summary.entries_link_dup,
                 })),
@@ -199,19 +227,24 @@ impl IngestFlow {
         summary
     }
 
+    fn selected_categories<'a>(
+        &'a self,
+        opts: &'a IngestOptions,
+    ) -> impl Iterator<Item = &'a CategoryConfig> {
+        self.categories.iter().filter(|category| {
+            opts.category_keys.is_empty()
+                || opts
+                    .category_keys
+                    .iter()
+                    .any(|key| key == &category.category.key)
+        })
+    }
+
     fn collect_enabled_sources<'a>(
         &'a self,
         opts: &'a IngestOptions,
     ) -> impl Iterator<Item = (&'a CategoryConfig, &'a SourceConfig)> {
-        self.categories
-            .iter()
-            .filter(|category| {
-                opts.category_keys.is_empty()
-                    || opts
-                        .category_keys
-                        .iter()
-                        .any(|key| key == &category.category.key)
-            })
+        self.selected_categories(opts)
             .flat_map(|category| {
                 category
                     .sources
@@ -256,8 +289,6 @@ impl IngestFlow {
                 || existing.status != FeedSourceStatus::Active
                 || existing.priority != i64::from(source.priority);
             if needs_sync {
-                let endpoint_changed =
-                    existing.feed_url != source.feed_url || existing.feed_kind != source.feed_kind;
                 let mut updated = existing;
                 updated.display_name = source.display_name.clone();
                 updated.feed_url = source.feed_url.clone();
@@ -270,14 +301,7 @@ impl IngestFlow {
                 // 一次 active_rule 读，不影响无变化热路径。
                 updated.config_version = self.active_config_version_id().await?;
                 updated.updated_at = OffsetDateTime::now_utc();
-                if endpoint_changed {
-                    updated.etag = None;
-                    updated.last_modified = None;
-                    updated.consecutive_failures = 0;
-                    updated.last_error = None;
-                    updated.last_error_kind = None;
-                }
-                let id = self.ctx.feed_source_repo.upsert(&updated).await?;
+                let id = self.ctx.feed_source_repo.upsert_config(&updated).await?;
                 self.read_back_source(id).await?
             } else {
                 existing
@@ -300,6 +324,7 @@ impl IngestFlow {
                 priority: i64::from(source.priority),
                 etag: None,
                 last_modified: None,
+                newest_omitted_unix_s: None,
                 last_fetched_at: None,
                 last_success_at: None,
                 consecutive_failures: 0,
@@ -309,7 +334,7 @@ impl IngestFlow {
                 created_at: now,
                 updated_at: now,
             };
-            let id = self.ctx.feed_source_repo.upsert(&new_source).await?;
+            let id = self.ctx.feed_source_repo.upsert_config(&new_source).await?;
             self.read_back_source(id).await?
         };
 
@@ -317,6 +342,7 @@ impl IngestFlow {
             category_key: feed_source.category_key,
             source_key: feed_source.source_key,
             source_id: feed_source.id,
+            newest_omitted_unix_s: feed_source.newest_omitted_unix_s,
             existing_etag: feed_source.etag,
             existing_last_modified: feed_source.last_modified,
             feed_url: feed_source.feed_url,
@@ -339,7 +365,11 @@ impl IngestFlow {
             .ok_or_else(|| source_row_missing(id))
     }
 
-    async fn process_source(ctx: Arc<IngestDeps>, task: SourceTask) -> IngestSourceOutcome {
+    async fn process_source(
+        ctx: Arc<IngestDeps>,
+        task: SourceTask,
+        candidate_window_days: u32,
+    ) -> IngestSourceOutcome {
         let now = OffsetDateTime::now_utc();
         let emitter = RunEventEmitter {
             run_id: &ctx.run.run_id,
@@ -353,6 +383,7 @@ impl IngestFlow {
             status: IngestSourceStatus::Failed,
             entries_discovered: 0,
             entries_inserted: 0,
+            entries_out_of_window: 0,
             entries_uid_dup: 0,
             entries_link_dup: 0,
             error_kind: None,
@@ -365,6 +396,13 @@ impl IngestFlow {
             feed_url: &endpoint_url,
             feed_kind: task.feed_kind,
         };
+        let window = DiscoveryWindow::new(now, candidate_window_days);
+        let needs_body = window.needs_body(task.newest_omitted_unix_s);
+        let (etag, last_modified) = if needs_body {
+            (None, None)
+        } else {
+            (task.existing_etag, task.existing_last_modified)
+        };
         let fetch_request = FeedFetchRequest {
             source_id: task.source_id,
             category_key: task.category_key,
@@ -372,8 +410,8 @@ impl IngestFlow {
             feed_url: task.feed_url,
             feed_kind: task.feed_kind,
             rsshub_access_key: task.rsshub_access_key,
-            etag: task.existing_etag,
-            last_modified: task.existing_last_modified,
+            etag,
+            last_modified,
             timeout: StdDuration::from_secs(ctx.http.timeout_seconds),
         };
 
@@ -405,42 +443,48 @@ impl IngestFlow {
         };
 
         if raw.not_modified {
-            // A 304 need not repeat the validators: keep the stored ones when
-            // absent so the next request stays conditional (AC-P-01).
-            match write_back(
-                &ctx,
-                ctx.feed_source_repo
-                    .update_after_not_modified(
-                        task.source_id,
-                        endpoint,
-                        raw.etag.as_deref(),
-                        raw.last_modified.as_deref(),
-                        now,
-                        now,
+            if needs_body {
+                let message = "source returned 304 to an unconditional request; historical entries must be fetched again";
+                emitter
+                    .emit(
+                        "source_fetch_failed",
+                        "warn",
+                        Some("feed_source"),
+                        Some(task.source_id),
+                        message,
+                        Some(json!({ "error_kind": "unexpected_not_modified" })),
                     )
-                    .await,
-                task.source_id,
-                endpoint,
-            )
-            .await
-            {
-                Ok(WriteBack::Applied) => {}
-                Ok(WriteBack::Stale) => {
-                    outcome.error_kind = Some(STALE_ENDPOINT_KIND.to_string());
-                    return outcome;
-                }
-                Err(error) => {
-                    // The source state was not recorded: not a success.
-                    tracing::warn!(
-                        source_id = task.source_id,
-                        "failed to update source success: {error}"
-                    );
-                    outcome.error_kind = Some(error.error_kind().to_string());
-                    outcome.storage_failed = true;
-                    return outcome;
-                }
+                    .await;
+                record_fetch_failure(
+                    &ctx,
+                    &mut outcome,
+                    endpoint,
+                    now,
+                    message,
+                    "unexpected_not_modified",
+                )
+                .await;
+                return outcome;
             }
-            outcome.status = IngestSourceStatus::NotModified;
+            // Merge omitted 304 headers with the validators sent in *this*
+            // request so concurrent responses cannot mix coverage and validators.
+            let representation = FeedRepresentation {
+                etag: raw.etag.as_deref().or(fetch_request.etag.as_deref()),
+                last_modified: raw
+                    .last_modified
+                    .as_deref()
+                    .or(fetch_request.last_modified.as_deref()),
+                newest_omitted_unix_s: task.newest_omitted_unix_s,
+            };
+            finish_fetch(
+                &ctx,
+                &mut outcome,
+                endpoint,
+                representation,
+                now,
+                IngestSourceStatus::NotModified,
+            )
+            .await;
             return outcome;
         }
 
@@ -496,6 +540,9 @@ impl IngestFlow {
             .await;
         }
 
+        // Parsed entries own their fields. Release the response before waiting
+        // on per-entry writes, including when several sources are in flight.
+        drop(raw_payload_bytes);
         let entries = match parsed {
             Ok(entries) => entries,
             Err(error) => {
@@ -523,90 +570,101 @@ impl IngestFlow {
             }
         };
 
-        if let Err(error) =
-            process_entries(&ctx, &emitter, &mut outcome, task.source_id, now, entries).await
-        {
-            let message = error.display_user();
-            emitter
-                .emit(
-                    "source_persist_failed",
-                    "error",
-                    Some("feed_source"),
-                    Some(task.source_id),
-                    &message,
-                    Some(json!({ "error_kind": error.error_kind() })),
-                )
-                .await;
-            match write_back(
-                &ctx,
-                ctx.feed_source_repo
-                    .update_after_fetch_failure(
-                        task.source_id,
-                        endpoint,
-                        now,
-                        &message,
-                        error.error_kind(),
-                    )
-                    .await,
-                task.source_id,
-                endpoint,
-            )
-            .await
-            {
-                // A stale endpoint records nothing for B (R3E-S12); the
-                // entry write failed in our own storage either way, so the
-                // source stays a storage failure with that error's kind.
-                Ok(WriteBack::Applied | WriteBack::Stale) => {}
-                Err(storage_error) => {
-                    tracing::warn!(
-                        source_id = task.source_id,
-                        "failed to update source persistence failure: {storage_error}"
-                    );
-                }
-            }
-            outcome.error_kind = Some(error.error_kind().to_string());
-            outcome.storage_failed = true;
-            return outcome;
-        }
-
-        match write_back(
-            &ctx,
-            ctx.feed_source_repo
-                .update_after_fetch_success(
-                    task.source_id,
-                    endpoint,
-                    raw.etag.as_deref(),
-                    raw.last_modified.as_deref(),
-                    now,
-                    now,
-                )
-                .await,
-            task.source_id,
-            endpoint,
+        let newest_omitted_unix_s = match entries::process_entries(
+            ctx.feed_entry_repo.as_ref(),
+            &emitter,
+            &mut outcome,
+            now,
+            window,
+            entries,
         )
         .await
         {
-            Ok(WriteBack::Applied) => {}
-            Ok(WriteBack::Stale) => {
-                outcome.error_kind = Some(STALE_ENDPOINT_KIND.to_string());
-                return outcome;
-            }
+            Ok(newest) => newest,
             Err(error) => {
-                // Entries are stored, but the source's fetch state (etag,
-                // last_success_at) is not: report the source as a storage
-                // failure.
-                tracing::warn!(
-                    source_id = task.source_id,
-                    "failed to update source success: {error}"
-                );
+                let message = error.display_user();
+                emitter
+                    .emit(
+                        "source_persist_failed",
+                        "error",
+                        Some("feed_source"),
+                        Some(task.source_id),
+                        &message,
+                        Some(json!({ "error_kind": error.error_kind() })),
+                    )
+                    .await;
+                match write_back(
+                    &ctx,
+                    ctx.feed_source_repo
+                        .update_after_fetch_failure(
+                            task.source_id,
+                            endpoint,
+                            now,
+                            &message,
+                            error.error_kind(),
+                        )
+                        .await,
+                    task.source_id,
+                    endpoint,
+                )
+                .await
+                {
+                    // A stale endpoint records nothing for B (R3E-S12); the
+                    // entry write failed in our own storage either way, so the
+                    // source stays a storage failure with that error's kind.
+                    Ok(WriteBack::Applied | WriteBack::Stale) => {}
+                    Err(storage_error) => {
+                        tracing::warn!(
+                            source_id = task.source_id,
+                            "failed to update source persistence failure: {storage_error}"
+                        );
+                    }
+                }
                 outcome.error_kind = Some(error.error_kind().to_string());
                 outcome.storage_failed = true;
                 return outcome;
             }
-        }
+        };
 
-        outcome.status = IngestSourceStatus::Succeeded;
+        let representation = FeedRepresentation {
+            etag: raw.etag.as_deref(),
+            last_modified: raw.last_modified.as_deref(),
+            newest_omitted_unix_s,
+        };
+        finish_fetch(
+            &ctx,
+            &mut outcome,
+            endpoint,
+            representation,
+            now,
+            IngestSourceStatus::Succeeded,
+        )
+        .await;
         outcome
+    }
+}
+
+async fn finish_fetch(
+    ctx: &IngestDeps,
+    outcome: &mut IngestSourceOutcome,
+    endpoint: FeedEndpoint<'_>,
+    representation: FeedRepresentation<'_>,
+    now: OffsetDateTime,
+    status: IngestSourceStatus,
+) {
+    let id = outcome.source_id;
+    let written = ctx
+        .feed_source_repo
+        .record_representation(id, endpoint, representation, now, now)
+        .await;
+    match write_back(ctx, written, id, endpoint).await {
+        Ok(WriteBack::Applied) => outcome.status = status,
+        Ok(WriteBack::Stale) => outcome.error_kind = Some(STALE_ENDPOINT_KIND.to_string()),
+        Err(error) => {
+            tracing::warn!(source_id = id, "failed to update source success: {error}");
+            outcome.error_kind = Some(error.error_kind().to_string());
+            outcome.storage_failed = true;
+        }
     }
 }
 
@@ -718,102 +776,11 @@ async fn write_feed_artifact(
     }
 }
 
-async fn process_entries(
-    ctx: &IngestDeps,
-    emitter: &RunEventEmitter<'_>,
-    outcome: &mut IngestSourceOutcome,
-    source_id: i64,
-    now: OffsetDateTime,
-    entries: Vec<FeedEntryMeta>,
-) -> Result<(), StorageError> {
-    let mut uid_dup_hits = Vec::new();
-    let mut link_dup_hits = Vec::new();
-    let mut insert_error = None;
-
-    for meta in entries {
-        outcome.entries_discovered += 1;
-        let normalized = match normalize_link(&meta.link_raw) {
-            Ok(normalized) => normalized,
-            Err(error) => {
-                tracing::debug!(
-                    source_id,
-                    feed_entry_uid = %meta.feed_entry_uid,
-                    "skip entry with invalid link: {error}"
-                );
-                continue;
-            }
-        };
-
-        let new_entry = NewFeedEntry {
-            source_id,
-            feed_entry_uid: meta.feed_entry_uid.clone(),
-            normalized_link: normalized.normalized,
-            link_hash: normalized.link_hash,
-            title_raw: meta.title_raw,
-            summary_raw: meta.summary_raw,
-            published_at: meta.published_at,
-            discovered_at: now,
-        };
-
-        match ctx.feed_entry_repo.insert_deduplicated(&new_entry).await {
-            Ok(FeedEntryInsertOutcome::Inserted(entry_id)) => {
-                outcome.entries_inserted += 1;
-                tracing::info!(
-                    target = "feed_entry.transition",
-                    id = entry_id,
-                    from = "none",
-                    to = "pending_fetch",
-                    reason = "ingest_discovered"
-                );
-            }
-            Ok(FeedEntryInsertOutcome::UidDuplicate) => {
-                outcome.entries_uid_dup += 1;
-                uid_dup_hits.push(json!({ "feed_entry_uid": new_entry.feed_entry_uid }));
-            }
-            Ok(FeedEntryInsertOutcome::LinkDuplicate) => {
-                outcome.entries_link_dup += 1;
-                link_dup_hits.push(json!({
-                    "feed_entry_uid": new_entry.feed_entry_uid,
-                    "link_hash": new_entry.link_hash,
-                    "normalized_link": new_entry.normalized_link,
-                }));
-            }
-            Err(error) => {
-                tracing::warn!(
-                    source_id,
-                    feed_entry_uid = %new_entry.feed_entry_uid,
-                    "feed entry insert failed: {error}"
-                );
-                insert_error = Some(error);
-                break;
-            }
-        }
-    }
-
-    if !uid_dup_hits.is_empty() || !link_dup_hits.is_empty() {
-        emitter
-            .emit(
-                "entry_dedup_skipped",
-                "info",
-                Some("feed_entry"),
-                None,
-                "feed entries skipped by ingest dedup",
-                Some(json!({
-                    "uid_dup": uid_dup_hits,
-                    "link_dup": link_dup_hits,
-                })),
-            )
-            .await;
-    }
-
-    match insert_error {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
-}
-
 impl IngestSummary {
-    fn record(&mut self, outcome: IngestSourceOutcome) {
+    fn record(&mut self, outcome: IngestSourceOutcome, metrics: Option<&dyn MetricsRecorder>) {
+        if let Some(recorder) = metrics {
+            ingest_metrics::source_completed(recorder, &outcome);
+        }
         match outcome.status {
             IngestSourceStatus::Succeeded => self.sources_succeeded += 1,
             IngestSourceStatus::NotModified => self.sources_not_modified += 1,
@@ -824,6 +791,7 @@ impl IngestSummary {
         }
         self.entries_discovered += outcome.entries_discovered;
         self.entries_inserted += outcome.entries_inserted;
+        self.entries_out_of_window += outcome.entries_out_of_window;
         self.entries_uid_dup += outcome.entries_uid_dup;
         self.entries_link_dup += outcome.entries_link_dup;
         if outcome.status == IngestSourceStatus::Failed && self.failure_samples.len() < 32 {
@@ -844,6 +812,7 @@ mod tests {
             status,
             entries_discovered: 0,
             entries_inserted: 0,
+            entries_out_of_window: 0,
             entries_uid_dup: 0,
             entries_link_dup: 0,
             error_kind: None,
@@ -863,9 +832,9 @@ mod tests {
             outcome.entries_inserted = 2;
             outcome.entries_uid_dup = 1;
             outcome.entries_link_dup = 1;
-            summary.record(outcome);
-            summary.record(mk_outcome(IngestSourceStatus::NotModified));
-            summary.record(mk_outcome(IngestSourceStatus::Failed));
+            summary.record(outcome, None);
+            summary.record(mk_outcome(IngestSourceStatus::NotModified), None);
+            summary.record(mk_outcome(IngestSourceStatus::Failed), None);
         }
         assert_eq!(summary.sources_succeeded, 100);
         assert_eq!(summary.sources_not_modified, 100);

@@ -3,8 +3,8 @@ use std::io::{self, Write};
 use rss_ai_news_config::{self as config, CategoryConfig, LoadedConfig};
 use rss_ai_news_domain::error::ClassifiedError;
 use rss_ai_news_runtime::{
-    PublishFlow, PublishFreezeOptions, PublishInitOptions, PublishInitOutcome,
-    PublishRemoteBatchItemOptions, PublishRemoteBatchOptions, PublishRenderOptions, RuntimeError,
+    PublishFlow, PublishInitOptions, PublishInitOutcome, PublishRemoteBatchItemOptions,
+    PublishRemoteBatchOptions, RuntimeError,
     flows::publish::{
         ForceRenderTrace, PublishRuleVersions, ReportPathSpec, bootstrap_publish_rule_versions,
         check_report_path_collisions, default_report_date,
@@ -98,13 +98,21 @@ impl CommandSummary for PublishAllCommandSummary {
 }
 
 pub async fn run(cli: &Cli, args: &PublishArgs) -> Result<PublishAllCommandSummary, CliError> {
+    run_with_metrics(cli, args, None).await
+}
+
+pub(super) async fn run_with_metrics(
+    cli: &Cli,
+    args: &PublishArgs,
+    metrics: Option<rss_ai_news_observability::SharedMetrics>,
+) -> Result<PublishAllCommandSummary, CliError> {
     let loaded = config::load_skip_env_checks(&cli.config_dir, None, cli.to_cli_overrides())?;
     // Everything that can refuse the run (incl. the real-date path collision
     // check) happens before storage is opened: opening it migrates the
     // database and rotates the active config row (R1-P-S7).
     let date = preflight(&loaded, args)?;
     let pool = open_write_storage(&loaded).await?;
-    run_loaded(&loaded, &pool, args, &date).await
+    run_loaded(&loaded, &pool, args, &date, metrics).await
 }
 
 /// Config / argument checks for publish-all, run before storage is opened.
@@ -177,6 +185,7 @@ pub(crate) async fn run_loaded(
     pool: &StoragePool,
     args: &PublishArgs,
     date: &str,
+    metrics: Option<rss_ai_news_observability::SharedMetrics>,
 ) -> Result<PublishAllCommandSummary, CliError> {
     let date = date.to_string();
     let categories = loaded
@@ -185,7 +194,7 @@ pub(crate) async fn run_loaded(
         .collect::<Vec<CategoryConfig>>();
     let ctx = build_publish_deps(loaded, pool, args.local_only)?;
     let rule_version_repo = rss_ai_news_storage::RuleVersionRepo::new_with_storage(pool.clone());
-    let flow = PublishFlow::new(ctx.clone());
+    let flow = PublishFlow::new(ctx.clone()).with_metrics(metrics.clone());
     // R9 Q6: before any category can end early on a terminal record.
     flow.run_maintenance().await;
     let mode = if args.local_only || ctx.publish_target_remote.is_none() {
@@ -216,21 +225,26 @@ pub(crate) async fn run_loaded(
     // remote batch below.
     for category in &categories {
         let mut stages = Vec::new();
+        let (freeze, render) =
+            super::publish::publication_options(loaded, category, &date, generated_at)?;
         let init = match flow
-            .init(PublishInitOptions {
-                category_key: category.category.key.clone(),
-                report_date: date.clone(),
-                target_timezone: loaded.app.publish.target_timezone.clone(),
-                render_version,
-                selection_policy_version,
-                // The target's own identity (`owner/repo:branch`) is what the
-                // remote stage compares against before sending (target drift guard).
-                remote_target: ctx
-                    .publish_target_remote
-                    .as_ref()
-                    .filter(|_| mode == "remote")
-                    .and_then(|target| target.target_identity()),
-            })
+            .init_with_render_options(
+                PublishInitOptions {
+                    category_key: category.category.key.clone(),
+                    report_date: date.clone(),
+                    target_timezone: loaded.app.publish.target_timezone.clone(),
+                    render_version,
+                    selection_policy_version,
+                    // The target's own identity (`owner/repo:branch`) is what the
+                    // remote stage compares against before sending (target drift guard).
+                    remote_target: ctx
+                        .publish_target_remote
+                        .as_ref()
+                        .filter(|_| mode == "remote")
+                        .and_then(|target| target.target_identity()),
+                },
+                &render,
+            )
             .await
         {
             Ok(init) => init,
@@ -280,37 +294,12 @@ pub(crate) async fn run_loaded(
             continue;
         }
 
-        let display_name = category.category.display_name.clone();
-        let title = format!("{display_name} {date}");
-        let effective = loaded
-            .effective_for_category(&category.category.key)
-            .ok_or_else(|| {
-                CliError::Runtime(RuntimeError::Config(format!(
-                    "category {} not found in loaded config",
-                    category.category.key
-                )))
-            })?;
-        let path_template = Some(effective.path_template.clone());
         let local = run_local_stages(
             &flow,
             publish_record_id,
             &state,
-            PublishFreezeOptions {
-                category_key: category.category.key.clone(),
-                max_items: effective.max_items_per_report,
-                min_importance_score: effective.min_importance_score,
-                include_unscored: effective.include_unscored,
-                ai_enabled: effective.ai_enabled,
-                candidate_window_hours: loaded.app.publish.candidate_window_hours,
-                excerpt_max_chars: 240,
-                path_template: path_template.clone(),
-            },
-            PublishRenderOptions {
-                category_display_name: display_name.clone(),
-                report_title: title.clone(),
-                generated_at,
-                path_template: path_template.clone(),
-            },
+            freeze,
+            render.clone(),
             &mut stages,
         )
         .await;
@@ -337,10 +326,10 @@ pub(crate) async fn run_loaded(
         {
             remote_items.push(PublishRemoteBatchItemOptions {
                 publish_record_id,
-                category_display_name: display_name,
-                report_title: title,
+                category_display_name: render.category_display_name,
+                report_title: render.report_title,
                 generated_at,
-                path_template,
+                path_template: render.path_template,
             });
         }
         summaries.push(category_summary(
@@ -388,6 +377,13 @@ pub(crate) async fn run_loaded(
         }
     }
 
+    for category in &summaries {
+        super::publish::record_category_result(
+            metrics.as_deref(),
+            &category.category,
+            &category.stages,
+        );
+    }
     Ok(PublishAllCommandSummary {
         date,
         render_version,

@@ -55,23 +55,31 @@ pub(crate) async fn purge_expired_artifacts(
 ///   attempt_count、失败直转终态，不存在耗尽卡死，15 §5）。
 pub(crate) async fn emit_maintenance_outcome(
     emitter: &RunEventEmitter<'_>,
-    table: &str,
+    metrics: Option<&dyn rss_ai_news_observability::MetricsRecorder>,
+    table: &'static str,
     reclaimed: Result<u64, StorageError>,
     swept: Option<Result<u64, StorageError>>,
 ) {
+    let count_rows = |name, count| {
+        if let Some(metrics) = metrics {
+            metrics.counter_inc(name, &[("table", table)], count);
+        }
+    };
     match reclaimed {
-        Ok(0) => {}
         Ok(count) => {
-            emitter
-                .emit(
-                    "leases_reclaimed",
-                    "info",
-                    None,
-                    None,
-                    "expired leases reclaimed at run start",
-                    Some(json!({ "table": table, "count": count })),
-                )
-                .await;
+            count_rows("rss_lease_reclaimed_total", count);
+            if count > 0 {
+                emitter
+                    .emit(
+                        "leases_reclaimed",
+                        "info",
+                        None,
+                        None,
+                        "expired leases reclaimed at run start",
+                        Some(json!({ "table": table, "count": count })),
+                    )
+                    .await;
+            }
         }
         Err(error) => {
             tracing::warn!(
@@ -82,18 +90,21 @@ pub(crate) async fn emit_maintenance_outcome(
     }
 
     match swept {
-        None | Some(Ok(0)) => {}
+        None => {}
         Some(Ok(count)) => {
-            emitter
-                .emit(
-                    "retry_budget_swept",
-                    "warn",
-                    None,
-                    None,
-                    "claimable rows with exhausted retry budget terminalized",
-                    Some(json!({ "table": table, "count": count })),
-                )
-                .await;
+            count_rows("rss_retry_budget_swept_total", count);
+            if count > 0 {
+                emitter
+                    .emit(
+                        "retry_budget_swept",
+                        "warn",
+                        None,
+                        None,
+                        "claimable rows with exhausted retry budget terminalized",
+                        Some(json!({ "table": table, "count": count })),
+                    )
+                    .await;
+            }
         }
         Some(Err(error)) => {
             tracing::warn!(

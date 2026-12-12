@@ -3,6 +3,7 @@ pub mod backfill;
 pub mod decision_run;
 pub mod extract;
 pub mod ingest;
+mod ingest_metrics;
 mod maintenance;
 pub mod publish;
 pub mod rebuild_report;

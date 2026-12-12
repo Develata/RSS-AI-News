@@ -221,6 +221,14 @@ impl CommandSummary for AiRunCommandSummary {
 /// one), like `publish-all`. Each category has its own credentials, model and
 /// prompt.
 pub async fn run(cli: &Cli, args: &AiRunArgs) -> Result<AiRunCommandSummary, CliError> {
+    run_with_metrics(cli, args, None).await
+}
+
+pub(super) async fn run_with_metrics(
+    cli: &Cli,
+    args: &AiRunArgs,
+    metrics: Option<rss_ai_news_observability::SharedMetrics>,
+) -> Result<AiRunCommandSummary, CliError> {
     let loaded = config::load_skip_env_checks(&cli.config_dir, None, cli.to_cli_overrides())?;
     if !loaded.app.ai.enabled {
         return Err(config::ConfigError::AiRunWhileDisabled.into());
@@ -232,7 +240,7 @@ pub async fn run(cli: &Cli, args: &AiRunArgs) -> Result<AiRunCommandSummary, Cli
         loaded.ai_credentials_for_category(&category.category.key)?;
     }
     let pool = open_write_storage(&loaded).await?;
-    run_categories(&loaded, &pool, &categories, args).await
+    run_categories(&loaded, &pool, &categories, args, metrics).await
 }
 
 /// Categories selected by the global `--category` filter; an unknown key or
@@ -259,17 +267,18 @@ pub(crate) async fn run_categories(
     pool: &StoragePool,
     categories: &[CategoryConfig],
     args: &AiRunArgs,
+    metrics: Option<rss_ai_news_observability::SharedMetrics>,
 ) -> Result<AiRunCommandSummary, CliError> {
     let started = Instant::now();
     if let [category] = categories {
-        let mut summary = run_category(loaded, pool, category, args).await?;
+        let mut summary = run_category(loaded, pool, category, args, metrics.clone()).await?;
         summary.duration_seconds = started.elapsed().as_secs_f64();
         return Ok(summary);
     }
     let mut total = AiRunCommandSummary::default();
     for category in categories {
         let key = &category.category.key;
-        match run_category(loaded, pool, category, args).await {
+        match run_category(loaded, pool, category, args, metrics.clone()).await {
             Ok(summary) => total.absorb(summary),
             Err(error) => {
                 tracing::error!(category_key = %key, "ai-run failed for category: {error}");
@@ -291,6 +300,7 @@ async fn run_category(
     pool: &StoragePool,
     category: &CategoryConfig,
     args: &AiRunArgs,
+    metrics: Option<rss_ai_news_observability::SharedMetrics>,
 ) -> Result<AiRunCommandSummary, CliError> {
     // W14-B：按选定板块解析有效凭证（override 非空 > 全局 env），缺失即
     // fail-fast（错误只含 env 变量名），单 client 静态装配。
@@ -364,6 +374,7 @@ async fn run_category(
     }
 
     let summary = AiRunFlow::new(ctx)
+        .with_metrics(metrics)
         .run(AiRunOptions {
             task_gen_batch_size: args.batch_size,
             process_batch_size: args.batch_size,

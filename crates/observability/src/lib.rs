@@ -7,5 +7,5 @@ pub mod redact;
 pub mod tracing_init;
 
 pub use health::{CheckOutcome, CheckReport, HealthCheck};
-pub use metrics::{InMemoryMetrics, MetricsRecorder, NullMetrics};
-pub use prometheus::{PrometheusMetrics, serve_metrics};
+pub use metrics::{InMemoryMetrics, MetricsRecorder, NullMetrics, SharedMetrics};
+pub use prometheus::{MetricsEndpoint, PrometheusMetrics, serve_metrics};

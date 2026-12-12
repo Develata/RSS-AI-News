@@ -38,7 +38,7 @@ pub use repo::{
     ContentHashReindexCandidate, DecisionArticle, DecisionAttemptRecord, DecisionExecution,
     DecisionFailure, DecisionFailureMode, DecisionIdentity, DecisionRawRecord, DecisionResultRepo,
     DecisionResultRepository, DecisionResultState, DecisionSuccess, FeedEntry,
-    FeedEntryInsertOutcome, FeedEntryRepo, FeedEntryRepository, FeedSourceRepo,
+    FeedEntryInsertOutcome, FeedEntryRepo, FeedEntryRepository, FeedEntryWriter, FeedSourceRepo,
     FeedSourceRepository, FinishReindexTxOutcome, FreezeSnapshotItem, FreezeSnapshotOutcome,
     FreezeSnapshotStatus, GeneratedPage, InsertPendingOutcome, LeaseGuardedWriteOutcome,
     LinkHashReindexCandidate, NewAiResult, NewArticle, NewFeedEntry, NewPublishRecord,
@@ -53,7 +53,9 @@ pub use repo::{
     StartReindexTxOutcome, TerminalAdvanceOutcome, TerminalAdvanceStatus, UnverifiedWriteUpdate,
     UpdateContentHashOutcome, UpdateLinkHashOutcome,
 };
-pub use repo::{FeedEndpoint, FreshWindow, ShareMark, ShareSide, ShareStage};
+pub use repo::{FeedEndpoint, FeedRepresentation, FreshWindow, ShareMark, ShareSide, ShareStage};
 pub use repo::{
     HtmlReplaySource, ReplayArticleDigest, ReplayProjectionRepo, ReplayProjectionRepository,
 };
+pub use repo::{LocalInstallDecision, LocalInstallGuard};
+pub use repo::{NewRenderArtifact, StoredRenderArtifact, StoredRenderArtifactMetadata};

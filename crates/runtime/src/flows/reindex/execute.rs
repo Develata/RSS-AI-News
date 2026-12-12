@@ -175,6 +175,7 @@ impl ReindexFlow {
                     priority: i64::from(source.priority),
                     etag: None,
                     last_modified: None,
+                    newest_omitted_unix_s: None,
                     last_fetched_at: None,
                     last_success_at: None,
                     consecutive_failures: 0,

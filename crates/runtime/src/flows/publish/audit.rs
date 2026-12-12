@@ -460,6 +460,25 @@ impl PublishFlow {
         })
     }
 
+    /// Exact recovery verified this record's path and single candidate before
+    /// starting remote reads. Only look up that path, pinned to this head.
+    pub(super) async fn verify_recorded_send(&self, record: FailedUnknownRecord) -> AuditPlan {
+        let head = self.pinned_head().await;
+        let mut audited = unread(&record);
+        audited.evidence.head_commit = head.as_ref().ok().cloned();
+        let category_key = Some(record.category_key.clone());
+        self.prepare_recorded_found(
+            Found {
+                record,
+                audited,
+                category_key,
+                head,
+            },
+            None,
+        )
+        .await
+    }
+
     /// R9 E2 / Q3: `--found` on a record with candidates, at its recorded
     /// destination and path P only: the commit the receipt names is the
     /// pinned head, else the first history commit showing a candidate, or
@@ -582,6 +601,15 @@ impl PublishFlow {
                 }
             }
         };
+        if commit.is_none() && audited.evidence.candidate_unknown {
+            audited.evidence.candidate_seen = Some(CandidateSighting {
+                path: path.clone(),
+                at_head: hit.commit == at,
+                commit: hit.commit.clone(),
+                blob_sha: hit.blob_sha.clone(),
+            });
+            audited.evidence.candidate_unknown = false;
+        }
         let note = format!(
             "confirmed found by publish-audit at {identity} {path} (commit {}, blob {}); {}",
             hit.commit,
@@ -899,10 +927,8 @@ impl PublishFlow {
         Ok(self
             .ctx
             .publish_record_repo
-            .list_failed_unknown(None, OffsetDateTime::now_utc())
-            .await?
-            .into_iter()
-            .find(|record| record.id == id))
+            .find_failed_unknown(id, OffsetDateTime::now_utc())
+            .await?)
     }
 
     /// The configured destination's head, read once per invocation.

@@ -11,7 +11,7 @@ pub struct RenderConfig {
     pub templates: RenderTemplates,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RenderTemplates {
     pub path_template: String,
     pub frontmatter_template: String,

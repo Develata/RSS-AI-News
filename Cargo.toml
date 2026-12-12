@@ -101,6 +101,7 @@ feed-rs = "2.4"
 
 # Testing
 tempfile = "3"
+testcontainers-modules = { version = "0.15", features = ["postgres"] }
 
 # GitHub API
 # Octocrab 0.54 即使 personal-token path 也要求一个 JWT backend；选择 AWS-LC，
@@ -132,6 +133,14 @@ edition.workspace = true
 [dependencies]
 rss-ai-news-cli.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+sqlx.workspace = true
+tempfile.workspace = true
+testcontainers-modules.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "process"] }
+wiremock = "0.6"
 
 [lints]
 workspace = true

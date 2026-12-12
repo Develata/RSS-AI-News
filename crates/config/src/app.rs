@@ -145,6 +145,9 @@ pub struct PublishConfig {
     /// path: not applied (see §4.5). Score0To100 enforces the 0-100 invariant
     /// at toml deserialization. See `docs-backup/design/config-schema.md` §357-358.
     pub min_importance_score: Score0To100,
+    /// Age limit for entry discovery. An omitted setting or zero retains historical entries.
+    #[serde(default)]
+    pub candidate_window_days: u32,
     /// Sliding candidate window for publish selection, in hours. `0` disables
     /// the window for manual backfills.
     #[serde(default = "PublishConfig::default_candidate_window_hours")]

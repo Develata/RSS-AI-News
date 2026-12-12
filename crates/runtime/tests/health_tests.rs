@@ -173,6 +173,49 @@ async fn disk_check_reports_fail_when_minimum_is_impossible() {
 // 与本文件既有 minimal-table 风格一致，免迁移/外键铺设。
 
 #[tokio::test]
+async fn shallow_lease_checks_compare_sqlite_instants_across_offsets() {
+    use rss_ai_news_runtime::doctor::health::lease_check::ExpiredLeaseCheck;
+    use time::{Duration, OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
+
+    let pool = memory_pool().await;
+    create_reindex_jobs_table(&pool).await;
+    sqlx::query("CREATE TABLE article_ai_results (state TEXT, lease_expires_at TEXT)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO article_ai_results(state) VALUES ('running')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO reindex_jobs(state,created_at) VALUES ('running',CURRENT_TIMESTAMP)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let storage = StoragePool::Sqlite(pool.clone());
+    let ai = ExpiredLeaseCheck::new(storage.clone());
+    let reindex = StuckReindexCheck::new(storage, 3600);
+    let now = OffsetDateTime::now_utc();
+    for (delta, offset, expected) in [(1, -4, "ok"), (-1, 4, "warn")] {
+        let deadline = (now + Duration::hours(delta))
+            .to_offset(UtcOffset::from_hms(offset, 0, 0).unwrap())
+            .format(&Rfc3339)
+            .unwrap();
+        sqlx::query("UPDATE article_ai_results SET lease_expires_at=?")
+            .bind(&deadline)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE reindex_jobs SET lease_expires_at=?")
+            .bind(&deadline)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(ai.run().await.status(), expected);
+        assert_eq!(reindex.run().await.status(), expected);
+    }
+}
+
+#[tokio::test]
 async fn stuck_reindex_check_warns_on_expired_running_and_stale_pending() {
     let pool = memory_pool().await;
     create_reindex_jobs_table(&pool).await;
@@ -400,6 +443,7 @@ fn app_config() -> AppConfig {
             include_unscored: false,
             max_items_per_report: NonZeroU32::new(30).expect("test default non-zero"),
             min_importance_score: Score0To100::try_new(30).expect("test default in range"),
+            candidate_window_days: 0,
             candidate_window_hours: 48,
         },
         dedup: DedupConfig {

@@ -571,6 +571,7 @@ fn feed_source(
         priority: 1,
         etag: None,
         last_modified: None,
+        newest_omitted_unix_s: None,
         last_fetched_at: None,
         last_success_at: None,
         consecutive_failures: 0,

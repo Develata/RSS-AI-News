@@ -39,6 +39,36 @@ impl RebuildReportFlow {
                     opts.publish_record_id
                 ))
             })?;
+        if opts.generated_at_override.is_none()
+            && let Some(artifact) = self
+                .ctx
+                .publish_record_repo
+                .rendered_artifact(record.id)
+                .await?
+        {
+            return Ok(RenderedReport {
+                publish_record_id: record.id,
+                category_key: record.category_key,
+                report_date: record.report_date,
+                relative_path: artifact.relative_path,
+                markdown_content: artifact.markdown_content,
+            });
+        }
+        if opts.generated_at_override.is_none()
+            && record.rendered_at.is_some()
+            && self
+                .ctx
+                .publish_record_repo
+                .frozen_inputs(record.id)
+                .await?
+                .is_some()
+        {
+            return Err(rss_ai_news_report::ReportError::FrozenEvidence(format!(
+                "record {} reached render but its original Markdown is missing",
+                record.id
+            ))
+            .into());
+        }
         let generated_at = opts
             .generated_at_override
             .or(record.rendered_at)

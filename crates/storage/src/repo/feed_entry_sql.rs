@@ -357,15 +357,19 @@ WHERE state = 'failed'
 // textual (`' ' < 'T'`) and shifts the window by a day. Both sides are mapped to
 // UTC whole-second `YYYY-MM-DD HH:MM:SS` text (bounds via
 // `super::sqlite_utc_seconds`). PostgreSQL's TIMESTAMPTZ keeps the shared SQL.
-pub(super) const COUNT_FEED_ENTRIES_IN_WINDOW_SQLITE_SQL: &str = r#"
+pub(super) const COUNT_FEED_ENTRIES_IN_WINDOW_SQLITE_SQL: &str = concat!(
+    r#"
 SELECT COUNT(*) FROM feed_entries
-WHERE ($1 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') >= $1)
-  AND ($2 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') < $2)
+WHERE "#,
+    sqlite_backfill_window!("created_at", "$1", "$2"),
+    r#"
   AND ($3 IS NULL
        OR source_id IN (SELECT fs.id FROM feed_sources fs WHERE fs.category_key = $3))
-"#;
+"#
+);
 
-pub(super) const RESET_FAILED_IN_WINDOW_SQLITE_SQL: &str = r#"
+pub(super) const RESET_FAILED_IN_WINDOW_SQLITE_SQL: &str = concat!(
+    r#"
 UPDATE feed_entries
 SET state = 'pending_fetch',
     attempt_count = 0,
@@ -376,11 +380,13 @@ SET state = 'pending_fetch',
     next_attempt_at = NULL,
     updated_at = $3
 WHERE state = 'failed'
-  AND ($1 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') >= $1)
-  AND ($2 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') < $2)
+  AND "#,
+    sqlite_backfill_window!("created_at", "$1", "$2"),
+    r#"
   AND ($4 IS NULL
        OR source_id IN (SELECT fs.id FROM feed_sources fs WHERE fs.category_key = $4))
-"#;
+"#
+);
 
 // DR-S4: `reset_failed_in_window` up to v0.5.2 reset `failed` rows to
 // 'discovered', which nothing consumes, so a database that ran
@@ -425,7 +431,8 @@ WHERE state = 'discovered'
 
 /// SQLite window variant of [`RECOVER_DISCOVERED_IN_WINDOW_SQL`] (TEXT
 /// `created_at`, as [`RESET_FAILED_IN_WINDOW_SQLITE_SQL`]).
-pub(super) const RECOVER_DISCOVERED_IN_WINDOW_SQLITE_SQL: &str = r#"
+pub(super) const RECOVER_DISCOVERED_IN_WINDOW_SQLITE_SQL: &str = concat!(
+    r#"
 UPDATE feed_entries
 SET state = 'pending_fetch',
     attempt_count = 0,
@@ -447,11 +454,13 @@ WHERE state = 'discovered'
         AND (other.article_id IS NOT NULL
              OR EXISTS (SELECT 1 FROM articles sa WHERE sa.origin_feed_entry_id = other.id))
   )
-  AND ($1 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') >= $1)
-  AND ($2 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') < $2)
+  AND "#,
+    sqlite_backfill_window!("created_at", "$1", "$2"),
+    r#"
   AND ($4 IS NULL
        OR source_id IN (SELECT fs.id FROM feed_sources fs WHERE fs.category_key = $4))
-"#;
+"#
+);
 
 /// 'discovered' rows left in the window (after the recovery: the guarded-out ones).
 pub(super) const COUNT_DISCOVERED_IN_WINDOW_SQL: &str = r#"
@@ -463,14 +472,17 @@ WHERE state = 'discovered'
        OR source_id IN (SELECT fs.id FROM feed_sources fs WHERE fs.category_key = $3))
 "#;
 
-pub(super) const COUNT_DISCOVERED_IN_WINDOW_SQLITE_SQL: &str = r#"
+pub(super) const COUNT_DISCOVERED_IN_WINDOW_SQLITE_SQL: &str = concat!(
+    r#"
 SELECT COUNT(*) FROM feed_entries
 WHERE state = 'discovered'
-  AND ($1 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') >= $1)
-  AND ($2 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') < $2)
+  AND "#,
+    sqlite_backfill_window!("created_at", "$1", "$2"),
+    r#"
   AND ($3 IS NULL
        OR source_id IN (SELECT fs.id FROM feed_sources fs WHERE fs.category_key = $3))
-"#;
+"#
+);
 
 pub(super) const LIST_FOR_LINK_HASH_REINDEX_SQL: &str = r#"
 SELECT id, normalized_link, link_hash

@@ -1,5 +1,7 @@
+#[path = "common/migration_tables.rs"]
+mod migration_tables;
+
 use std::{
-    collections::BTreeSet,
     path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -133,32 +135,15 @@ async fn migrations_apply_from_empty_database() {
 }
 
 #[tokio::test]
-async fn migrations_create_all_nine_tables() {
+async fn sqlite_migrations_create_exact_table_set() {
     let (_dir, pool) = make_test_pool().await;
-    let rows: Vec<(String,)> = sqlx::query_as(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '_sqlx_%'",
+    let names = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*'",
     )
     .fetch_all(&pool)
     .await
     .expect("sqlite_master should be readable");
-    let table_names = rows
-        .into_iter()
-        .map(|(name,)| name)
-        .collect::<BTreeSet<_>>();
-
-    for expected in [
-        "feed_sources",
-        "feed_entries",
-        "articles",
-        "article_ai_results",
-        "publish_records",
-        "publish_items",
-        "raw_artifacts",
-        "rule_versions",
-        "run_events",
-    ] {
-        assert!(table_names.contains(expected), "missing table {expected}");
-    }
+    migration_tables::assert_complete(names);
 }
 
 #[tokio::test]
@@ -351,6 +336,7 @@ async fn feed_source_repo_upsert_and_find_by_id_round_trip() {
         priority: 10,
         etag: Some("etag".to_string()),
         last_modified: Some("Sat, 25 Apr 2026 00:00:00 GMT".to_string()),
+        newest_omitted_unix_s: None,
         last_fetched_at: Some(now),
         last_success_at: Some(now),
         consecutive_failures: 0,

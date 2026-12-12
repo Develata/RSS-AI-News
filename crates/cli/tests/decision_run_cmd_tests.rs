@@ -175,6 +175,22 @@ async fn seed_article(db_path: &Path) {
 
 #[tokio::test]
 async fn an_enabled_run_records_the_answer() {
+    // An inherited DB URL takes precedence over the fixture's SQLite path.
+    if std::env::var("DATABASE_URL").is_ok_and(|url| !url.is_empty()) || Path::new(".env").exists()
+    {
+        let cwd = TempDir::new().unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "an_enabled_run_records_the_answer"])
+            .env_remove("DATABASE_URL")
+            .current_dir(cwd.path())
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+            "{child:?}"
+        );
+        return;
+    }
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/systemone"))
@@ -191,18 +207,55 @@ async fn an_enabled_run_records_the_answer() {
         .await;
     // `localhost` matches a developer NO_PROXY as a domain; CI has no proxy.
     let base = server.uri().replace("127.0.0.1", "localhost");
-    let temp = config(&decision_section(&base, ""));
-    seed_article(&temp.path().join("rss.sqlite")).await;
-    let (cli, args) = decision_cli(temp.path(), None);
-    let summary = decision_run::run(&cli, &args).await.unwrap();
-    assert_eq!(summary.exit_code(), ExitCode::Success);
-    assert_eq!((summary.calls, summary.claimed), (1, 1));
-    assert_eq!(summary.execution_key, "laya:multilingual:2048");
-    let value = serde_json::to_value(&summary).unwrap();
-    assert_eq!(value["categories"][0]["succeeded"], 1);
+    let temp = config(&decision_section(
+        &base,
+        "window_hours = 24\nmax_requests_per_run = 8",
+    ));
+    let db = temp.path().join("rss.sqlite");
+    seed_article(&db).await;
     let pool = build_sqlite_pool(&temp.path().join("rss.sqlite"), 1, 5000)
         .await
         .unwrap();
+    sqlx::query("UPDATE articles SET created_at = datetime('now', '-2 hours')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (hours, expected_calls) in [("1", 0_u64), ("3", 1)] {
+        let cli = Cli::try_parse_from([
+            "rss-ai-news",
+            "-c",
+            temp.path().to_str().unwrap(),
+            "-C",
+            "ai",
+            "decision-run",
+            "--window-hours",
+            hours,
+            "--max-requests",
+            "1",
+        ])
+        .unwrap();
+        let Command::DecisionRun(args) = &cli.command else {
+            unreachable!()
+        };
+        let summary = decision_run::run(&cli, args).await.unwrap();
+        assert_eq!(summary.exit_code(), ExitCode::Success);
+        assert_eq!(summary.execution_key, "laya:multilingual:2048");
+        assert_eq!(summary.max_requests, 1);
+        assert_eq!(
+            (summary.calls, summary.claimed),
+            (expected_calls, expected_calls)
+        );
+        let value = serde_json::to_value(&summary).unwrap();
+        assert_eq!(value["categories"][0]["generated"], expected_calls);
+        assert_eq!(value["categories"][0]["succeeded"], expected_calls);
+        let calls = server.received_requests().await.unwrap();
+        assert_eq!(calls.len() as u64, expected_calls);
+        let answers: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM decision_results")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(u64::try_from(answers).unwrap(), expected_calls);
+    }
     let (state, answers): (String, String) =
         sqlx::query_as("SELECT state, answers_json FROM decision_results")
             .fetch_one(&pool)

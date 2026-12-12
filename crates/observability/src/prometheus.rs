@@ -23,24 +23,16 @@
 //!     crate 的 `register_*` 会在不合法时返 Err；调用方代码里出现的名字
 //!     是 `&'static str`，PR review 时人工把关
 
-use std::{
-    collections::HashMap,
-    io,
-    net::SocketAddr,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+mod endpoint;
 
 use prometheus::{
     CounterVec, HistogramOpts, HistogramVec, IntGaugeVec, Opts, Registry, TextEncoder,
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    task::JoinSet,
-};
+use smallvec::SmallVec;
+use std::{collections::HashMap, sync::Mutex};
 
 use crate::metrics::MetricsRecorder;
+pub use endpoint::{MetricsEndpoint, serve_metrics};
 
 /// prometheus::Registry 的可观测包装。
 ///
@@ -55,25 +47,27 @@ use crate::metrics::MetricsRecorder;
 /// `tracing::warn!`。理由：metric 观测不应让请求路径 panic 或阻塞。
 pub struct PrometheusMetrics {
     registry: Registry,
-    counters: Mutex<HashMap<&'static str, RegisteredCounter>>,
-    histograms: Mutex<HashMap<&'static str, RegisteredHistogram>>,
-    gauges: Mutex<HashMap<&'static str, RegisteredGauge>>,
+    counters: Mutex<HashMap<&'static str, Registered<CounterVec>>>,
+    histograms: Mutex<HashMap<&'static str, Registered<HistogramVec>>>,
+    gauges: Mutex<HashMap<&'static str, Registered<IntGaugeVec>>>,
 }
 
-struct RegisteredCounter {
-    vec: CounterVec,
+struct Registered<V> {
+    vec: V,
     label_keys: Vec<String>,
 }
 
-struct RegisteredHistogram {
-    vec: HistogramVec,
-    label_keys: Vec<String>,
+impl<V> Registered<V> {
+    fn new(vec: V, keys: &[&str]) -> Self {
+        Self {
+            vec,
+            label_keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+        }
+    }
 }
 
-struct RegisteredGauge {
-    vec: IntGaugeVec,
-    label_keys: Vec<String>,
-}
+// 当前业务指标最多带两个标签；更多标签仍可溢出到堆上。
+type LabelRefs<'a> = SmallVec<[&'a str; 2]>;
 
 impl PrometheusMetrics {
     pub fn new() -> Self {
@@ -102,12 +96,10 @@ impl PrometheusMetrics {
         buffer
     }
 
-    fn ordered_labels<'a>(labels: &'a [(&'a str, &'a str)]) -> (Vec<String>, Vec<&'a str>) {
-        let mut pairs = labels.to_vec();
+    fn ordered_labels<'a>(labels: &[(&'a str, &'a str)]) -> (LabelRefs<'a>, LabelRefs<'a>) {
+        let mut pairs = SmallVec::<[(&str, &str); 2]>::from_slice(labels);
         pairs.sort_by(|left, right| left.0.cmp(right.0));
-        let keys = pairs.iter().map(|pair| pair.0.to_string()).collect();
-        let values = pairs.iter().map(|pair| pair.1).collect();
-        (keys, values)
+        pairs.into_iter().unzip()
     }
 }
 
@@ -125,18 +117,14 @@ impl MetricsRecorder for PrometheusMetrics {
             .lock()
             .expect("prometheus counters mutex poisoned");
         let entry = guard.entry(name).or_insert_with(|| {
-            let label_refs: Vec<&str> = keys.iter().map(|key| key.as_str()).collect();
-            let vec = CounterVec::new(Opts::new(name, name), &label_refs)
+            let vec = CounterVec::new(Opts::new(name, name), &keys)
                 .expect("counter spec should be valid");
             if let Err(error) = self.registry.register(Box::new(vec.clone())) {
                 tracing::warn!(metric = %name, ?error, "counter register failed");
             }
-            RegisteredCounter {
-                vec,
-                label_keys: keys.clone(),
-            }
+            Registered::new(vec, &keys)
         });
-        if entry.label_keys != keys {
+        if entry.label_keys.as_slice() != keys.as_slice() {
             tracing::warn!(
                 metric = %name,
                 expected = ?entry.label_keys,
@@ -155,22 +143,18 @@ impl MetricsRecorder for PrometheusMetrics {
             .lock()
             .expect("prometheus histograms mutex poisoned");
         let entry = guard.entry(name).or_insert_with(|| {
-            let label_refs: Vec<&str> = keys.iter().map(|key| key.as_str()).collect();
             // 默认 bucket：覆盖 ms~分钟 量级延迟与 0~10k 计数量级；
             // 后续业务指标需要不同 bucket 时可以新增 named-bucket API。
             let opts = HistogramOpts::new(name, name).buckets(vec![
                 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
             ]);
-            let vec = HistogramVec::new(opts, &label_refs).expect("histogram spec should be valid");
+            let vec = HistogramVec::new(opts, &keys).expect("histogram spec should be valid");
             if let Err(error) = self.registry.register(Box::new(vec.clone())) {
                 tracing::warn!(metric = %name, ?error, "histogram register failed");
             }
-            RegisteredHistogram {
-                vec,
-                label_keys: keys.clone(),
-            }
+            Registered::new(vec, &keys)
         });
-        if entry.label_keys != keys {
+        if entry.label_keys.as_slice() != keys.as_slice() {
             tracing::warn!(
                 metric = %name,
                 expected = ?entry.label_keys,
@@ -189,18 +173,14 @@ impl MetricsRecorder for PrometheusMetrics {
             .lock()
             .expect("prometheus gauges mutex poisoned");
         let entry = guard.entry(name).or_insert_with(|| {
-            let label_refs: Vec<&str> = keys.iter().map(|key| key.as_str()).collect();
-            let vec = IntGaugeVec::new(Opts::new(name, name), &label_refs)
-                .expect("gauge spec should be valid");
+            let vec =
+                IntGaugeVec::new(Opts::new(name, name), &keys).expect("gauge spec should be valid");
             if let Err(error) = self.registry.register(Box::new(vec.clone())) {
                 tracing::warn!(metric = %name, ?error, "gauge register failed");
             }
-            RegisteredGauge {
-                vec,
-                label_keys: keys.clone(),
-            }
+            Registered::new(vec, &keys)
         });
-        if entry.label_keys != keys {
+        if entry.label_keys.as_slice() != keys.as_slice() {
             tracing::warn!(
                 metric = %name,
                 expected = ?entry.label_keys,
@@ -213,100 +193,6 @@ impl MetricsRecorder for PrometheusMetrics {
         // 业务侧目前的 gauge 值（lease 余量、in-flight 计数）天然整型。
         entry.vec.with_label_values(&values).set(value as i64);
     }
-}
-
-/// Serve `/metrics` with at most 32 active connections and a five-second total
-/// read/write deadline. Dropping the server cancels every connection handler.
-pub async fn serve_metrics(bind: SocketAddr, recorder: Arc<PrometheusMetrics>) -> io::Result<()> {
-    let listener = TcpListener::bind(bind).await?;
-    tracing::info!(addr = %bind, "prometheus /metrics endpoint listening");
-    serve_metrics_listener(listener, recorder, 32, Duration::from_secs(5)).await
-}
-
-async fn serve_metrics_listener(
-    listener: TcpListener,
-    recorder: Arc<PrometheusMetrics>,
-    max_connections: usize,
-    request_timeout: Duration,
-) -> io::Result<()> {
-    let mut connections = JoinSet::new();
-    loop {
-        tokio::select! {
-            result = connections.join_next(), if !connections.is_empty() => {
-                if let Some(Err(error)) = result {
-                    tracing::warn!(?error, "metrics connection task failed");
-                }
-            }
-            accepted = listener.accept(), if connections.len() < max_connections => {
-                let (socket, peer) = match accepted {
-                    Ok(connection) => connection,
-                    Err(error) => {
-                        tracing::warn!(?error, "metrics listener accept failed");
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        continue;
-                    }
-                };
-                let recorder = recorder.clone();
-                connections.spawn(async move {
-                    match tokio::time::timeout(request_timeout, handle_metrics_connection(socket, recorder)).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(error)) => tracing::warn!(?error, %peer, "metrics connection handler failed"),
-                        Err(_) => tracing::warn!(%peer, "metrics connection timed out"),
-                    }
-                });
-            }
-        }
-    }
-}
-
-async fn handle_metrics_connection(
-    mut socket: tokio::net::TcpStream,
-    recorder: Arc<PrometheusMetrics>,
-) -> io::Result<()> {
-    let mut buf = [0u8; 4096];
-    let mut used = 0;
-    let headers_end = loop {
-        let read = socket.read(&mut buf[used..]).await?;
-        if read == 0 {
-            return Ok(());
-        }
-        // Include the previous three bytes to find a delimiter split across TCP reads.
-        let search_from = used.saturating_sub(3);
-        used += read;
-        if let Some(end) = buf[search_from..used]
-            .windows(4)
-            .position(|bytes| bytes == b"\r\n\r\n")
-        {
-            break search_from + end + 4;
-        }
-        if used == buf.len() {
-            socket
-                .write_all(
-                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await?;
-            socket.shutdown().await?;
-            return Ok(());
-        }
-    };
-    let head = String::from_utf8_lossy(&buf[..headers_end]);
-    let mut parts = head.lines().next().unwrap_or_default().split_whitespace();
-    let method = parts.next().unwrap_or_default();
-    let path = parts.next().unwrap_or_default();
-    let version = parts.next().unwrap_or_default();
-    if method == "GET" && path == "/metrics" && matches!(version, "HTTP/1.1" | "HTTP/1.0") {
-        let body = recorder.render();
-        let header = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len(),
-        );
-        socket.write_all(header.as_bytes()).await?;
-        socket.write_all(body.as_bytes()).await?;
-    } else {
-        socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nConnection: close\r\n\r\nNot Found\n").await?;
-    }
-    socket.shutdown().await?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -360,6 +246,39 @@ mod tests {
     }
 
     #[test]
+    fn reordered_and_mismatched_labels_preserve_registered_series() {
+        let labels = [("z", "4"), ("b", "2"), ("c", "3"), ("a", "1")];
+        for (len, expected) in [(2, r#"b="2",z="4""#), (4, r#"a="1",b="2",c="3",z="4""#)] {
+            let metrics = PrometheusMetrics::new();
+            let record = |labels: &[(&str, &str)], value: u64| {
+                metrics.counter_inc("events", labels, value);
+                metrics.histogram_observe("duration", labels, value as f64);
+                metrics.gauge_set("load", labels, value as f64);
+            };
+
+            let mut reordered = labels[..len].to_vec();
+            record(&reordered, 1);
+            reordered.reverse();
+            record(&reordered, 2);
+            reordered[0].0 = "unexpected";
+            record(&reordered, 9);
+            record(&labels[..len], 4);
+
+            let text = metrics.render();
+            for (name, value) in [
+                ("events", 7),
+                ("duration_count", 3),
+                ("duration_sum", 7),
+                ("load", 4),
+            ] {
+                let expected_line = format!("{name}{{{expected}}} {value}");
+                assert!(text.lines().any(|line| line == expected_line), "{text}");
+            }
+            assert!(!text.contains("unexpected"), "{text}");
+        }
+    }
+
+    #[test]
     fn label_keys_mismatch_drops_observation_silently() {
         // 同 metric 第二次出现不同 label keys → observation 丢弃、不 panic。
         // counter 仍保持第一次注册的 label set。
@@ -369,129 +288,5 @@ mod tests {
         let text = metrics.render();
         assert!(text.contains("a=\"1\""));
         assert!(!text.contains("b=\"2\""));
-    }
-}
-
-#[cfg(test)]
-mod resource_tests {
-    use super::*;
-
-    async fn connection() -> (
-        tokio::net::TcpStream,
-        tokio::task::JoinHandle<io::Result<()>>,
-    ) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let task = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await?;
-            handle_metrics_connection(socket, Arc::new(PrometheusMetrics::new())).await
-        });
-        (tokio::net::TcpStream::connect(address).await.unwrap(), task)
-    }
-
-    #[tokio::test]
-    async fn fragmented_request_is_read_until_headers_are_complete() {
-        let (mut socket, task) = connection().await;
-        socket.write_all(b"GET /met").await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        socket
-            .write_all(b"rics HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .await
-            .unwrap();
-        let mut response = String::new();
-        socket.read_to_string(&mut response).await.unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
-        task.await.unwrap().unwrap();
-    }
-
-    #[tokio::test]
-    async fn oversized_headers_are_rejected() {
-        let (mut socket, task) = connection().await;
-        socket.write_all(&[b'a'; 4096]).await.unwrap();
-        let mut response = String::new();
-        socket.read_to_string(&mut response).await.unwrap();
-        assert!(
-            response.starts_with("HTTP/1.1 400 Bad Request"),
-            "{response}"
-        );
-        task.await.unwrap().unwrap();
-    }
-
-    async fn server(
-        max_connections: usize,
-        timeout: Duration,
-    ) -> (SocketAddr, tokio::task::JoinHandle<io::Result<()>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let task = tokio::spawn(serve_metrics_listener(
-            listener,
-            Arc::new(PrometheusMetrics::new()),
-            max_connections,
-            timeout,
-        ));
-        (address, task)
-    }
-
-    #[tokio::test]
-    async fn idle_connection_expires() {
-        let (address, task) = server(2, Duration::from_millis(100)).await;
-        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
-        let mut byte = [0];
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), socket.read(&mut byte))
-                .await
-                .unwrap()
-                .unwrap(),
-            0
-        );
-        task.abort();
-    }
-
-    #[tokio::test]
-    async fn dropping_server_cancels_active_connections() {
-        let (address, task) = server(2, Duration::from_secs(10)).await;
-        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
-        socket.write_all(b"GET /met").await.unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
-        let mut byte = [0];
-        let result = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut byte))
-            .await
-            .unwrap();
-        assert!(
-            matches!(result, Ok(0)) || result.is_err(),
-            "server left a detached connection: {result:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn connections_wait_for_a_free_handler_slot() {
-        let (address, task) = server(1, Duration::from_secs(5)).await;
-        let mut first = tokio::net::TcpStream::connect(address).await.unwrap();
-        first.write_all(b"GET /met").await.unwrap();
-        // One incomplete request consumes the sole slot; the next remains in
-        // the kernel accept backlog until that handler releases its resources.
-        let mut second = tokio::net::TcpStream::connect(address).await.unwrap();
-        second
-            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .await
-            .unwrap();
-        let mut response = String::new();
-        assert!(
-            tokio::time::timeout(
-                Duration::from_millis(50),
-                second.read_to_string(&mut response)
-            )
-            .await
-            .is_err()
-        );
-        drop(first);
-        tokio::time::timeout(Duration::from_secs(2), second.read_to_string(&mut response))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 OK"));
-        task.abort();
     }
 }

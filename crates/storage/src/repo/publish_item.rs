@@ -95,6 +95,18 @@ pub trait PublishItemRepository: Send + Sync {
         now: OffsetDateTime,
     ) -> Result<FreezeSnapshotOutcome, StorageError>;
 
+    async fn count_by_publish_record(&self, id: i64) -> Result<i64, StorageError> {
+        Ok(self.list_by_publish_record(id).await?.len() as i64)
+    }
+    async fn article_ids_by_publish_record(&self, id: i64) -> Result<Vec<i64>, StorageError> {
+        Ok(self
+            .list_by_publish_record(id)
+            .await?
+            .into_iter()
+            .map(|item| item.article_id)
+            .collect())
+    }
+
     async fn list_by_publish_record(
         &self,
         publish_record_id: i64,
@@ -132,134 +144,39 @@ impl PublishItemRepo {
 
 // ── 共享 SQL ───────────────────────────────────────────────────
 
-const SELECT_AI_PATH_CANDIDATES_SQL: &str = r#"
-WITH ranked AS (
-    SELECT id, article_id, importance_score,
-           ROW_NUMBER() OVER (
-               PARTITION BY article_id
-               ORDER BY importance_score DESC, id ASC
-           ) AS rn
-    FROM article_ai_results
-    WHERE state = 'succeeded'
-      AND keep_decision = 1
-      AND importance_score IS NOT NULL
-      AND importance_score >= $1
-)
-SELECT a.id AS article_id,
-       aar.id AS article_ai_result_id,
-       a.title,
-       a.canonical_link,
-       COALESCE(aar.summary, '') AS summary,
-       COALESCE(aar.tags_json, '[]') AS tags_json,
-       aar.importance_score,
-       fs.display_name AS source_display_name,
-       fs.category_key,
-       fe.published_at
-FROM articles a
-JOIN ranked top ON top.article_id = a.id AND top.rn = 1
-JOIN article_ai_results aar ON aar.id = top.id
-JOIN feed_entries fe ON fe.id = a.origin_feed_entry_id
-JOIN feed_sources fs ON fs.id = fe.source_id
-WHERE a.state = 'ready_for_publish'
-  AND fs.category_key = $2
-  AND COALESCE(fe.published_at, fe.discovered_at) >= $3
-  AND COALESCE(fe.published_at, fe.discovered_at) <= $4
-  AND NOT EXISTS (
-      -- Snapshot ownership (ADR 0012): an article frozen into another
-      -- publish record that has not failed belongs to that snapshot; so
-      -- does one of a failed-unknown record (failed, marked: its report
-      -- may have landed) until the settle finds its report or an
-      -- operator confirms the outcome with `publish-audit` (R6, B1, R8 D1).
-      SELECT 1
-      FROM publish_items owned
-      JOIN publish_records owner_record ON owner_record.id = owned.publish_record_id
-      WHERE owned.article_id = a.id
-        AND (owner_record.state <> 'failed'
-             OR owner_record.last_error_kind = 'remote_write_unverified')
-  )
-ORDER BY aar.importance_score DESC, a.created_at DESC, a.id ASC
-LIMIT $5
-"#;
-
-/// PG 上 `NULL AS article_ai_result_id` / `NULL AS importance_score` 需要显式 cast，
-/// 否则 sqlx decode 到 `Option<i64>` / `Option<i32>` 时 PG 返回的 column 类型不明
-/// 会触发 "column 'article_ai_result_id' is unknown type" 之类失败。
-/// SQLite 的动态类型对此不敏感，故 SQLite/PG 两套 SQL：PG 加 `::BIGINT` / `::INTEGER`。
-const SELECT_AI_OFF_PASSTHROUGH_SQLITE_SQL: &str = r#"
-SELECT a.id AS article_id,
-       NULL AS article_ai_result_id,
-       a.title,
-       a.canonical_link,
-       COALESCE(fe.summary_raw, '') AS summary,
-       '[]' AS tags_json,
-       NULL AS importance_score,
-       fs.display_name AS source_display_name,
-       fs.category_key,
-       fe.published_at
-FROM articles a
-JOIN feed_entries fe ON fe.id = a.origin_feed_entry_id
-JOIN feed_sources fs ON fs.id = fe.source_id
-WHERE fs.category_key = $1
-  AND a.state IN ('persisted', 'ready_for_publish')
-  AND COALESCE(fe.published_at, fe.discovered_at) >= $2
-  AND COALESCE(fe.published_at, fe.discovered_at) <= $3
-  AND NOT EXISTS (
-      SELECT 1 FROM article_ai_results aar WHERE aar.article_id = a.id
-  )
-  AND NOT EXISTS (
-      -- Snapshot ownership (ADR 0012): an article frozen into another
-      -- publish record that has not failed belongs to that snapshot; so
-      -- does one of a failed-unknown record (failed, marked: its report
-      -- may have landed) until the settle finds its report or an
-      -- operator confirms the outcome with `publish-audit` (R6, B1, R8 D1).
-      SELECT 1
-      FROM publish_items owned
-      JOIN publish_records owner_record ON owner_record.id = owned.publish_record_id
-      WHERE owned.article_id = a.id
-        AND (owner_record.state <> 'failed'
-             OR owner_record.last_error_kind = 'remote_write_unverified')
-  )
-ORDER BY a.created_at DESC, a.id ASC
-LIMIT $4
-"#;
-
-const SELECT_AI_OFF_PASSTHROUGH_PG_SQL: &str = r#"
-SELECT a.id AS article_id,
-       NULL::BIGINT AS article_ai_result_id,
-       a.title,
-       a.canonical_link,
-       COALESCE(fe.summary_raw, '') AS summary,
-       '[]' AS tags_json,
-       NULL::INTEGER AS importance_score,
-       fs.display_name AS source_display_name,
-       fs.category_key,
-       fe.published_at
-FROM articles a
-JOIN feed_entries fe ON fe.id = a.origin_feed_entry_id
-JOIN feed_sources fs ON fs.id = fe.source_id
-WHERE fs.category_key = $1
-  AND a.state IN ('persisted', 'ready_for_publish')
-  AND COALESCE(fe.published_at, fe.discovered_at) >= $2
-  AND COALESCE(fe.published_at, fe.discovered_at) <= $3
-  AND NOT EXISTS (
-      SELECT 1 FROM article_ai_results aar WHERE aar.article_id = a.id
-  )
-  AND NOT EXISTS (
-      -- Snapshot ownership (ADR 0012): an article frozen into another
-      -- publish record that has not failed belongs to that snapshot; so
-      -- does one of a failed-unknown record (failed, marked: its report
-      -- may have landed) until the settle finds its report or an
-      -- operator confirms the outcome with `publish-audit` (R6, B1, R8 D1).
-      SELECT 1
-      FROM publish_items owned
-      JOIN publish_records owner_record ON owner_record.id = owned.publish_record_id
-      WHERE owned.article_id = a.id
-        AND (owner_record.state <> 'failed'
-             OR owner_record.last_error_kind = 'remote_write_unverified')
-  )
-ORDER BY a.created_at DESC, a.id ASC
-LIMIT $4
-"#;
+// SQLite resolves the winning id through its primary key. PostgreSQL can
+// return the winning row directly and avoid a second correlated index probe.
+// Both paths use exactly the same score, tie-break, window and ownership rules.
+macro_rules! select_publish_ai {
+    ($dialect:ident, $join:literal, $alias:literal) => {
+        concat!(
+            publish_entries!($dialect),
+            include_str!("select_publish_ai.sql"),
+            $join,
+            include_str!("select_publish_ai_winner.sql"),
+            $alias,
+            include_str!("select_publish_ai_window.sql"),
+        )
+    };
+}
+const SELECT_AI_PATH_SQLITE_SQL: &str = select_publish_ai!(
+    sqlite,
+    "JOIN article_ai_results aar ON aar.id = (SELECT r.id ",
+    ""
+);
+const SELECT_AI_PATH_PG_SQL: &str = select_publish_ai!(
+    pg,
+    "JOIN LATERAL (SELECT r.id, r.summary, r.tags_json, r.importance_score ",
+    "AS aar ON TRUE "
+);
+const SELECT_AI_OFF_PASSTHROUGH_SQLITE_SQL: &str = concat!(
+    publish_entries!(sqlite),
+    include_str!("select_publish_direct.sql")
+);
+const SELECT_AI_OFF_PASSTHROUGH_PG_SQL: &str = concat!(
+    publish_entries!(pg),
+    include_str!("select_publish_direct.sql")
+);
 
 const PROMOTE_ARTICLE_READY_FOR_PUBLISH_SQL: &str = r#"
 UPDATE articles
@@ -483,6 +400,24 @@ impl PublishItemRepository for PublishItemRepo {
         }
     }
 
+    async fn count_by_publish_record(&self, id: i64) -> Result<i64, StorageError> {
+        const COUNT: &str = "SELECT COUNT(*) FROM publish_items WHERE publish_record_id = $1";
+        Ok(match &self.pool {
+            StoragePool::Sqlite(pool) => sqlx::query_scalar(COUNT).bind(id).fetch_one(pool).await?,
+            StoragePool::Postgres(pool) => {
+                sqlx::query_scalar(COUNT).bind(id).fetch_one(pool).await?
+            }
+        })
+    }
+
+    async fn article_ids_by_publish_record(&self, id: i64) -> Result<Vec<i64>, StorageError> {
+        const IDS: &str = "SELECT article_id FROM publish_items WHERE publish_record_id = $1 ORDER BY position, id";
+        Ok(match &self.pool {
+            StoragePool::Sqlite(pool) => sqlx::query_scalar(IDS).bind(id).fetch_all(pool).await?,
+            StoragePool::Postgres(pool) => sqlx::query_scalar(IDS).bind(id).fetch_all(pool).await?,
+        })
+    }
+
     async fn list_by_publish_record(
         &self,
         publish_record_id: i64,
@@ -538,11 +473,11 @@ async fn sqlite_select_ai_path_candidates(
     published_until: OffsetDateTime,
     max_items: NonZeroU32,
 ) -> Result<Vec<PublishCandidateRow>, StorageError> {
-    sqlx::query_as::<_, PublishCandidateRow>(SELECT_AI_PATH_CANDIDATES_SQL)
+    sqlx::query_as::<_, PublishCandidateRow>(SELECT_AI_PATH_SQLITE_SQL)
         .bind(min_importance_score)
         .bind(category_key)
-        .bind(published_since)
-        .bind(published_until)
+        .bind(super::sqlite_publish_since(published_since))
+        .bind(super::sqlite_publish_until(published_until))
         .bind(i64::from(max_items.get()))
         .fetch_all(pool)
         .await
@@ -558,8 +493,8 @@ async fn sqlite_select_ai_off_passthrough_candidates(
 ) -> Result<Vec<PublishCandidateRow>, StorageError> {
     sqlx::query_as::<_, PublishCandidateRow>(SELECT_AI_OFF_PASSTHROUGH_SQLITE_SQL)
         .bind(category_key)
-        .bind(published_since)
-        .bind(published_until)
+        .bind(super::sqlite_publish_since(published_since))
+        .bind(super::sqlite_publish_until(published_until))
         .bind(i64::from(max_items.get()))
         .fetch_all(pool)
         .await
@@ -684,7 +619,7 @@ async fn pg_select_ai_path_candidates(
     published_until: OffsetDateTime,
     max_items: NonZeroU32,
 ) -> Result<Vec<PublishCandidateRow>, StorageError> {
-    sqlx::query_as::<_, PublishCandidateRow>(SELECT_AI_PATH_CANDIDATES_SQL)
+    sqlx::query_as::<_, PublishCandidateRow>(SELECT_AI_PATH_PG_SQL)
         .bind(min_importance_score)
         .bind(category_key)
         .bind(published_since)

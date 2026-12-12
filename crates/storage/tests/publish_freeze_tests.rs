@@ -63,6 +63,11 @@ async fn freeze_snapshot_inserts_items_advances_record_to_snapshot_frozen() {
         .expect("items should list");
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].frozen_score.map(|score| score.get()), Some(88));
+    assert_eq!(repo.count_by_publish_record(record_id).await.unwrap(), 1);
+    assert_eq!(
+        repo.article_ids_by_publish_record(record_id).await.unwrap(),
+        vec![article_id]
+    );
 }
 
 #[tokio::test]
@@ -792,6 +797,47 @@ async fn age_article(pool: &SqlitePool, article: i64, days: i64) {
     .execute(pool)
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn settle_uses_the_exact_source_instant_of_the_frozen_article() {
+    use rss_ai_news_storage::{PublishRecordRepo, PublishRecordRepository, SettleScope};
+
+    let (_dir, pool) = make_test_pool().await;
+    let items = PublishItemRepo::new(pool.clone());
+    let records = PublishRecordRepo::new(pool.clone());
+    let article = seed_article(&pool, "settle-window", "ready_for_publish").await;
+    let record = frozen_record(&pool, &items, &[article]).await;
+    set_failed(&pool, record, "remote_write_unverified").await;
+
+    let at = OffsetDateTime::from_unix_timestamp(1_700_006_399).unwrap()
+        + Duration::nanoseconds(999_999_999);
+    sqlx::query(
+        "UPDATE feed_entries SET published_at = ? WHERE id = \
+         (SELECT origin_feed_entry_id FROM articles WHERE id = ?)",
+    )
+    .bind(at.to_offset(time::UtcOffset::from_hms(15, 30, 0).unwrap()))
+    .bind(article)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut window = SettleScope {
+        window_since: at,
+        window_until: at,
+        ..scope("ai", "o/r:main")
+    };
+    let rows = records.list_settle_candidates(&window, 5).await.unwrap();
+    assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), [record]);
+    window.window_since = at + Duration::NANOSECOND;
+    window.window_until = window.window_since + Duration::HOUR;
+    assert!(
+        records
+            .list_settle_candidates(&window, 5)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// B1 / R7 N4 storage: settle candidates are failed-unknown records of the

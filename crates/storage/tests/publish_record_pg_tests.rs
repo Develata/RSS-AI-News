@@ -472,6 +472,14 @@ async fn pg_freeze_snapshot_inserts_publish_items_in_tx() {
     // publish_items 按 position 排序返回
     let items = item_repo.list_by_publish_record(pr_id).await.unwrap();
     assert_eq!(items.len(), 2);
+    assert_eq!(item_repo.count_by_publish_record(pr_id).await.unwrap(), 2);
+    assert_eq!(
+        item_repo
+            .article_ids_by_publish_record(pr_id)
+            .await
+            .unwrap(),
+        vec![a1, a2]
+    );
     assert_eq!(items[0].position, 1);
     assert_eq!(items[1].position, 2);
 }
@@ -498,6 +506,58 @@ async fn pg_select_ai_off_passthrough_handles_null_columns() {
     assert_eq!(rows[0].article_ai_result_id, None);
     assert_eq!(rows[0].importance_score, None);
     assert_eq!(rows[0].category_key, "ai");
+}
+
+#[tokio::test]
+#[ignore = "需要 docker daemon"]
+async fn pg_ai_selection_includes_the_exact_microsecond_boundary() {
+    let ctx = make_pg_test_pool().await;
+    let pool = ctx.pg_pool();
+    let repo = PublishItemRepo::new_with_storage(ctx.storage_pool().clone());
+    let article = seed_article(&ctx, "window", "window", "ready_for_publish").await;
+    let at = OffsetDateTime::from_unix_timestamp(1_700_006_399).unwrap()
+        + time::Duration::microseconds(999_999);
+    sqlx::query("UPDATE feed_entries SET published_at = $1 WHERE id = (SELECT origin_feed_entry_id FROM articles WHERE id = $2)")
+        .bind(at)
+        .bind(article)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "WITH rules AS (INSERT INTO rule_versions(kind, version_tag, description, payload_sha256) \
+         VALUES ('prompt', 'window', '', 'p'), ('ai_output_schema', 'window', '', 's') RETURNING kind, id) \
+         INSERT INTO article_ai_results(article_id, model_id, prompt_version, output_schema_version, \
+             state, keep_decision, importance_score, summary, tags_json) \
+         SELECT $1, v.model, p.id, s.id, 'succeeded', v.keep, v.score, v.model, v.tags \
+         FROM rules p, rules s, (VALUES \
+             (1,'lower',1,65,'[]'), (2,'first',1,80,'[\"winner\"]'), \
+             (3,'tied',1,80,'[]'), (4,'filtered',0,99,'[]') \
+         ) AS v(position,model,keep,score,tags) \
+         WHERE p.kind = 'prompt' AND s.kind = 'ai_output_schema' ORDER BY v.position",
+    )
+    .bind(article)
+    .execute(pool)
+    .await
+    .unwrap();
+    let max = NonZeroU32::new(1).unwrap();
+    let rows = repo
+        .select_ai_path_candidates("ai", 0, at, at, max)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.iter().map(|row| row.article_id).collect::<Vec<_>>(),
+        [article]
+    );
+    assert_eq!(rows[0].summary, "first");
+    assert_eq!(rows[0].importance_score, Some(80));
+    assert_eq!(rows[0].tags_json, "[\"winner\"]");
+    let next = at + time::Duration::MICROSECOND;
+    assert!(
+        repo.select_ai_path_candidates("ai", 0, next, next, max)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// B8: the render timestamp is fixed at microsecond precision so it survives

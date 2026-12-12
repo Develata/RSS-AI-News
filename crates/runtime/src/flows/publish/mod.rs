@@ -20,14 +20,17 @@ use crate::context::PublishDeps;
 use crate::events::RunEventEmitter;
 use crate::flows::maintenance::emit_maintenance_outcome;
 
+mod artifact;
 mod audit;
 mod dto;
 mod freeze;
+mod install;
 pub(crate) use freeze::published_since;
 mod paths;
 mod remote;
 mod render;
 mod report_date;
+mod resume;
 mod rule_versions;
 mod settle;
 mod store_local;
@@ -39,10 +42,12 @@ pub use audit::{
 pub use dto::*;
 pub use paths::{ReportPathSpec, check_report_path_collisions};
 pub use report_date::default_report_date;
+pub use resume::PublishResumeReceipt;
 pub use rule_versions::{ForceRenderTrace, PublishRuleVersions, bootstrap_publish_rule_versions};
 pub use store_local::{PendingRenameLeft, RenameLeftReason};
 
 pub struct PublishFlow {
+    metrics: Option<rss_ai_news_observability::SharedMetrics>,
     ctx: Arc<PublishDeps>,
     /// R8 P9: per target identity, when the settle may look again after a
     /// rate limit — shared by every category of this flow (one top-level
@@ -101,9 +106,18 @@ fn rendered_timestamp(
 }
 
 impl PublishFlow {
+    pub fn with_metrics(
+        mut self,
+        metrics: Option<rss_ai_news_observability::SharedMetrics>,
+    ) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
     pub fn new(ctx: Arc<PublishDeps>) -> Self {
         Self {
             ctx,
+            metrics: None,
             settle_cooldowns: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
@@ -120,6 +134,23 @@ impl PublishFlow {
         &self,
         opts: PublishInitOptions,
     ) -> Result<PublishInitOutcome, crate::RuntimeError> {
+        self.init_inner(opts, None).await
+    }
+
+    pub async fn init_with_render_options(
+        &self,
+        opts: PublishInitOptions,
+        render: &PublishRenderOptions,
+    ) -> Result<PublishInitOutcome, crate::RuntimeError> {
+        let inputs = artifact::FrozenPublishInputs::capture(&self.ctx, &opts, render)?;
+        self.init_inner(opts, Some(inputs)).await
+    }
+
+    async fn init_inner(
+        &self,
+        opts: PublishInitOptions,
+        inputs: Option<String>,
+    ) -> Result<PublishInitOutcome, crate::RuntimeError> {
         let key =
             Self::build_idempotency_key(&opts.category_key, &opts.report_date, opts.render_version);
         let new_record = NewPublishRecord {
@@ -131,12 +162,12 @@ impl PublishFlow {
             selection_policy_version: opts.selection_policy_version,
             remote_target: opts.remote_target,
         };
-        match self
-            .ctx
-            .publish_record_repo
-            .create_if_new(&new_record)
-            .await?
-        {
+        let repo = &self.ctx.publish_record_repo;
+        let id = match inputs {
+            Some(inputs) => repo.create_if_new_with_inputs(&new_record, &inputs).await?,
+            None => repo.create_if_new(&new_record).await?,
+        };
+        match id {
             Some(id) => Ok(PublishInitOutcome::Created {
                 publish_record_id: id,
             }),
@@ -192,7 +223,14 @@ impl PublishFlow {
             .publish_record_repo
             .terminalize_exhausted(self.ctx.retry.publish_max_attempts, now)
             .await;
-        emit_maintenance_outcome(emitter, "publish_records", reclaimed, Some(swept)).await;
+        emit_maintenance_outcome(
+            emitter,
+            self.metrics.as_deref(),
+            "publish_records",
+            reclaimed,
+            Some(swept),
+        )
+        .await;
         // R8 D2: local stores whose rename was cut off.
         self.complete_pending_renames(emitter).await
     }

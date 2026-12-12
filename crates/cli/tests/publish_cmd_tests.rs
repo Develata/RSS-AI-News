@@ -86,6 +86,7 @@ async fn publish_store_local_failure_is_reported_as_failure() {
             force: false,
         },
         from_record: None,
+        resume_record: None,
     });
     let summary = publish::run(&cli, publish_args(&cli))
         .await
@@ -340,6 +341,7 @@ async fn publish_force_creates_unique_non_active_render_versions_on_a_fresh_db()
             force: true,
         },
         from_record: None,
+        resume_record: None,
     });
     let first = publish::run(&cli, publish_args(&cli))
         .await
@@ -360,6 +362,7 @@ async fn publish_force_creates_unique_non_active_render_versions_on_a_fresh_db()
             force: false,
         },
         from_record: None,
+        resume_record: None,
     });
     let normal = publish::run(&cli, publish_args(&cli))
         .await
@@ -407,6 +410,7 @@ async fn publish_default_date_uses_the_effective_timezone_and_rejects_unknown_zo
             force: false,
         },
         from_record: None,
+        resume_record: None,
     });
     let error = publish::run(&cli, publish_args(&cli))
         .await
@@ -2483,6 +2487,7 @@ async fn audit_absent_then_forced_publish_puts_the_released_article_in_the_new_r
             force: true,
         },
         from_record: None,
+        resume_record: None,
     });
     let forced = publish::run(&force_cli, publish_args(&force_cli))
         .await
@@ -2568,6 +2573,7 @@ fn cli_for(config_dir: &Path, category: &str) -> Cli {
                 force: false,
             },
             from_record: None,
+            resume_record: None,
         }),
     }
 }

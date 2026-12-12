@@ -9,13 +9,15 @@
 //! Redaction is applied **before** truncation so that even truncated
 //! values keep their secrets masked.
 
-use rss_ai_news_observability::redact::{
-    redact_authorization_header, redact_event_context, redact_url_userinfo,
-};
+mod context;
+mod ingest_dedup;
+
+pub(crate) use ingest_dedup::IngestDuplicates;
+
+use context::JsonPrefix;
+use rss_ai_news_observability::redact::{redact_authorization_header, redact_url_userinfo};
 use rss_ai_news_storage::{NewRunEvent, RunEventRepository};
 use serde_json::Value as JsonValue;
-
-const CONTEXT_JSON_MAX_BYTES: usize = 4096;
 
 pub struct RunEventEmitter<'a> {
     pub run_id: &'a str,
@@ -33,7 +35,26 @@ impl<'a> RunEventEmitter<'a> {
         message: &str,
         context: Option<JsonValue>,
     ) {
-        let context_json = context.map(sanitize_and_serialize);
+        self.write_event(
+            event_kind,
+            severity,
+            target_kind,
+            target_id,
+            message,
+            context.map(JsonPrefix::redacted),
+        )
+        .await;
+    }
+
+    async fn write_event(
+        &self,
+        event_kind: &str,
+        severity: &str,
+        target_kind: Option<&str>,
+        target_id: Option<i64>,
+        message: &str,
+        context: Option<JsonPrefix>,
+    ) {
         let header_safe = redact_authorization_header(message);
         let message_safe = redact_url_userinfo(&header_safe);
         let event = NewRunEvent {
@@ -48,7 +69,7 @@ impl<'a> RunEventEmitter<'a> {
                 message_safe.into_owned(),
                 16 * 1024,
             ),
-            context_json,
+            context_json: context.map(JsonPrefix::finish),
         };
 
         if let Err(error) = self.repo.insert(&event).await {
@@ -62,40 +83,15 @@ impl<'a> RunEventEmitter<'a> {
     }
 }
 
-/// Apply the §4.2 redaction filter to `value`, then serialize and
-/// truncate. The function takes ownership so the redacted form never
-/// leaks back to the caller.
-fn sanitize_and_serialize(mut value: JsonValue) -> String {
-    redact_event_context(&mut value);
-    truncate_serialized(&value)
-}
-
-fn truncate_serialized(value: &JsonValue) -> String {
-    let serialized = value.to_string();
-    if serialized.len() <= CONTEXT_JSON_MAX_BYTES {
-        return serialized;
-    }
-
-    let mut envelope = serde_json::json!({
-        "truncated": true,
-        "original_len": serialized.len(),
-        "preview": "",
-    });
-    // `serialized` already escapes control characters. Encoding it as a JSON
-    // string can at most double its byte length (quotes and backslashes).
-    // Budget the complete envelope, including that second encoding step.
-    let mut end = (CONTEXT_JSON_MAX_BYTES - envelope.to_string().len()) / 2;
-    while !serialized.is_char_boundary(end) {
-        end -= 1;
-    }
-    envelope["preview"] = JsonValue::String(serialized[..end].to_owned());
-    envelope.to_string()
-}
-
 #[cfg(test)]
 mod tests {
+    use super::context::CONTEXT_JSON_MAX_BYTES;
     use super::*;
     use serde_json::json;
+
+    fn sanitize_and_serialize(value: JsonValue) -> String {
+        JsonPrefix::redacted(value).finish()
+    }
 
     #[tokio::test]
     async fn emit_redacts_message_as_well_as_context() {

@@ -1,5 +1,8 @@
 use std::{collections::HashMap, sync::Mutex};
 
+/// One command owns the registry; workers can retain a handle while recording an attempt.
+pub type SharedMetrics = std::sync::Arc<dyn MetricsRecorder>;
+
 pub trait MetricsRecorder: Send + Sync {
     fn counter_inc(&self, name: &'static str, labels: &[(&str, &str)], value: u64);
     fn histogram_observe(&self, name: &'static str, labels: &[(&str, &str)], value: f64);

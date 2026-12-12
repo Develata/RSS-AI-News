@@ -18,8 +18,8 @@ use crate::{StorageError, StoragePool, classify_db_error};
 use super::sqlite_stored_deadline;
 
 use super::feed_source::{
-    FeedEndpoint, FeedSourceRepo, FeedSourceRepository, LeaseGuardedWriteOutcome,
-    RecentFeedSourceHealth, RecentFeedSourceHealthRepository,
+    FeedEndpoint, FeedRepresentation, FeedSourceRepo, FeedSourceRepository,
+    LeaseGuardedWriteOutcome, RecentFeedSourceHealth, RecentFeedSourceHealthRepository,
 };
 use super::feed_source_sql::{
     LEASE_GUARD_UPDATE_REINDEX_JOBS_SQL, LIST_FEED_SOURCES_ALL_SQL,
@@ -32,12 +32,62 @@ use super::feed_source_sql::{
 
 // ── trait 实现：按 backend 分发到 sqlite_* / pg_* helper ──
 
+impl FeedSourceRepo {
+    async fn write_representation(
+        &self,
+        sql: &'static str,
+        id: i64,
+        endpoint: FeedEndpoint<'_>,
+        representation: FeedRepresentation<'_>,
+        fetched_at: OffsetDateTime,
+        success_at: OffsetDateTime,
+    ) -> Result<bool, StorageError> {
+        match &self.pool {
+            StoragePool::Sqlite(p) => {
+                sqlite_update_after_fetch_success(
+                    p,
+                    sql,
+                    id,
+                    endpoint,
+                    representation,
+                    fetched_at,
+                    success_at,
+                )
+                .await
+            }
+            StoragePool::Postgres(p) => {
+                pg_update_after_fetch_success(
+                    p,
+                    sql,
+                    id,
+                    endpoint,
+                    representation,
+                    fetched_at,
+                    success_at,
+                )
+                .await
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl FeedSourceRepository for FeedSourceRepo {
     async fn upsert(&self, src: &FeedSource) -> Result<i64, StorageError> {
         match &self.pool {
-            StoragePool::Sqlite(p) => sqlite_upsert(p, src).await,
-            StoragePool::Postgres(p) => pg_upsert(p, src).await,
+            StoragePool::Sqlite(p) => {
+                sqlite_upsert(p, UPSERT_FEED_SOURCE_RETURNING_ID_SQL, src).await
+            }
+            StoragePool::Postgres(p) => {
+                pg_upsert(p, UPSERT_FEED_SOURCE_RETURNING_ID_SQL, src).await
+            }
+        }
+    }
+
+    async fn upsert_config(&self, src: &FeedSource) -> Result<i64, StorageError> {
+        match &self.pool {
+            StoragePool::Sqlite(p) => sqlite_upsert(p, UPSERT_FEED_SOURCE_CONFIG_SQL, src).await,
+            StoragePool::Postgres(p) => pg_upsert(p, UPSERT_FEED_SOURCE_CONFIG_SQL, src).await,
         }
     }
 
@@ -171,43 +221,23 @@ impl FeedSourceRepository for FeedSourceRepo {
         }
     }
 
-    async fn update_after_fetch_success(
+    async fn record_representation(
         &self,
         id: i64,
         endpoint: FeedEndpoint<'_>,
-        etag: Option<&str>,
-        last_modified: Option<&str>,
+        representation: FeedRepresentation<'_>,
         fetched_at: OffsetDateTime,
         success_at: OffsetDateTime,
     ) -> Result<bool, StorageError> {
-        match &self.pool {
-            StoragePool::Sqlite(p) => {
-                sqlite_update_after_fetch_success(
-                    p,
-                    UPDATE_FEED_SOURCE_AFTER_FETCH_SUCCESS_SQL,
-                    id,
-                    endpoint,
-                    etag,
-                    last_modified,
-                    fetched_at,
-                    success_at,
-                )
-                .await
-            }
-            StoragePool::Postgres(p) => {
-                pg_update_after_fetch_success(
-                    p,
-                    UPDATE_FEED_SOURCE_AFTER_FETCH_SUCCESS_SQL,
-                    id,
-                    endpoint,
-                    etag,
-                    last_modified,
-                    fetched_at,
-                    success_at,
-                )
-                .await
-            }
-        }
+        self.write_representation(
+            UPDATE_FEED_SOURCE_AFTER_FETCH_SUCCESS_SQL,
+            id,
+            endpoint,
+            representation,
+            fetched_at,
+            success_at,
+        )
+        .await
     }
 
     async fn update_after_not_modified(
@@ -219,34 +249,20 @@ impl FeedSourceRepository for FeedSourceRepo {
         fetched_at: OffsetDateTime,
         success_at: OffsetDateTime,
     ) -> Result<bool, StorageError> {
-        match &self.pool {
-            StoragePool::Sqlite(p) => {
-                sqlite_update_after_fetch_success(
-                    p,
-                    UPDATE_FEED_SOURCE_AFTER_NOT_MODIFIED_SQL,
-                    id,
-                    endpoint,
-                    etag,
-                    last_modified,
-                    fetched_at,
-                    success_at,
-                )
-                .await
-            }
-            StoragePool::Postgres(p) => {
-                pg_update_after_fetch_success(
-                    p,
-                    UPDATE_FEED_SOURCE_AFTER_NOT_MODIFIED_SQL,
-                    id,
-                    endpoint,
-                    etag,
-                    last_modified,
-                    fetched_at,
-                    success_at,
-                )
-                .await
-            }
-        }
+        let validators = FeedRepresentation {
+            etag,
+            last_modified,
+            newest_omitted_unix_s: None,
+        };
+        self.write_representation(
+            UPDATE_FEED_SOURCE_AFTER_NOT_MODIFIED_SQL,
+            id,
+            endpoint,
+            validators,
+            fetched_at,
+            success_at,
+        )
+        .await
     }
 
     async fn update_after_fetch_failure(
@@ -318,8 +334,12 @@ async fn list_recent_health_pg(
 
 // ── SQLite helper（保留 P3-C-0 前的行为） ──────────────────────
 
-async fn sqlite_upsert(pool: &SqlitePool, src: &FeedSource) -> Result<i64, StorageError> {
-    sqlx::query_scalar::<_, i64>(UPSERT_FEED_SOURCE_RETURNING_ID_SQL)
+async fn sqlite_upsert(
+    pool: &SqlitePool,
+    sql: &'static str,
+    src: &FeedSource,
+) -> Result<i64, StorageError> {
+    sqlx::query_scalar::<_, i64>(sql)
         .bind(&src.category_key)
         .bind(&src.source_key)
         .bind(&src.display_name)
@@ -337,6 +357,7 @@ async fn sqlite_upsert(pool: &SqlitePool, src: &FeedSource) -> Result<i64, Stora
         .bind(src.config_version)
         .bind(src.created_at)
         .bind(src.updated_at)
+        .bind(src.newest_omitted_unix_s)
         .fetch_one(pool)
         .await
         .map_err(|error| classify_upsert_error(error, src))
@@ -437,6 +458,7 @@ async fn sqlite_upsert_with_lease_guard(
         .bind(src.config_version)
         .bind(src.created_at)
         .bind(src.updated_at)
+        .bind(src.newest_omitted_unix_s)
         .execute(&mut *tx)
         .await
         .map_err(|error| classify_upsert_error(error, src))?;
@@ -488,20 +510,20 @@ async fn sqlite_update_after_fetch_success(
     sql: &'static str,
     id: i64,
     endpoint: FeedEndpoint<'_>,
-    etag: Option<&str>,
-    last_modified: Option<&str>,
+    representation: FeedRepresentation<'_>,
     fetched_at: OffsetDateTime,
     success_at: OffsetDateTime,
 ) -> Result<bool, StorageError> {
     let result = sqlx::query(sql)
-        .bind(etag)
-        .bind(last_modified)
+        .bind(representation.etag)
+        .bind(representation.last_modified)
         .bind(fetched_at)
         .bind(success_at)
         .bind(fetched_at)
         .bind(id)
         .bind(endpoint.feed_url)
         .bind(feed_kind_to_str(endpoint.feed_kind))
+        .bind(representation.newest_omitted_unix_s)
         .execute(pool)
         .await
         .map_err(StorageError::from)?;
@@ -536,8 +558,12 @@ async fn sqlite_update_after_fetch_failure(
 // 与 `Transaction<Sqlite>` 不共享 lifetime/Database 关联类型，故无法用泛型
 // 抽出 helper。
 
-async fn pg_upsert(pool: &PgPool, src: &FeedSource) -> Result<i64, StorageError> {
-    sqlx::query_scalar::<_, i64>(UPSERT_FEED_SOURCE_RETURNING_ID_SQL)
+async fn pg_upsert(
+    pool: &PgPool,
+    sql: &'static str,
+    src: &FeedSource,
+) -> Result<i64, StorageError> {
+    sqlx::query_scalar::<_, i64>(sql)
         .bind(&src.category_key)
         .bind(&src.source_key)
         .bind(&src.display_name)
@@ -555,6 +581,7 @@ async fn pg_upsert(pool: &PgPool, src: &FeedSource) -> Result<i64, StorageError>
         .bind(src.config_version)
         .bind(src.created_at)
         .bind(src.updated_at)
+        .bind(src.newest_omitted_unix_s)
         .fetch_one(pool)
         .await
         .map_err(|error| classify_upsert_error(error, src))
@@ -655,6 +682,7 @@ async fn pg_upsert_with_lease_guard(
         .bind(src.config_version)
         .bind(src.created_at)
         .bind(src.updated_at)
+        .bind(src.newest_omitted_unix_s)
         .execute(&mut *tx)
         .await
         .map_err(|error| classify_upsert_error(error, src))?;
@@ -706,20 +734,20 @@ async fn pg_update_after_fetch_success(
     sql: &'static str,
     id: i64,
     endpoint: FeedEndpoint<'_>,
-    etag: Option<&str>,
-    last_modified: Option<&str>,
+    representation: FeedRepresentation<'_>,
     fetched_at: OffsetDateTime,
     success_at: OffsetDateTime,
 ) -> Result<bool, StorageError> {
     let result = sqlx::query(sql)
-        .bind(etag)
-        .bind(last_modified)
+        .bind(representation.etag)
+        .bind(representation.last_modified)
         .bind(fetched_at)
         .bind(success_at)
         .bind(fetched_at)
         .bind(id)
         .bind(endpoint.feed_url)
         .bind(feed_kind_to_str(endpoint.feed_kind))
+        .bind(representation.newest_omitted_unix_s)
         .execute(pool)
         .await
         .map_err(StorageError::from)?;
@@ -770,6 +798,7 @@ struct FeedSourceRow {
     priority: i64,
     etag: Option<String>,
     last_modified: Option<String>,
+    newest_omitted_unix_s: Option<i64>,
     last_fetched_at: Option<OffsetDateTime>,
     last_success_at: Option<OffsetDateTime>,
     consecutive_failures: i64,
@@ -795,6 +824,7 @@ impl TryFrom<FeedSourceRow> for FeedSource {
             priority: row.priority,
             etag: row.etag,
             last_modified: row.last_modified,
+            newest_omitted_unix_s: row.newest_omitted_unix_s,
             last_fetched_at: row.last_fetched_at,
             last_success_at: row.last_success_at,
             consecutive_failures: row.consecutive_failures,

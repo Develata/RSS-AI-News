@@ -119,6 +119,13 @@ async fn read_limited_body(
     mut response: reqwest::Response,
     max_body_bytes: u64,
 ) -> Result<Vec<u8>, ExtractorError> {
+    // reqwest reports the decoded body's exact size hint when available.
+    // A compressed Content-Length alone says nothing about the decoded size.
+    if let Some(bytes) = response.content_length()
+        && bytes > max_body_bytes
+    {
+        return Err(ExtractorError::TooLarge { bytes });
+    }
     let mut body = Vec::new();
     let mut total = 0_u64;
 

@@ -9,9 +9,9 @@ INSERT INTO feed_sources (
     category_key, source_key, display_name, feed_url, feed_kind, status,
     priority, etag, last_modified, last_fetched_at, last_success_at,
     consecutive_failures, last_error, last_error_kind, config_version,
-    created_at, updated_at
+    created_at, updated_at, newest_omitted_unix_s
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
 ON CONFLICT(category_key, source_key) DO UPDATE SET
     display_name = excluded.display_name,
     feed_url = excluded.feed_url,
@@ -20,6 +20,7 @@ ON CONFLICT(category_key, source_key) DO UPDATE SET
     priority = excluded.priority,
     etag = excluded.etag,
     last_modified = excluded.last_modified,
+    newest_omitted_unix_s = excluded.newest_omitted_unix_s,
     last_fetched_at = excluded.last_fetched_at,
     last_success_at = excluded.last_success_at,
     consecutive_failures = excluded.consecutive_failures,
@@ -37,9 +38,9 @@ INSERT INTO feed_sources (
     category_key, source_key, display_name, feed_url, feed_kind, status,
     priority, etag, last_modified, last_fetched_at, last_success_at,
     consecutive_failures, last_error, last_error_kind, config_version,
-    created_at, updated_at
+    created_at, updated_at, newest_omitted_unix_s
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
 ON CONFLICT(category_key, source_key) DO UPDATE SET
     display_name = excluded.display_name,
     feed_url = excluded.feed_url,
@@ -48,6 +49,7 @@ ON CONFLICT(category_key, source_key) DO UPDATE SET
     priority = excluded.priority,
     etag = excluded.etag,
     last_modified = excluded.last_modified,
+    newest_omitted_unix_s = excluded.newest_omitted_unix_s,
     last_fetched_at = excluded.last_fetched_at,
     last_success_at = excluded.last_success_at,
     consecutive_failures = excluded.consecutive_failures,
@@ -57,7 +59,7 @@ ON CONFLICT(category_key, source_key) DO UPDATE SET
     updated_at = excluded.updated_at
 "#;
 
-/// Config sync upsert (categories reindex, A14). Same 17 binds as
+/// Config sync upsert (categories reindex, A14). Same 18 binds as
 /// [`UPSERT_FEED_SOURCE_SQL`]; a new row is inserted as given, but on conflict
 /// only config columns are written. Fetch runtime state (validators, failure
 /// counters, last error) is reset only when the endpoint changed
@@ -69,9 +71,9 @@ INSERT INTO feed_sources (
     category_key, source_key, display_name, feed_url, feed_kind, status,
     priority, etag, last_modified, last_fetched_at, last_success_at,
     consecutive_failures, last_error, last_error_kind, config_version,
-    created_at, updated_at
+    created_at, updated_at, newest_omitted_unix_s
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
 ON CONFLICT(category_key, source_key) DO UPDATE SET
     display_name = excluded.display_name,
     status = excluded.status,
@@ -82,6 +84,10 @@ ON CONFLICT(category_key, source_key) DO UPDATE SET
         WHEN feed_sources.feed_url <> excluded.feed_url
           OR feed_sources.feed_kind <> excluded.feed_kind THEN NULL
         ELSE feed_sources.etag END,
+    newest_omitted_unix_s = CASE
+        WHEN feed_sources.feed_url <> excluded.feed_url
+          OR feed_sources.feed_kind <> excluded.feed_kind THEN NULL
+        ELSE feed_sources.newest_omitted_unix_s END,
     last_modified = CASE
         WHEN feed_sources.feed_url <> excluded.feed_url
           OR feed_sources.feed_kind <> excluded.feed_kind THEN NULL
@@ -100,13 +106,14 @@ ON CONFLICT(category_key, source_key) DO UPDATE SET
         ELSE feed_sources.last_error_kind END,
     feed_url = excluded.feed_url,
     feed_kind = excluded.feed_kind
+RETURNING id
 "#;
 
 pub(super) const SELECT_FEED_SOURCE_BY_ID_SQL: &str = r#"
 SELECT id, category_key, source_key, display_name, feed_url, feed_kind, status,
        priority, etag, last_modified, last_fetched_at, last_success_at,
        consecutive_failures, last_error, last_error_kind, config_version,
-       created_at, updated_at
+       created_at, updated_at, newest_omitted_unix_s
 FROM feed_sources
 WHERE id = $1
 "#;
@@ -115,7 +122,7 @@ pub(super) const SELECT_FEED_SOURCE_BY_KEYS_SQL: &str = r#"
 SELECT id, category_key, source_key, display_name, feed_url, feed_kind, status,
        priority, etag, last_modified, last_fetched_at, last_success_at,
        consecutive_failures, last_error, last_error_kind, config_version,
-       created_at, updated_at
+       created_at, updated_at, newest_omitted_unix_s
 FROM feed_sources
 WHERE category_key = $1 AND source_key = $2
 "#;
@@ -124,7 +131,7 @@ pub(super) const LIST_FEED_SOURCES_BY_CATEGORY_SQL: &str = r#"
 SELECT id, category_key, source_key, display_name, feed_url, feed_kind, status,
        priority, etag, last_modified, last_fetched_at, last_success_at,
        consecutive_failures, last_error, last_error_kind, config_version,
-       created_at, updated_at
+       created_at, updated_at, newest_omitted_unix_s
 FROM feed_sources
 WHERE category_key = $1 AND status = 'active'
 ORDER BY priority ASC, source_key ASC
@@ -147,7 +154,7 @@ pub(super) const LIST_FEED_SOURCES_ALL_SQL: &str = r#"
 SELECT id, category_key, source_key, display_name, feed_url, feed_kind, status,
        priority, etag, last_modified, last_fetched_at, last_success_at,
        consecutive_failures, last_error, last_error_kind, config_version,
-       created_at, updated_at
+       created_at, updated_at, newest_omitted_unix_s
 FROM feed_sources
 ORDER BY id ASC
 "#;
@@ -177,6 +184,7 @@ pub(super) const UPDATE_FEED_SOURCE_AFTER_FETCH_SUCCESS_SQL: &str = r#"
 UPDATE feed_sources
 SET etag = $1,
     last_modified = $2,
+    newest_omitted_unix_s = $9,
     last_fetched_at = $3,
     last_success_at = $4,
     consecutive_failures = 0,
@@ -194,6 +202,7 @@ pub(super) const UPDATE_FEED_SOURCE_AFTER_NOT_MODIFIED_SQL: &str = r#"
 UPDATE feed_sources
 SET etag = COALESCE($1, etag),
     last_modified = COALESCE($2, last_modified),
+    newest_omitted_unix_s = COALESCE($9, newest_omitted_unix_s),
     last_fetched_at = $3,
     last_success_at = $4,
     consecutive_failures = 0,

@@ -86,6 +86,7 @@ mod tests {
                 include_unscored: false,
                 max_items_per_report: NonZeroU32::new(30).unwrap(),
                 min_importance_score: Score0To100::try_new(30).unwrap(),
+                candidate_window_days: 0,
                 candidate_window_hours: 48,
             },
             dedup: DedupConfig {

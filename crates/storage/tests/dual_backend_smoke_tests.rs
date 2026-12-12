@@ -136,6 +136,7 @@ fn sample_feed_source(source_key: &str, config_version: i64) -> FeedSource {
         priority: 10,
         etag: None,
         last_modified: None,
+        newest_omitted_unix_s: None,
         last_fetched_at: None,
         last_success_at: None,
         consecutive_failures: 0,

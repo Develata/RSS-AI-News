@@ -10,21 +10,19 @@ use time::{Duration, OffsetDateTime};
 #[tokio::test]
 async fn ingest_start_purges_one_bounded_batch_even_when_retention_is_off() {
     let (_dir, pool) = common::make_test_pool().await;
-    let repo = RawArtifactRepo::new(pool.clone());
-    for id in 0..501 {
-        repo.upsert_inline(&NewRawArtifact {
-            kind: "feed_payload".into(),
-            artifact_key: id.to_string(),
-            content_encoding: "utf-8".into(),
-            inline_body: b"expired".to_vec(),
-            byte_size: 7,
-            sha256: "fixture".into(),
-            retention_policy: "on_failure".into(),
-            expires_at: Some(OffsetDateTime::now_utc() - Duration::days(1)),
-        })
-        .await
-        .unwrap();
-    }
+    // Seed the boundary in a single write. This test exercises cleanup, not 501 fsyncs.
+    let inserted = sqlx::query(
+        "WITH RECURSIVE fixture(n) AS (VALUES (0) UNION ALL SELECT n+1 FROM fixture WHERE n<500)
+         INSERT INTO raw_artifacts(kind,artifact_key,content_encoding,storage_kind,inline_body,
+             byte_size,sha256,retention_policy,expires_at)
+         SELECT 'feed_payload',CAST(n AS TEXT),'utf-8','inline',CAST('expired' AS BLOB),
+            7,'fixture','on_failure',? FROM fixture",
+    )
+    .bind(OffsetDateTime::now_utc() - Duration::days(1))
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(inserted.rows_affected(), 501);
     let deps = common::ingest_deps(
         pool.clone(),
         Arc::new(common::app_config(RetentionPolicy::Off, 1)),

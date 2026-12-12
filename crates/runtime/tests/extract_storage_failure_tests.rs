@@ -173,6 +173,9 @@ struct FlakyFeedEntryRepo {
     inner: FeedEntryRepo,
     find_by_id: FailNext,
     release_permanent: FailNext,
+    // In these fixtures all processed entries succeed. A nonempty exclude
+    // list identifies a claim issued before the other workers were drained.
+    overlapping_claim: Option<(Arc<tokio::sync::Notify>, bool)>,
 }
 
 #[async_trait]
@@ -204,6 +207,14 @@ impl FeedEntryRepository for FlakyFeedEntryRepo {
         exclude_ids: &[i64],
         category_key: Option<&str>,
     ) -> Result<Vec<ClaimedFeedEntry>, StorageError> {
+        if let Some((observed, fail)) = &self.overlapping_claim
+            && !exclude_ids.is_empty()
+        {
+            observed.notify_one();
+            if *fail {
+                return Err(retryable());
+            }
+        }
         self.inner
             .claim_pending_fetch_in_scope(request, exclude_ids, category_key)
             .await
@@ -392,6 +403,7 @@ fn flow(
         inner: FeedEntryRepo::new(setup.pool.clone()),
         find_by_id,
         release_permanent,
+        overlapping_claim: None,
     });
     ExtractFlow::new(Arc::new(deps))
 }
@@ -403,6 +415,93 @@ fn opts(max_attempts: u32) -> ExtractOptions {
         max_batches: 0,
         category_key: None,
     }
+}
+
+struct WaitForPermit(Arc<tokio::sync::Notify>);
+
+#[async_trait]
+impl HtmlFetcher for WaitForPermit {
+    async fn fetch_html(&self, task: &ArticleFetchTask) -> Result<RawHtmlFetch, ExtractorError> {
+        self.0.notified().await;
+        ok_html(task.feed_entry_id)
+    }
+}
+
+#[tokio::test]
+async fn empty_or_failed_overlap_claim_drains_inflight_success() {
+    for fail in [false, true] {
+        let setup = setup(None).await;
+        let observed = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut deps = common::extract_deps(
+            setup.pool.clone(),
+            Arc::new(app_config(RetentionPolicy::Off, 1)),
+            Arc::new(WaitForPermit(release.clone())),
+            vec![Arc::new(FixedStrategy)],
+        );
+        deps.feed_entry_repo = Arc::new(FlakyFeedEntryRepo {
+            inner: FeedEntryRepo::new(setup.pool.clone()),
+            find_by_id: FailNext::none(),
+            release_permanent: FailNext::none(),
+            overlapping_claim: Some((observed.clone(), fail)),
+        });
+        let flow = ExtractFlow::new(Arc::new(deps));
+        let run = tokio::spawn(async move { flow.run(opts(5)).await });
+        let probe =
+            tokio::time::timeout(std::time::Duration::from_secs(3), observed.notified()).await;
+        release.notify_one();
+        let summary = run.await.unwrap();
+        assert!(probe.is_ok(), "must probe while the first entry is held");
+        assert_eq!(
+            (summary.claimed, summary.batches_executed, summary.persisted),
+            (1, 1, 1)
+        );
+        assert_eq!(summary.claim_error.is_some(), fail);
+        assert_eq!(entry_row(&setup.pool, setup.entry_id).await.0, "persisted");
+    }
+}
+
+#[tokio::test]
+async fn a_new_batch_waits_if_an_extra_wave_would_exceed_the_lease() {
+    let setup = setup(None).await;
+    let source = sqlx::query_scalar::<_, i64>("SELECT source_id FROM feed_entries WHERE id = ?")
+        .bind(setup.entry_id)
+        .fetch_one(&setup.pool)
+        .await
+        .unwrap();
+    let mut responses = HashMap::from([(setup.entry_id, ok_html(setup.entry_id))]);
+    for uid in ["second", "third"] {
+        let id = seed_pending_fetch_entry(&setup.pool, source, uid, uid, None).await;
+        responses.insert(id, ok_html(id));
+    }
+    let mut app = app_config(RetentionPolicy::Off, 1);
+    // Two slots and 10s per estimated wave. Three entries need 20s.
+    app.lease.fetch_duration_seconds = 19;
+    let mut deps = common::extract_deps(
+        setup.pool.clone(),
+        Arc::new(app),
+        Arc::new(MapFetcher {
+            responses: Mutex::new(responses),
+        }),
+        vec![Arc::new(FixedStrategy)],
+    );
+    deps.feed_entry_repo = Arc::new(FlakyFeedEntryRepo {
+        inner: FeedEntryRepo::new(setup.pool.clone()),
+        find_by_id: FailNext::none(),
+        release_permanent: FailNext::none(),
+        overlapping_claim: Some((Default::default(), true)),
+    });
+    let summary = ExtractFlow::new(Arc::new(deps))
+        .run(ExtractOptions {
+            batch_size: 2,
+            ..opts(5)
+        })
+        .await;
+    assert_eq!(summary.claim_error, None);
+    assert_eq!(
+        (summary.claimed, summary.batches_executed, summary.persisted),
+        (3, 2, 3)
+    );
 }
 
 async fn entry_row(
@@ -547,7 +646,22 @@ async fn failed_permanent_release_reports_release_failed() {
         FailNext::new(1, retryable),
     );
 
-    let summary = flow.run(opts(5)).await;
+    let metrics = rss_ai_news_observability::InMemoryMetrics::default();
+    let summary = flow.run_with_metrics(opts(5), Some(&metrics)).await;
+    assert_eq!(
+        metrics.counter_total(
+            "rss_extract_entries_total",
+            &[("outcome", "permanent_failed")]
+        ),
+        0
+    );
+    assert_eq!(
+        metrics.counter_total(
+            "rss_extract_entries_total",
+            &[("outcome", "release_failed")]
+        ),
+        1
+    );
     let events: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM run_events WHERE event_kind = 'entry_permanent_failed'",
     )

@@ -171,23 +171,106 @@ async fn i9_ai_violation_counts_only_exhausted_pending() {
 }
 
 #[tokio::test]
+async fn deep_scan_reports_all_violations_and_at_most_fifty_samples() {
+    let pool = make_pool().await;
+    let seed = insert_feed_entry(&pool).await;
+    // The seed and all copies claim to be persisted without an article (I1).
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 50)
+         INSERT INTO feed_entries(source_id, feed_entry_uid, normalized_link, link_hash,
+                                  title_raw, discovered_at, state)
+         SELECT source_id, 'uid-copy-' || i, normalized_link, 'hash-copy-' || i,
+                title_raw, discovered_at, state FROM feed_entries, n WHERE id = ?",
+    )
+    .bind(seed)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let report = run(&StoragePool::Sqlite(pool), &retry_config())
+        .await
+        .unwrap();
+    let result = report
+        .results
+        .iter()
+        .find(|r| r.id == InvariantId::I1)
+        .unwrap();
+    assert_eq!(result.total_count, 51);
+    assert_eq!(result.violations.len(), 50);
+}
+
+#[tokio::test]
+async fn sqlite_deep_scan_compares_lease_instants_across_utc_offsets() {
+    use time::{Duration, OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
+
+    let pool = make_pool().await;
+    let storage = StoragePool::Sqlite(pool.clone());
+    let article = insert_article(&pool, "ai_pending").await;
+    let ai = insert_ai_result(&pool, article, "running", None, None).await;
+    let publish = insert_publish_record(&pool, "rendered").await;
+    let now = OffsetDateTime::now_utc();
+    // Local clock text orders these in the opposite direction from their instants.
+    for (delta_hours, offset_hours, expected) in [(1, -4, 0), (-1, 4, 1)] {
+        let deadline = (now + Duration::hours(delta_hours))
+            .to_offset(UtcOffset::from_hms(offset_hours, 0, 0).unwrap())
+            .format(&Rfc3339)
+            .unwrap();
+        sqlx::query("UPDATE feed_entries SET state='pending_fetch', attempt_count=5, lease_expires_at=? WHERE article_id=?")
+            .bind(&deadline).bind(article).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE publish_records SET attempt_count=5, stage_attempt_count=5, lease_expires_at=? WHERE id=?")
+            .bind(&deadline).bind(publish).execute(&pool).await.unwrap();
+        for (state, invariant) in [("running", InvariantId::I8), ("pending", InvariantId::I9Ai)] {
+            sqlx::query("UPDATE article_ai_results SET state=?, attempt_count=3, lease_expires_at=? WHERE id=?")
+                .bind(state).bind(&deadline).bind(ai).execute(&pool).await.unwrap();
+            let report = run(&storage, &retry_config()).await.unwrap();
+            for check in [invariant, InvariantId::I9Feed, InvariantId::I9Publish] {
+                assert_eq!(
+                    violations(&report, check),
+                    expected,
+                    "{check:?}, {deadline}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn i9_publish_violation_exhausted_stage_state() {
     let pool = make_pool().await;
     let record_id = insert_publish_record(&pool, "rendered").await;
-    sqlx::query("UPDATE publish_records SET attempt_count = 5 WHERE id = ?")
-        .bind(record_id)
-        .execute(&pool)
-        .await
-        .expect("prime exhausted publish record");
-
-    let report = run(
-        &rss_ai_news_storage::StoragePool::Sqlite(pool.clone()),
-        &retry_config(),
+    // Prior stages accumulated attempts. The current stage still has budget.
+    sqlx::query(
+        "UPDATE publish_records SET attempt_count = 8, stage_attempt_count = 4 WHERE id = ?",
     )
+    .bind(record_id)
+    .execute(&pool)
     .await
-    .expect("deep scan");
+    .expect("prime publish record");
 
+    let storage = StoragePool::Sqlite(pool.clone());
+    let report = run(&storage, &retry_config()).await.expect("deep scan");
+    assert_eq!(violations(&report, InvariantId::I9Publish), 0);
+
+    sqlx::query(
+        "UPDATE publish_records SET attempt_count = 9, stage_attempt_count = 5 WHERE id = ?",
+    )
+    .bind(record_id)
+    .execute(&pool)
+    .await
+    .expect("exhaust current stage");
+    let report = run(&storage, &retry_config()).await.expect("deep scan");
     assert_eq!(violations(&report, InvariantId::I9Publish), 1);
+    let result = report
+        .results
+        .iter()
+        .find(|r| r.id == InvariantId::I9Publish)
+        .unwrap();
+    assert_eq!(result.violations[0].primary_id, record_id);
+    assert!(
+        result.violations[0]
+            .message
+            .contains("stage_attempt_count=5")
+    );
 }
 
 async fn make_pool() -> SqlitePool {

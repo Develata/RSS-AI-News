@@ -24,12 +24,21 @@ mod release;
 pub use dto::*;
 
 pub struct AiRunFlow {
+    metrics: Option<rss_ai_news_observability::SharedMetrics>,
     ctx: Arc<AiDeps>,
 }
 
 impl AiRunFlow {
+    pub fn with_metrics(
+        mut self,
+        metrics: Option<rss_ai_news_observability::SharedMetrics>,
+    ) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
     pub fn new(ctx: Arc<AiDeps>) -> Self {
-        Self { ctx }
+        Self { ctx, metrics: None }
     }
 
     /// Phase 1：为 `articles.state='persisted'` 的文章创建 pending AI 任务。
@@ -337,7 +346,14 @@ impl AiRunFlow {
             .ai_result_repo
             .terminalize_exhausted(opts.max_attempts, maintenance_now)
             .await;
-        emit_maintenance_outcome(&emitter, "article_ai_results", reclaimed, Some(swept)).await;
+        emit_maintenance_outcome(
+            &emitter,
+            self.metrics.as_deref(),
+            "article_ai_results",
+            reclaimed,
+            Some(swept),
+        )
+        .await;
 
         let owner = build_owner_id();
         let mut summary = AiProcessSummary::default();
@@ -420,7 +436,13 @@ impl AiRunFlow {
                     let ctx = Arc::clone(&self.ctx);
                     let owner = owner.clone();
                     let opts = Arc::clone(&opts);
-                    join_set.spawn(process::process_one(ctx, owner, task, opts));
+                    join_set.spawn(process::process_one(
+                        self.metrics.clone(),
+                        ctx,
+                        owner,
+                        task,
+                        opts,
+                    ));
                 }
                 let Some(result) = join_set.join_next().await else {
                     break;

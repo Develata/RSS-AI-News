@@ -1,6 +1,6 @@
 use rss_ai_news_config::RetryConfig;
 use rss_ai_news_storage::{StorageError, StoragePool};
-use sqlx::{AssertSqlSafe, Row};
+use sqlx::AssertSqlSafe;
 use time::OffsetDateTime;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -86,6 +86,7 @@ pub struct DeepScanReport {
 /// 预算是 `max(opts.max_attempts, config)`——doctor 只能用 config 值，CLI 传
 /// 入更大 `--max-attempts` 期间该检查可能短暂误报（sweep 接线后常态应为绿）。
 pub async fn run(pool: &StoragePool, retry: &RetryConfig) -> Result<DeepScanReport, StorageError> {
+    let lease = super::LeaseFilters::new(pool, OffsetDateTime::now_utc());
     let specs = [
         Spec {
             id: InvariantId::I1,
@@ -98,7 +99,7 @@ pub async fn run(pool: &StoragePool, retry: &RetryConfig) -> Result<DeepScanRepo
                   AND (fe.article_id IS NULL
                        OR NOT EXISTS (SELECT 1 FROM articles a WHERE a.id = fe.article_id))
             "#,
-            now_binds: 0,
+            lease_filter: None,
             max_attempts: None,
         },
         Spec {
@@ -110,7 +111,7 @@ pub async fn run(pool: &StoragePool, retry: &RetryConfig) -> Result<DeepScanRepo
                 WHERE a.state = 'ai_pending'
                   AND NOT EXISTS (SELECT 1 FROM article_ai_results aar WHERE aar.article_id = a.id)
             "#,
-            now_binds: 0,
+            lease_filter: None,
             max_attempts: None,
         },
         Spec {
@@ -125,7 +126,7 @@ pub async fn run(pool: &StoragePool, retry: &RetryConfig) -> Result<DeepScanRepo
                     WHERE aar.article_id = a.id AND aar.state = 'succeeded'
                   )
             "#,
-            now_binds: 0,
+            lease_filter: None,
             max_attempts: None,
         },
         Spec {
@@ -146,7 +147,7 @@ pub async fn run(pool: &StoragePool, retry: &RetryConfig) -> Result<DeepScanRepo
                     WHERE aar.article_id = a.id
                   )
             "#,
-            now_binds: 0,
+            lease_filter: None,
             max_attempts: None,
         },
         Spec {
@@ -165,7 +166,7 @@ pub async fn run(pool: &StoragePool, retry: &RetryConfig) -> Result<DeepScanRepo
                       AND aar.keep_decision = 1
                   )
             "#,
-            now_binds: 0,
+            lease_filter: None,
             max_attempts: None,
         },
         Spec {
@@ -181,7 +182,7 @@ pub async fn run(pool: &StoragePool, retry: &RetryConfig) -> Result<DeepScanRepo
                     WHERE aar.article_id = pi.article_id
                   )
             "#,
-            now_binds: 0,
+            lease_filter: None,
             max_attempts: None,
         },
         Spec {
@@ -198,7 +199,7 @@ pub async fn run(pool: &StoragePool, retry: &RetryConfig) -> Result<DeepScanRepo
                       AND pr.state IN ('published_remote', 'published_local')
                   )
             "#,
-            now_binds: 0,
+            lease_filter: None,
             max_attempts: None,
         },
         Spec {
@@ -214,7 +215,7 @@ pub async fn run(pool: &StoragePool, retry: &RetryConfig) -> Result<DeepScanRepo
                 WHERE pr.state IN ('published_remote', 'published_local')
                   AND a.state <> 'published'
             "#,
-            now_binds: 0,
+            lease_filter: None,
             max_attempts: None,
         },
         Spec {
@@ -227,9 +228,8 @@ pub async fn run(pool: &StoragePool, retry: &RetryConfig) -> Result<DeepScanRepo
                 FROM article_ai_results aar
                 WHERE aar.state = 'running'
                   AND aar.lease_expires_at IS NOT NULL
-                  AND aar.lease_expires_at < $1
             "#,
-            now_binds: 1,
+            lease_filter: Some(lease.expired),
             max_attempts: None,
         },
         // W15 I9：与 storage 的 TERMINALIZE_EXHAUSTED_*_SQL 谓词逐字段一致
@@ -244,9 +244,8 @@ pub async fn run(pool: &StoragePool, retry: &RetryConfig) -> Result<DeepScanRepo
                 FROM feed_entries fe
                 WHERE fe.state = 'pending_fetch'
                   AND fe.attempt_count >= $1
-                  AND (fe.lease_expires_at IS NULL OR fe.lease_expires_at < $2)
             "#,
-            now_binds: 1,
+            lease_filter: Some(lease.unleased_or_expired),
             max_attempts: Some(retry.feed_entry_max_attempts),
         },
         Spec {
@@ -258,9 +257,8 @@ pub async fn run(pool: &StoragePool, retry: &RetryConfig) -> Result<DeepScanRepo
                 FROM article_ai_results aar
                 WHERE aar.state = 'pending'
                   AND aar.attempt_count >= $1
-                  AND (aar.lease_expires_at IS NULL OR aar.lease_expires_at < $2)
             "#,
-            now_binds: 1,
+            lease_filter: Some(lease.unleased_or_expired),
             max_attempts: Some(retry.ai_max_attempts),
         },
         Spec {
@@ -269,21 +267,19 @@ pub async fn run(pool: &StoragePool, retry: &RetryConfig) -> Result<DeepScanRepo
                 SELECT pr.id AS primary_id,
                        'publish_record_id=' || CAST(pr.id AS TEXT) ||
                        ' state=' || pr.state ||
-                       ' attempt_count=' || CAST(pr.attempt_count AS TEXT) AS message
+                       ' stage_attempt_count=' || CAST(pr.stage_attempt_count AS TEXT) AS message
                 FROM publish_records pr
                 WHERE pr.state IN ('pending', 'snapshot_frozen', 'rendered', 'stored_local')
-                  AND pr.attempt_count >= $1
-                  AND (pr.lease_expires_at IS NULL OR pr.lease_expires_at < $2)
+                  AND pr.stage_attempt_count >= $1
             "#,
-            now_binds: 1,
+            lease_filter: Some(lease.unleased_or_expired),
             max_attempts: Some(retry.publish_max_attempts),
         },
     ];
 
-    let now = OffsetDateTime::now_utc();
     let mut results = Vec::with_capacity(specs.len());
     for spec in specs {
-        results.push(run_spec(pool, spec, now).await?);
+        results.push(run_spec(pool, spec, lease.cutoff).await?);
     }
     Ok(DeepScanReport { results })
 }
@@ -291,9 +287,8 @@ pub async fn run(pool: &StoragePool, retry: &RetryConfig) -> Result<DeepScanRepo
 struct Spec {
     id: InvariantId,
     select: &'static str,
-    /// 该 spec SQL 中绑定 `now` 的 `$N` 占位符数量。显式声明而非数 SQL
-    /// 文本中的 `?` —— W11-P1-F 把占位符改成 `$N` 后字面量计数法不再可用。
-    now_binds: u8,
+    /// Appended to the WHERE clause. If present, the cutoff is bound last.
+    lease_filter: Option<&'static str>,
     /// W15 I9：若 `Some`，作为 **首个** 占位符（`$1`）绑定预算上限；
     /// `now` 的占位符编号顺延（I9 系列即 `$2`）。
     max_attempts: Option<u32>,
@@ -304,68 +299,41 @@ async fn run_spec(
     spec: Spec,
     now: OffsetDateTime,
 ) -> Result<InvariantResult, StorageError> {
-    // AssertSqlSafe：只拼接 `spec.select`（`&'static str`，来自上面写死的
-    // spec 表）与字面量；所有运行期值仍走 `bind`。
-    let count_sql = AssertSqlSafe(format!(
-        "SELECT COUNT(*) FROM ({}) AS violations",
-        spec.select
+    // The scalar count and the bounded samples see the same statement snapshot.
+    // It is uncorrelated, so the database can compute it once for all samples.
+    // With no sample there is no count to fetch. All interpolated SQL is static.
+    let filter = spec.lease_filter.unwrap_or_default();
+    let violations = format!("{}{filter}", spec.select);
+    let sql = AssertSqlSafe(format!(
+        "SELECT sample.primary_id, sample.message,
+                (SELECT COUNT(*) FROM ({violations}) AS matches) AS total_count
+         FROM ({violations} LIMIT 50) AS sample"
     ));
-    let select_sql = AssertSqlSafe(format!("{} LIMIT 50", spec.select));
-
-    let (total_count, violations) = match pool {
-        StoragePool::Sqlite(p) => {
-            let mut count_q = sqlx::query_scalar::<_, i64>(count_sql);
+    // The argument types are backend-specific, the projection is shared.
+    macro_rules! read_samples {
+        ($db:expr) => {{
+            let mut query = sqlx::query_as::<_, (i64, String, i64)>(sql);
             if let Some(max) = spec.max_attempts {
-                count_q = count_q.bind(i64::from(max));
+                query = query.bind(i64::from(max));
             }
-            for _ in 0..spec.now_binds {
-                count_q = count_q.bind(now);
+            if spec.lease_filter.is_some() {
+                query = query.bind(now);
             }
-            let total_count = count_q.fetch_one(p).await.map_err(StorageError::from)?;
-            let mut select_q = sqlx::query(select_sql);
-            if let Some(max) = spec.max_attempts {
-                select_q = select_q.bind(i64::from(max));
-            }
-            for _ in 0..spec.now_binds {
-                select_q = select_q.bind(now);
-            }
-            let rows = select_q.fetch_all(p).await.map_err(StorageError::from)?;
-            let violations: Vec<ViolationRow> = rows
-                .into_iter()
-                .map(|row| ViolationRow {
-                    primary_id: row.get::<i64, _>("primary_id"),
-                    message: row.get::<String, _>("message"),
-                })
-                .collect();
-            (total_count, violations)
-        }
-        StoragePool::Postgres(p) => {
-            let mut count_q = sqlx::query_scalar::<_, i64>(count_sql);
-            if let Some(max) = spec.max_attempts {
-                count_q = count_q.bind(i64::from(max));
-            }
-            for _ in 0..spec.now_binds {
-                count_q = count_q.bind(now);
-            }
-            let total_count = count_q.fetch_one(p).await.map_err(StorageError::from)?;
-            let mut select_q = sqlx::query(select_sql);
-            if let Some(max) = spec.max_attempts {
-                select_q = select_q.bind(i64::from(max));
-            }
-            for _ in 0..spec.now_binds {
-                select_q = select_q.bind(now);
-            }
-            let rows = select_q.fetch_all(p).await.map_err(StorageError::from)?;
-            let violations: Vec<ViolationRow> = rows
-                .into_iter()
-                .map(|row| ViolationRow {
-                    primary_id: row.get::<i64, _>("primary_id"),
-                    message: row.get::<String, _>("message"),
-                })
-                .collect();
-            (total_count, violations)
-        }
+            query.fetch_all($db).await?
+        }};
+    }
+    let rows = match pool {
+        StoragePool::Sqlite(db) => read_samples!(db),
+        StoragePool::Postgres(db) => read_samples!(db),
     };
+    let total_count = rows.first().map_or(0, |(_, _, count)| *count);
+    let violations = rows
+        .into_iter()
+        .map(|(primary_id, message, _)| ViolationRow {
+            primary_id,
+            message,
+        })
+        .collect();
 
     Ok(InvariantResult {
         id: spec.id,

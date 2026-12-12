@@ -8,27 +8,29 @@ use async_trait::async_trait;
 use sqlx::{PgPool, SqlitePool};
 use time::{Duration, OffsetDateTime, UtcOffset};
 
-use crate::{ClaimRequest, ReleaseFailureOutcome, StorageError, StoragePool, classify_db_error};
+use crate::{ClaimRequest, ReleaseFailureOutcome, StorageError, StoragePool};
 
 use super::feed_entry::{
     ClaimedFeedEntry, FeedEntry, FeedEntryInsertOutcome, FeedEntryRepo, FeedEntryRepository,
-    LinkHashReindexCandidate, NewFeedEntry, RecentFeedEntry, RecentFeedEntryFilter,
-    RecentFeedEntryRepository, ResetFailedFilter, ResetFailedOutcome, UpdateLinkHashOutcome,
+    FeedEntryWriter, LinkHashReindexCandidate, NewFeedEntry, RecentFeedEntry,
+    RecentFeedEntryFilter, RecentFeedEntryRepository, ResetFailedFilter, ResetFailedOutcome,
+    UpdateLinkHashOutcome,
 };
+use super::feed_entry_insert::PooledFeedEntryWriter;
 use super::feed_entry_sql::{
     ACQUIRE_LINK_HASH_WRITE_LOCK_SQL, CLAIM_PENDING_FETCH_PG_SQL, CLAIM_PENDING_FETCH_SQLITE_SQL,
     COUNT_DISCOVERED_IN_WINDOW_SQL, COUNT_DISCOVERED_IN_WINDOW_SQLITE_SQL,
     COUNT_FEED_ENTRIES_IN_WINDOW_SQL, COUNT_FEED_ENTRIES_IN_WINDOW_SQLITE_SQL,
-    DEMOTE_LINK_HASH_GROUPS_SQL, EXISTS_BY_LINK_HASH_SQL, INSERT_FEED_ENTRY_SQL,
-    LIST_FOR_LINK_HASH_REINDEX_SQL, LIST_RECENT_FEED_ENTRIES_PG_SQL,
-    LIST_RECENT_FEED_ENTRIES_SQLITE_SQL, LOCK_FEED_ENTRIES_FOR_REINDEX_PG_SQL,
-    PROMOTE_LINK_HASH_CANONICAL_SQL, RECLAIM_FEED_ENTRY_LEASES_SQL,
-    RECLAIM_FEED_ENTRY_LEASES_SQLITE_SQL, RECOVER_DISCOVERED_IN_WINDOW_SQL,
-    RECOVER_DISCOVERED_IN_WINDOW_SQLITE_SQL, RELEASE_DEDUP_SKIPPED_SQL,
-    RELEASE_FALLBACK_PERSISTED_SQL, RELEASE_FEED_FAILURE_SQL, RELEASE_FEED_RETRYABLE_FAILURE_SQL,
-    RELEASE_SUCCESS_SQL, RESET_FAILED_IN_WINDOW_SQL, RESET_FAILED_IN_WINDOW_SQLITE_SQL,
-    SELECT_FEED_ENTRY_BY_ID_SQL, SELECT_LINK_HASH_BY_ID_SQL, SELECT_LINK_HASH_SHADOW_BY_ID_SQL,
-    TERMINALIZE_EXHAUSTED_FEED_SQL, TERMINALIZE_EXHAUSTED_FEED_SQLITE_SQL, UPDATE_LINK_HASH_SQL,
+    DEMOTE_LINK_HASH_GROUPS_SQL, EXISTS_BY_LINK_HASH_SQL, LIST_FOR_LINK_HASH_REINDEX_SQL,
+    LIST_RECENT_FEED_ENTRIES_PG_SQL, LIST_RECENT_FEED_ENTRIES_SQLITE_SQL,
+    LOCK_FEED_ENTRIES_FOR_REINDEX_PG_SQL, PROMOTE_LINK_HASH_CANONICAL_SQL,
+    RECLAIM_FEED_ENTRY_LEASES_SQL, RECLAIM_FEED_ENTRY_LEASES_SQLITE_SQL,
+    RECOVER_DISCOVERED_IN_WINDOW_SQL, RECOVER_DISCOVERED_IN_WINDOW_SQLITE_SQL,
+    RELEASE_DEDUP_SKIPPED_SQL, RELEASE_FALLBACK_PERSISTED_SQL, RELEASE_FEED_FAILURE_SQL,
+    RELEASE_FEED_RETRYABLE_FAILURE_SQL, RELEASE_SUCCESS_SQL, RESET_FAILED_IN_WINDOW_SQL,
+    RESET_FAILED_IN_WINDOW_SQLITE_SQL, SELECT_FEED_ENTRY_BY_ID_SQL, SELECT_LINK_HASH_BY_ID_SQL,
+    SELECT_LINK_HASH_SHADOW_BY_ID_SQL, TERMINALIZE_EXHAUSTED_FEED_SQL,
+    TERMINALIZE_EXHAUSTED_FEED_SQLITE_SQL, UPDATE_LINK_HASH_SQL,
 };
 
 /// `release_retryable_failure` 的绑定参数，两方言 helper 共用。
@@ -72,14 +74,15 @@ impl RecentFeedEntryRepository for FeedEntryRepo {
 
 #[async_trait]
 impl FeedEntryRepository for FeedEntryRepo {
+    fn writer(&self) -> Box<dyn FeedEntryWriter + '_> {
+        Box::new(PooledFeedEntryWriter::new(&self.pool))
+    }
+
     async fn insert_deduplicated(
         &self,
         entry: &NewFeedEntry,
     ) -> Result<FeedEntryInsertOutcome, StorageError> {
-        match &self.pool {
-            StoragePool::Sqlite(p) => sqlite_insert_deduplicated(p, entry).await,
-            StoragePool::Postgres(p) => pg_insert_deduplicated(p, entry).await,
-        }
+        PooledFeedEntryWriter::new(&self.pool).insert(entry).await
     }
 
     async fn exists_by_link_hash(&self, link_hash: &str) -> Result<bool, StorageError> {
@@ -266,28 +269,6 @@ impl FeedEntryRepository for FeedEntryRepo {
 }
 
 // ── SQLite helper ──────────────────────────────────────────────
-
-async fn sqlite_insert_deduplicated(
-    pool: &SqlitePool,
-    entry: &NewFeedEntry,
-) -> Result<FeedEntryInsertOutcome, StorageError> {
-    match sqlx::query_scalar::<_, i64>(INSERT_FEED_ENTRY_SQL)
-        .bind(entry.source_id)
-        .bind(&entry.feed_entry_uid)
-        .bind(&entry.normalized_link)
-        .bind(&entry.link_hash)
-        .bind(&entry.title_raw)
-        .bind(&entry.summary_raw)
-        .bind(entry.published_at)
-        .bind(entry.discovered_at)
-        .fetch_optional(pool)
-        .await
-    {
-        Ok(Some(id)) => Ok(FeedEntryInsertOutcome::Inserted(id)),
-        Ok(None) => Ok(FeedEntryInsertOutcome::UidDuplicate),
-        Err(error) => classify_link_insert_error(error, entry),
-    }
-}
 
 async fn sqlite_exists_by_link_hash(
     pool: &SqlitePool,
@@ -489,31 +470,36 @@ async fn sqlite_reset_failed_in_window(
     pool: &SqlitePool,
     filter: &ResetFailedFilter,
 ) -> Result<ResetFailedOutcome, StorageError> {
+    // Reserve the writer before counting, so the read snapshot cannot
+    // become stale between the count and the first update.
+    let from = filter.date_from.map(super::sqlite_utc_seconds);
+    let to = filter.date_to.map(super::sqlite_utc_seconds);
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let examined = sqlx::query_scalar::<_, i64>(COUNT_FEED_ENTRIES_IN_WINDOW_SQLITE_SQL)
-        .bind(filter.date_from.map(super::sqlite_utc_seconds))
-        .bind(filter.date_to.map(super::sqlite_utc_seconds))
+        .bind(&from)
+        .bind(&to)
         .bind(filter.category_key.as_deref())
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(StorageError::from)?;
 
     let now = OffsetDateTime::now_utc();
     let failed = sqlx::query(RESET_FAILED_IN_WINDOW_SQLITE_SQL)
-        .bind(filter.date_from.map(super::sqlite_utc_seconds))
-        .bind(filter.date_to.map(super::sqlite_utc_seconds))
+        .bind(&from)
+        .bind(&to)
         .bind(now)
         .bind(filter.category_key.as_deref())
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(StorageError::from)?
         .rows_affected();
     let discovered = if filter.include_legacy_discovered {
         sqlx::query(RECOVER_DISCOVERED_IN_WINDOW_SQLITE_SQL)
-            .bind(filter.date_from.map(super::sqlite_utc_seconds))
-            .bind(filter.date_to.map(super::sqlite_utc_seconds))
+            .bind(&from)
+            .bind(&to)
             .bind(now)
             .bind(filter.category_key.as_deref())
-            .execute(pool)
+            .execute(&mut *tx)
             .await
             .map_err(StorageError::from)?
             .rows_affected()
@@ -521,13 +507,14 @@ async fn sqlite_reset_failed_in_window(
         0
     };
     let skipped = sqlx::query_scalar::<_, i64>(COUNT_DISCOVERED_IN_WINDOW_SQLITE_SQL)
-        .bind(filter.date_from.map(super::sqlite_utc_seconds))
-        .bind(filter.date_to.map(super::sqlite_utc_seconds))
+        .bind(&from)
+        .bind(&to)
         .bind(filter.category_key.as_deref())
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(StorageError::from)?;
 
+    tx.commit().await?;
     Ok(ResetFailedOutcome {
         examined: u32::try_from(examined).unwrap_or(u32::MAX),
         reset: u32::try_from(failed + discovered).unwrap_or(u32::MAX),
@@ -632,28 +619,6 @@ async fn promote_link_hash_canonical_sqlite(
 }
 
 // ── PostgreSQL helper（W11-P3-E-2） ─────────────────────────────
-
-async fn pg_insert_deduplicated(
-    pool: &PgPool,
-    entry: &NewFeedEntry,
-) -> Result<FeedEntryInsertOutcome, StorageError> {
-    match sqlx::query_scalar::<_, i64>(INSERT_FEED_ENTRY_SQL)
-        .bind(entry.source_id)
-        .bind(&entry.feed_entry_uid)
-        .bind(&entry.normalized_link)
-        .bind(&entry.link_hash)
-        .bind(&entry.title_raw)
-        .bind(&entry.summary_raw)
-        .bind(entry.published_at)
-        .bind(entry.discovered_at)
-        .fetch_optional(pool)
-        .await
-    {
-        Ok(Some(id)) => Ok(FeedEntryInsertOutcome::Inserted(id)),
-        Ok(None) => Ok(FeedEntryInsertOutcome::UidDuplicate),
-        Err(error) => classify_link_insert_error(error, entry),
-    }
-}
 
 async fn pg_exists_by_link_hash(pool: &PgPool, link_hash: &str) -> Result<bool, StorageError> {
     let exists = sqlx::query_scalar::<_, i32>(EXISTS_BY_LINK_HASH_SQL)
@@ -838,11 +803,16 @@ async fn pg_reset_failed_in_window(
     pool: &PgPool,
     filter: &ResetFailedFilter,
 ) -> Result<ResetFailedOutcome, StorageError> {
+    // Counts and both updates must see the same snapshot. A conflicting
+    // concurrent writer may force a retry, never a partial queue reset.
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .await?;
     let examined = sqlx::query_scalar::<_, i64>(COUNT_FEED_ENTRIES_IN_WINDOW_SQL)
         .bind(filter.date_from)
         .bind(filter.date_to)
         .bind(filter.category_key.as_deref())
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(StorageError::from)?;
 
@@ -852,7 +822,7 @@ async fn pg_reset_failed_in_window(
         .bind(filter.date_to)
         .bind(now)
         .bind(filter.category_key.as_deref())
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(StorageError::from)?
         .rows_affected();
@@ -862,7 +832,7 @@ async fn pg_reset_failed_in_window(
             .bind(filter.date_to)
             .bind(now)
             .bind(filter.category_key.as_deref())
-            .execute(pool)
+            .execute(&mut *tx)
             .await
             .map_err(StorageError::from)?
             .rows_affected()
@@ -873,10 +843,11 @@ async fn pg_reset_failed_in_window(
         .bind(filter.date_from)
         .bind(filter.date_to)
         .bind(filter.category_key.as_deref())
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(StorageError::from)?;
 
+    tx.commit().await?;
     Ok(ResetFailedOutcome {
         examined: u32::try_from(examined).unwrap_or(u32::MAX),
         reset: u32::try_from(failed + discovered).unwrap_or(u32::MAX),
@@ -978,24 +949,4 @@ async fn promote_link_hash_canonical_pg(
         .await
         .map_err(StorageError::from)?;
     Ok(())
-}
-
-// ── helpers ────────────────────────────────────────────────────
-
-fn classify_link_insert_error(
-    error: sqlx::Error,
-    entry: &NewFeedEntry,
-) -> Result<FeedEntryInsertOutcome, StorageError> {
-    match classify_insert_error(error, entry) {
-        StorageError::Conflict { .. } => Ok(FeedEntryInsertOutcome::LinkDuplicate),
-        error => Err(error),
-    }
-}
-
-fn classify_insert_error(error: sqlx::Error, entry: &NewFeedEntry) -> StorageError {
-    classify_db_error(
-        error,
-        "feed_entries",
-        format!("{}/{}", entry.source_id, entry.feed_entry_uid),
-    )
 }

@@ -4,6 +4,7 @@ use std::{
 };
 
 use rss_ai_news_config::{self as config, CategoryConfig, LoadedConfig};
+use rss_ai_news_observability::MetricsRecorder;
 use rss_ai_news_runtime::{
     ExtractFlow, ExtractOptions, ExtractSummary, IngestFlow, IngestOptions,
     extract_lease_budget_seconds, fit_extract_batch_to_lease,
@@ -27,6 +28,7 @@ pub struct IngestCommandSummary {
     pub sources_failed: u32,
     pub entries_discovered: u32,
     pub entries_inserted: u32,
+    pub entries_out_of_window: u32,
     pub articles_persisted: u32,
     pub articles_fallback: u32,
     pub fetch_failed: u32,
@@ -48,7 +50,64 @@ pub struct IngestCommandSummary {
     /// Extract did not run: not even one wave of `concurrent_fetches` fits
     /// `lease.fetch_duration_seconds` (R2-S9). A run failure (exit 1).
     pub extract_lease_too_short: bool,
+    pub extract_work: ExtractWork,
     pub duration_seconds: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ExtractWork {
+    SkippedByRequest,
+    LeaseTooShort,
+    Ran {
+        batch_size: u32,
+        max_batches: u32,
+        claimed: u32,
+        batches_executed: u32,
+        max_batches_reached: bool,
+        retries_deferred: u32,
+        dedup_skipped: u32,
+        permanent_failed: u32,
+    },
+}
+
+impl ExtractWork {
+    pub(super) fn render_pretty(&self, writer: &mut dyn Write) -> io::Result<()> {
+        match self {
+            Self::SkippedByRequest => writeln!(writer, "  Extract: skipped (--skip-fetch)"),
+            Self::LeaseTooShort => writeln!(writer, "  Extract: skipped (lease too short)"),
+            Self::Ran {
+                batch_size,
+                max_batches,
+                claimed,
+                batches_executed,
+                max_batches_reached,
+                retries_deferred,
+                dedup_skipped,
+                permanent_failed,
+            } => {
+                let limit = if *max_batches == 0 {
+                    "unlimited".into()
+                } else {
+                    max_batches.to_string()
+                };
+                writeln!(
+                    writer,
+                    "  Extract: claimed {claimed}, batches {batches_executed}, batch size {batch_size}, batch limit {limit}"
+                )?;
+                if *max_batches_reached {
+                    writeln!(
+                        writer,
+                        "  Extract stopped at the batch limit (remaining work unknown)."
+                    )?;
+                }
+                writeln!(
+                    writer,
+                    "  Extract outcomes: retries deferred {retries_deferred}, deduplicated {dedup_skipped}, permanent failures {permanent_failed}"
+                )
+            }
+        }
+    }
 }
 
 impl IngestCommandSummary {
@@ -129,7 +188,13 @@ impl CommandSummary for IngestCommandSummary {
             "  Entries discovered:   {}",
             self.entries_discovered
         )?;
+        writeln!(
+            writer,
+            "  Entries outside discovery window: {}",
+            self.entries_out_of_window
+        )?;
         writeln!(writer, "  Entries inserted:     {}", self.entries_inserted)?;
+        self.extract_work.render_pretty(writer)?;
         writeln!(
             writer,
             "  Articles persisted:   {}",
@@ -152,10 +217,18 @@ impl CommandSummary for IngestCommandSummary {
 }
 
 pub async fn run(cli: &Cli, args: &IngestArgs) -> Result<IngestCommandSummary, CliError> {
+    run_with_metrics(cli, args, None).await
+}
+
+pub(super) async fn run_with_metrics(
+    cli: &Cli,
+    args: &IngestArgs,
+    metrics: Option<&dyn MetricsRecorder>,
+) -> Result<IngestCommandSummary, CliError> {
     let loaded = config::load_skip_env_checks(&cli.config_dir, None, cli.to_cli_overrides())?;
     preflight(&loaded)?;
     let pool = open_write_storage(&loaded).await?;
-    run_loaded(&loaded, &pool, args).await
+    run_loaded(&loaded, &pool, args, metrics).await
 }
 
 /// Config checks for ingest; run before any storage is opened.
@@ -207,6 +280,7 @@ pub(crate) async fn run_loaded(
     loaded: &LoadedConfig,
     pool: &StoragePool,
     args: &IngestArgs,
+    metrics: Option<&dyn MetricsRecorder>,
 ) -> Result<IngestCommandSummary, CliError> {
     let categories: Vec<CategoryConfig> = loaded.categories_filtered().cloned().collect();
     let started = Instant::now();
@@ -214,7 +288,15 @@ pub(crate) async fn run_loaded(
 
     let ingest_flow =
         IngestFlow::with_source_secrets(ctx.clone(), categories, loaded.source_secrets.clone());
-    let ingest_summary = ingest_flow.run(IngestOptions::default()).await;
+    let ingest_summary = ingest_flow
+        .run_with_metrics(
+            IngestOptions {
+                candidate_window_days: loaded.app.publish.candidate_window_days,
+                ..Default::default()
+            },
+            metrics,
+        )
+        .await;
 
     let batch_size = if args.skip_fetch {
         None
@@ -226,22 +308,39 @@ pub(crate) async fn run_loaded(
         let extract_flow =
             ExtractFlow::new(build_extract_deps(loaded, pool, ctx.run.clone()).await?);
         extract_flow
-            .run(ExtractOptions {
-                batch_size,
-                max_attempts: loaded.app.retry.feed_entry_max_attempts,
-                // F6-3: 从 app.runtime.max_batches_per_run 取生效值。
-                // `--max-batches` 已经由 CliOverrides::apply_to_app
-                // 覆盖到该字段（F5-6），所以此处只是把 CLI > config > 默认
-                // 三层解析的结果直传到 flow。
-                max_batches: loaded.app.runtime.max_batches_per_run,
-                // `--category` scopes extract like it scopes ingest (plan/09 §2).
-                category_key: loaded.cli_overrides.category_filter.clone(),
-            })
+            .run_with_metrics(
+                ExtractOptions {
+                    batch_size,
+                    max_attempts: loaded.app.retry.feed_entry_max_attempts,
+                    // F6-3: 从 app.runtime.max_batches_per_run 取生效值。
+                    // `--max-batches` 已经由 CliOverrides::apply_to_app
+                    // 覆盖到该字段（F5-6），所以此处只是把 CLI > config > 默认
+                    // 三层解析的结果直传到 flow。
+                    max_batches: loaded.app.runtime.max_batches_per_run,
+                    // `--category` scopes extract like it scopes ingest (plan/09 §2).
+                    category_key: loaded.cli_overrides.category_filter.clone(),
+                },
+                metrics,
+            )
             .await
     } else {
         ExtractSummary::default()
     };
 
+    let extract_work = match batch_size {
+        Some(batch_size) => ExtractWork::Ran {
+            batch_size,
+            max_batches: loaded.app.runtime.max_batches_per_run,
+            claimed: extract_summary.claimed,
+            batches_executed: extract_summary.batches_executed,
+            max_batches_reached: extract_summary.max_batches_reached,
+            retries_deferred: extract_summary.retryable_failed,
+            dedup_skipped: extract_summary.dedup_skipped,
+            permanent_failed: extract_summary.permanent_failed,
+        },
+        None if args.skip_fetch => ExtractWork::SkippedByRequest,
+        None => ExtractWork::LeaseTooShort,
+    };
     Ok(IngestCommandSummary {
         sources_attempted: ingest_summary.sources_attempted,
         sources_succeeded: ingest_summary.sources_succeeded,
@@ -249,6 +348,7 @@ pub(crate) async fn run_loaded(
         sources_failed: ingest_summary.sources_failed,
         entries_discovered: ingest_summary.entries_discovered,
         entries_inserted: ingest_summary.entries_inserted,
+        entries_out_of_window: ingest_summary.entries_out_of_window,
         articles_persisted: extract_summary.persisted,
         articles_fallback: extract_summary.fallback_persisted,
         fetch_failed: extract_summary.permanent_failed + extract_summary.retryable_failed,
@@ -258,6 +358,7 @@ pub(crate) async fn run_loaded(
         extract_storage_failed: extract_summary.storage_failed,
         extract_lease_lost: extract_summary.lease_lost,
         extract_lease_too_short,
+        extract_work,
         duration_seconds: started.elapsed().as_secs_f64(),
     })
 }
@@ -274,6 +375,7 @@ mod tests {
             sources_failed: 0,
             entries_discovered: 1,
             entries_inserted: 1,
+            entries_out_of_window: 0,
             articles_persisted: 0,
             articles_fallback: 0,
             fetch_failed: 0,
@@ -283,6 +385,7 @@ mod tests {
             extract_storage_failed: 0,
             extract_lease_lost: 0,
             extract_lease_too_short: false,
+            extract_work: ExtractWork::SkippedByRequest,
             duration_seconds: 0.0,
         }
     }

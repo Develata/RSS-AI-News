@@ -24,6 +24,7 @@ use std::{
 };
 
 use rss_ai_news_config::{self as config, LoadedConfig};
+use rss_ai_news_observability::SharedMetrics;
 use serde::Serialize;
 
 use crate::{
@@ -102,11 +103,19 @@ impl CommandSummary for RunCommandSummary {
             writeln!(writer, "Run failed:")?;
         }
         match &self.ingest {
-            Some(ingest) => writeln!(
-                writer,
-                "  Ingest entries inserted: {}",
-                ingest.entries_inserted
-            )?,
+            Some(ingest) => {
+                writeln!(
+                    writer,
+                    "  Ingest entries inserted: {}",
+                    ingest.entries_inserted
+                )?;
+                writeln!(
+                    writer,
+                    "  Ingest entries outside discovery window: {}",
+                    ingest.entries_out_of_window
+                )?;
+                ingest.extract_work.render_pretty(writer)?;
+            }
             None => writeln!(writer, "  Ingest:                  failed")?,
         }
         match (&self.ai_run, self.ai_run_skip_reason) {
@@ -187,6 +196,14 @@ fn record_summary_failures<S: CommandSummary>(
 }
 
 pub async fn run(cli: &Cli, args: &RunArgs) -> Result<RunCommandSummary, CliError> {
+    run_with_metrics(cli, args, None).await
+}
+
+pub(super) async fn run_with_metrics(
+    cli: &Cli,
+    args: &RunArgs,
+    metrics: Option<SharedMetrics>,
+) -> Result<RunCommandSummary, CliError> {
     let started = Instant::now();
 
     // The config is loaded and the storage pool opened exactly once, so every
@@ -199,7 +216,7 @@ pub async fn run(cli: &Cli, args: &RunArgs) -> Result<RunCommandSummary, CliErro
     // summary) instead of aborting ingest and publish for every category.
     let loaded = config::load_skip_env_checks(&cli.config_dir, None, cli.to_cli_overrides())
         .map_err(CliError::Config)?;
-    run_loaded(&loaded, args, started).await
+    run_loaded(&loaded, args, started, metrics).await
 }
 
 /// The stages of `run` on an already loaded config. The stage-isolation tests
@@ -211,6 +228,7 @@ async fn run_loaded(
     loaded: &LoadedConfig,
     args: &RunArgs,
     started: Instant,
+    metrics: Option<SharedMetrics>,
 ) -> Result<RunCommandSummary, CliError> {
     let ai_enabled = loaded.app.ai.enabled;
 
@@ -262,7 +280,7 @@ async fn run_loaded(
     };
     let pool = &pool;
     let ingest_summary = if ingest_ready {
-        match ingest::run_loaded(loaded, pool, &ingest_args).await {
+        match ingest::run_loaded(loaded, pool, &ingest_args, metrics.as_deref()).await {
             Ok(summary) => {
                 record_summary_failures(&mut stage_failures, "ingest", &summary);
                 Some(summary)
@@ -293,7 +311,7 @@ async fn run_loaded(
     } else {
         // Every selected category, each with its own credentials.
         let categories = loaded.categories_filtered().cloned().collect::<Vec<_>>();
-        match ai_run::run_categories(loaded, pool, &categories, &ai_args).await {
+        match ai_run::run_categories(loaded, pool, &categories, &ai_args, metrics.clone()).await {
             Ok(summary) => {
                 record_summary_failures(&mut stage_failures, "ai-run", &summary);
                 Some(summary)
@@ -305,7 +323,7 @@ async fn run_loaded(
         }
     };
     let publish_result = match publish_all::preflight(loaded, &publish_args) {
-        Ok(date) => publish_all::run_loaded(loaded, pool, &publish_args, &date).await,
+        Ok(date) => publish_all::run_loaded(loaded, pool, &publish_args, &date, metrics).await,
         Err(err) => Err(err),
     };
     let publish_summary = match publish_result {

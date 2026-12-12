@@ -9,7 +9,9 @@ use rss_ai_news_domain::SecretString;
 use rss_ai_news_observability::health::{CheckOutcome, HealthCheck};
 use rss_ai_news_observability::redact::redact_url_userinfo;
 use rss_ai_news_storage::StoragePool;
-use sqlx::Row;
+use sqlx::{AssertSqlSafe, Row};
+
+use super::LeaseFilters;
 use time::OffsetDateTime;
 
 const HEALTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -481,19 +483,21 @@ pub mod lease_check {
         }
 
         async fn run(&self) -> CheckOutcome {
-            // W11-P4-C2：`?` → `$1` 跨方言占位符（SQLite 也支持 $N）。
-            let sql = "SELECT COUNT(*) FROM article_ai_results WHERE state = 'running' AND lease_expires_at < $1";
-            let now = OffsetDateTime::now_utc();
+            let lease = LeaseFilters::new(&self.pool, OffsetDateTime::now_utc());
+            let sql = AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM article_ai_results WHERE state = 'running'{}",
+                lease.expired
+            ));
             let result = match &self.pool {
                 StoragePool::Sqlite(p) => {
                     sqlx::query_scalar::<_, i64>(sql)
-                        .bind(now)
+                        .bind(lease.cutoff)
                         .fetch_one(p)
                         .await
                 }
                 StoragePool::Postgres(p) => {
                     sqlx::query_scalar::<_, i64>(sql)
-                        .bind(now)
+                        .bind(lease.cutoff)
                         .fetch_one(p)
                         .await
                 }
@@ -594,6 +598,7 @@ pub mod stuck_reindex_check {
 
         async fn run(&self) -> CheckOutcome {
             let now = OffsetDateTime::now_utc();
+            let lease = LeaseFilters::new(&self.pool, now);
             let pending_cutoff = now
                 - time::Duration::seconds(
                     i64::try_from(self.pending_threshold_secs).unwrap_or(i64::MAX),
@@ -601,25 +606,27 @@ pub mod stuck_reindex_check {
             // $1=now（running 租约过期判定），$2=pending_cutoff（pending 滞留判定）。
             // created_at 由 INSERT_REINDEX_JOB_PENDING_SQL 绑定 OffsetDateTime
             // 写入（RFC3339），与 $2 同格式可比。
-            let sql = r#"
+            let sql = AssertSqlSafe(format!(
+                r#"
                 SELECT
                     (SELECT COUNT(*) FROM reindex_jobs
                      WHERE state = 'running'
-                       AND lease_expires_at IS NOT NULL
-                       AND lease_expires_at < $1) AS expired_running,
+                       {}) AS expired_running,
                     (SELECT COUNT(*) FROM reindex_jobs
                      WHERE state = 'pending'
                        AND created_at < $2) AS stale_pending
-            "#;
+            "#,
+                lease.expired
+            ));
             let result: Result<(i64, i64), sqlx::Error> = match &self.pool {
                 StoragePool::Sqlite(p) => sqlx::query(sql)
-                    .bind(now)
+                    .bind(lease.cutoff)
                     .bind(pending_cutoff)
                     .fetch_one(p)
                     .await
                     .map(|row| (row.get(0), row.get(1))),
                 StoragePool::Postgres(p) => sqlx::query(sql)
-                    .bind(now)
+                    .bind(lease.cutoff)
                     .bind(pending_cutoff)
                     .fetch_one(p)
                     .await

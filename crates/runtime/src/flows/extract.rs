@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+mod scheduler;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
@@ -6,17 +6,15 @@ use rss_ai_news_domain::dto::extract::{ArticleFetchTask, ExtractedArticle, Fallb
 use rss_ai_news_domain::error::ClassifiedError;
 use rss_ai_news_domain::state::{ContentQuality, ExtractorStrategy};
 use rss_ai_news_extractor::{ExtractorError, RawHtmlFetch, decode_html, summary_fallback};
-use rss_ai_news_storage::{
-    ClaimRequest, ClaimedFeedEntry, EntryPersistOutcome, NewArticle, StorageError, build_owner_id,
-    lease_expires_at,
-};
+use rss_ai_news_observability::MetricsRecorder;
+use rss_ai_news_storage::{ClaimedFeedEntry, EntryPersistOutcome, NewArticle, StorageError};
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
-use tokio::task::JoinSet;
 
 use crate::artifact::ArtifactWriter;
 use crate::context::ExtractDeps;
 use crate::events::RunEventEmitter;
+use crate::flows::ingest_metrics;
 use crate::flows::maintenance::emit_maintenance_outcome;
 
 #[derive(Debug, Clone, Default)]
@@ -148,6 +146,18 @@ impl ExtractFlow {
     }
 
     pub async fn run(&self, opts: ExtractOptions) -> ExtractSummary {
+        self.run_with_metrics(opts, None).await
+    }
+
+    /// Run once, optionally reporting process-local progress as work completes.
+    pub async fn run_with_metrics(
+        &self,
+        opts: ExtractOptions,
+        metrics: Option<&dyn MetricsRecorder>,
+    ) -> ExtractSummary {
+        if let Some(recorder) = metrics {
+            ingest_metrics::start_extract(recorder);
+        }
         let emitter = RunEventEmitter {
             run_id: &self.ctx.run.run_id,
             stage: "extract",
@@ -164,16 +174,6 @@ impl ExtractFlow {
             )
             .await;
 
-        let owner = build_owner_id();
-        let mut summary = ExtractSummary::default();
-        // Ids claimed in this run whose outcome is not a confirmed terminal
-        // success (failed, release missed, task panicked). Later claims exclude
-        // them, so this run never retries an entry it already tried, even when
-        // the release did not land (another run reclaimed the expired lease) or
-        // a backfill reset the row. Confirmed successes leave the set: their
-        // rows are terminal and can never be claimed again, so the list stays
-        // proportional to this run's failures rather than to its total work.
-        let mut excluded: HashSet<i64> = HashSet::new();
         // W15 §3.3：claim 过滤与 release 折叠必须用同一预算值，hoist 一处计算。
         let max_attempts = opts
             .max_attempts
@@ -191,100 +191,9 @@ impl ExtractFlow {
             .feed_entry_repo
             .terminalize_exhausted(max_attempts, maintenance_now)
             .await;
-        emit_maintenance_outcome(&emitter, "feed_entries", reclaimed, Some(swept)).await;
+        emit_maintenance_outcome(&emitter, metrics, "feed_entries", reclaimed, Some(swept)).await;
 
-        // F6-3: 0 表示不限，仅由 lease + 宿主超时兜底（config-schema §4.4 line 196）。
-        // 内部用 Option<u32> 表达"无上限"；命中上限时主动 break + 写 INFO。
-        let cap: Option<u32> = if opts.max_batches == 0 {
-            None
-        } else {
-            Some(opts.max_batches)
-        };
-
-        loop {
-            if cap.is_some_and(|c| summary.batches_executed >= c) {
-                summary.max_batches_reached = true;
-                tracing::info!(
-                    stage = "extract",
-                    batch_size = opts.batch_size,
-                    max_batches = opts.max_batches,
-                    batches_executed = summary.batches_executed,
-                    "max_batches_per_run reached; remaining pending entries will be picked up by next run"
-                );
-                break;
-            }
-
-            let now = (self.ctx.clock)();
-            let request = ClaimRequest {
-                owner: owner.clone(),
-                now,
-                lease_expires_at: lease_expires_at(
-                    now,
-                    Duration::seconds(self.ctx.lease.fetch_duration_seconds as i64),
-                ),
-                batch_size: opts.batch_size.max(1),
-                max_attempts,
-            };
-            let claimed = match self
-                .ctx
-                .feed_entry_repo
-                .claim_pending_fetch_in_scope(
-                    &request,
-                    &excluded.iter().copied().collect::<Vec<_>>(),
-                    opts.category_key.as_deref(),
-                )
-                .await
-            {
-                Ok(claimed) => claimed,
-                Err(error) => {
-                    // Stop here; the completion event below still reports what
-                    // earlier batches did.
-                    tracing::error!("failed to claim extract entries: {error}");
-                    summary.claim_error = Some(error.error_kind().to_string());
-                    break;
-                }
-            };
-
-            // 自然耗尽：本批次 claim 到空集，没有未冷却的 pending 行。
-            if claimed.is_empty() {
-                break;
-            }
-
-            summary.claimed += claimed.len() as u32;
-            summary.batches_executed += 1;
-            excluded.extend(claimed.iter().map(|entry| entry.id));
-
-            let concurrency = self.ctx.http.concurrent_fetches.max(1) as usize;
-            let mut join_set = JoinSet::new();
-            let mut pending = claimed.into_iter();
-            loop {
-                // Only materialize task state for the next concurrency window.
-                while join_set.len() < concurrency {
-                    let Some(entry) = pending.next() else { break };
-                    let ctx = Arc::clone(&self.ctx);
-                    let owner = owner.clone();
-                    join_set.spawn(Self::process_entry(ctx, owner, entry, max_attempts));
-                }
-                let Some(result) = join_set.join_next().await else {
-                    break;
-                };
-                match result {
-                    Ok(outcome) => {
-                        if outcome.status.is_terminal_success() {
-                            excluded.remove(&outcome.feed_entry_id);
-                        }
-                        summary.record(outcome);
-                    }
-                    Err(error) => {
-                        tracing::error!("extract entry task panicked or was cancelled: {error}");
-                        summary.tasks_panicked += 1;
-                    }
-                }
-            }
-            // Retryable failures do not stop the loop: their rows are cooling
-            // down and excluded, so the next claim only takes other claimable
-            // work.
-        }
+        let summary = scheduler::run(&self.ctx, &opts, max_attempts, metrics).await;
         if summary.retryable_deferred {
             tracing::info!(
                 stage = "extract",

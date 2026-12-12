@@ -1,3 +1,6 @@
+use super::publish_artifact::{
+    NewRenderArtifact, StoredRenderArtifact, StoredRenderArtifactMetadata,
+};
 use async_trait::async_trait;
 use sqlx::{FromRow, SqlitePool};
 use time::OffsetDateTime;
@@ -30,6 +33,7 @@ pub struct PublishRecord {
     pub local_stored_at: Option<OffsetDateTime>,
     pub remote_published_at: Option<OffsetDateTime>,
     pub local_path: Option<String>,
+    pub local_pending_rename: Option<String>,
     pub remote_target: Option<String>,
     pub commit_sha: Option<String>,
     pub lease_owner: Option<String>,
@@ -409,6 +413,33 @@ pub struct TerminalAdvanceOutcome {
 #[async_trait]
 pub trait PublishRecordRepository: Send + Sync {
     async fn create_if_new(&self, item: &NewPublishRecord) -> Result<Option<i64>, StorageError>;
+    /// Insert the new record and its immutable render inputs in one transaction.
+    /// An existing idempotency key keeps its original inputs, including legacy absence.
+    async fn create_if_new_with_inputs(
+        &self,
+        item: &NewPublishRecord,
+        inputs: &str,
+    ) -> Result<Option<i64>, StorageError>;
+    async fn frozen_inputs(&self, id: i64) -> Result<Option<String>, StorageError>;
+    /// Read only the path and digest, without materializing the report.
+    async fn rendered_artifact_metadata(
+        &self,
+        id: i64,
+    ) -> Result<Option<StoredRenderArtifactMetadata>, StorageError>;
+    /// Read the single stored report and verify its SHA-256 digest.
+    async fn rendered_artifact(
+        &self,
+        id: i64,
+    ) -> Result<Option<StoredRenderArtifact>, StorageError>;
+    /// Atomically seal the first report and advance the claimed frozen record.
+    /// False means the owner, stage, or unrendered artifact precondition no longer holds.
+    async fn commit_rendered_artifact(
+        &self,
+        id: i64,
+        owner: &str,
+        now: OffsetDateTime,
+        artifact: &NewRenderArtifact<'_>,
+    ) -> Result<bool, StorageError>;
     async fn find_by_id(&self, id: i64) -> Result<Option<PublishRecord>, StorageError>;
     async fn find_by_idempotency_key(
         &self,
@@ -577,11 +608,25 @@ pub trait PublishRecordRepository: Send + Sync {
         members: &[WriteAuthorization<'_>],
         now: OffsetDateTime,
     ) -> Result<AuthorizeOutcome, StorageError>;
+    /// Exact recovery also yields to a later same-category report at the
+    /// destination. The decision uses the same locks as a normal write.
+    async fn authorize_remote_write_exact(
+        &self,
+        owner: &str,
+        members: &[WriteAuthorization<'_>],
+        now: OffsetDateTime,
+    ) -> Result<AuthorizeOutcome, StorageError>;
     /// R6: the holder check of [`Self::authorize_remote_write`] for one
     /// member, read-only (`blob_sha` is ignored): the lowest id of another
     /// category's record holding `member`'s destination. Lets a caller skip
     /// work for a held record; only the authorisation is authoritative.
     async fn find_remote_destination_holder(
+        &self,
+        member: &WriteAuthorization<'_>,
+    ) -> Result<Option<i64>, StorageError>;
+    /// The destination precheck for an exact recovery also considers a later
+    /// same-category publication. Only the transactional send guard authorizes writes.
+    async fn find_remote_destination_holder_exact(
         &self,
         member: &WriteAuthorization<'_>,
     ) -> Result<Option<i64>, StorageError>;
@@ -656,6 +701,20 @@ pub trait PublishRecordRepository: Send + Sync {
         &self,
         commit: &LocalStoreCommit<'_>,
     ) -> Result<LocalStoreOutcome, StorageError>;
+    /// An exact recovery also refuses to replace a later record's report
+    /// for the same category and path, under the local destination lock.
+    async fn commit_local_store_exact(
+        &self,
+        commit: &LocalStoreCommit<'_>,
+    ) -> Result<LocalStoreOutcome, StorageError>;
+    /// Serialize the final install with stores at the same path. A current
+    /// guard holds the transaction while the caller installs the local file.
+    async fn lock_local_install(
+        &self,
+        id: i64,
+        temp: &str,
+        path: &str,
+    ) -> Result<super::LocalInstallDecision, StorageError>;
     /// R8 D2: the local stores committed at or before `committed_before`
     /// whose temp file is still to be renamed, oldest first, at most
     /// `limit`.
@@ -693,6 +752,19 @@ pub trait PublishRecordRepository: Send + Sync {
         category_key: Option<&str>,
         now: OffsetDateTime,
     ) -> Result<Vec<FailedUnknownRecord>, StorageError>;
+    /// Read a single unsettled write with the same eligibility and row
+    /// version that the audit listing would report.
+    async fn find_failed_unknown(
+        &self,
+        id: i64,
+        now: OffsetDateTime,
+    ) -> Result<Option<FailedUnknownRecord>, StorageError> {
+        Ok(self
+            .list_failed_unknown(None, now)
+            .await?
+            .into_iter()
+            .find(|record| record.id == id))
+    }
     /// R7 L3 / review #5 / R8: an operator confirmed an unsettled write's
     /// report at `confirmation.destination`. One transaction checks that no
     /// other record holds that destination (the authorisation's holder

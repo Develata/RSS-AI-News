@@ -149,6 +149,46 @@ async fn reindex_link_hash_dry_run_matches_collision_chain_and_final_invariant()
 }
 
 #[tokio::test]
+async fn link_hash_dry_run_preserves_invalid_and_unchanged_owners_across_pages() {
+    let (_dir, pool) = common::make_test_pool().await;
+    let source = common::insert_source(
+        &pool,
+        common::insert_config_rule(&pool).await,
+        "dry-owners",
+        "https://example.test/feed",
+    )
+    .await;
+    let first_url = "https://example.test/first";
+    let second_url = "https://example.test/second";
+    let first_hash = sha256_hex(first_url.as_bytes());
+    let second_hash = sha256_hex(second_url.as_bytes());
+    for (uid, link, old_hash) in [
+        ("invalid-owner", "broken", first_hash.as_str()),
+        ("first-move", first_url, "old-1"),
+        ("unchanged-owner", second_url, second_hash.as_str()),
+        ("second-move", second_url, "old-2"),
+    ] {
+        let id = common::seed_pending_fetch_entry(&pool, source, uid, old_hash, None).await;
+        sqlx::query("UPDATE feed_entries SET normalized_link = ? WHERE id = ?")
+            .bind(link)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let opts = reindex_opts(ReindexTarget::LinkHash, 1);
+    let dry = reindex(&pool).dry_run(opts.clone()).await.unwrap();
+    let actual = reindex(&pool).run(opts).await.unwrap();
+    for result in [dry, actual] {
+        assert_eq!(result.scanned, 4);
+        assert_eq!(result.errors, 1);
+        assert_eq!(result.unchanged, 1);
+        assert_eq!(result.updated, 0);
+        assert_eq!(result.conflict_skipped, 2);
+    }
+}
+
+#[tokio::test]
 async fn reindex_content_hash_updates_when_body_text_diff() {
     let (_dir, pool) = common::make_test_pool().await;
     common::seed_persisted_article(&pool, "old-hash", "T", "new body").await;

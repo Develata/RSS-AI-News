@@ -265,6 +265,10 @@ async fn extract_is_skipped_with_an_error_when_no_wave_fits_the_lease() {
 
     assert_eq!(summary.entries_inserted, 2, "ingest still ran");
     assert_eq!(
+        serde_json::to_value(&summary).unwrap()["extract_work"],
+        json!({"status":"lease_too_short"})
+    );
+    assert_eq!(
         summary.articles_persisted + summary.articles_fallback + summary.fetch_failed,
         0,
         "nothing was claimed"

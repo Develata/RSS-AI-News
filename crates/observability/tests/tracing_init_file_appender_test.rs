@@ -10,6 +10,20 @@ use rss_ai_news_observability::tracing_init::{InitOptions, init};
 ///   3. drop guard 后所有缓冲日志已落盘（worker flush）
 #[test]
 fn file_mode_first_init_writes_log_to_rolling_daily_file() {
+    // The production filter honors RUST_LOG before the configured level. Keep
+    // this info-level fixture independent of the invoking shell.
+    if std::env::var_os("RUST_LOG").is_some() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "file_mode_first_init_writes_log_to_rolling_daily_file",
+            ])
+            .env_remove("RUST_LOG")
+            .output()
+            .expect("start isolated log writer");
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
     let dir = tempfile::tempdir().expect("temp dir should be created");
     let log_path = dir.path().join("rss-ai-news.log");
     let guard = init(InitOptions {
@@ -36,14 +50,15 @@ fn file_mode_first_init_writes_log_to_rolling_daily_file() {
     let mut matched = false;
     let mut last_seen: Option<(std::path::PathBuf, String)> = None;
     while Instant::now() < deadline {
-        if let Ok(entries) = std::fs::read_dir(dir.path()) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with("rss-ai-news.log.") {
-                    let path = entry.path();
-                    let body = std::fs::read_to_string(&path).unwrap_or_default();
-                    matched = body.contains("rss-ai-news-test-marker-line");
-                    last_seen = Some((path, body));
+        for entry in std::fs::read_dir(dir.path()).expect("read log directory") {
+            let entry = entry.expect("read log directory entry");
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("rss-ai-news.log.") {
+                let path = entry.path();
+                let body = std::fs::read_to_string(&path).expect("read rolling log");
+                matched = body.contains("rss-ai-news-test-marker-line");
+                last_seen = Some((path, body));
+                if matched {
                     break;
                 }
             }

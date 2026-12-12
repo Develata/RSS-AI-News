@@ -1,3 +1,5 @@
+mod resume;
+
 use std::io::{self, Write};
 
 use rss_ai_news_config::{self as config, CategoryConfig};
@@ -161,6 +163,7 @@ impl CommandSummary for PublishCommandSummary {
         } else {
             writeln!(writer, "Publish failed:")?;
         }
+        writeln!(writer, "  Publish record: {}", self.publish_record_id)?;
         writeln!(writer, "  Category: {}", self.category)?;
         writeln!(writer, "  Date:     {}", self.date)?;
         if let Some(id) = self.from_record {
@@ -184,11 +187,30 @@ impl CommandSummary for PublishCommandSummary {
 }
 
 pub async fn run(cli: &Cli, args: &PublishOneArgs) -> Result<PublishCommandSummary, CliError> {
-    from_record_conflict(cli, args)?;
-    let PublishOneArgs {
-        shared: args,
-        from_record,
-    } = args;
+    run_with_metrics(cli, args, None).await
+}
+
+pub(super) async fn run_with_metrics(
+    cli: &Cli,
+    args: &PublishOneArgs,
+    metrics: Option<rss_ai_news_observability::SharedMetrics>,
+) -> Result<PublishCommandSummary, CliError> {
+    let summary = run_one(cli, args, metrics.clone()).await?;
+    record_category_result(metrics.as_deref(), &summary.category, &summary.stages);
+    Ok(summary)
+}
+
+async fn run_one(
+    cli: &Cli,
+    args: &PublishOneArgs,
+    metrics: Option<rss_ai_news_observability::SharedMetrics>,
+) -> Result<PublishCommandSummary, CliError> {
+    record_flag_conflict(cli, args)?;
+    if let Some(id) = args.resume_record {
+        return resume::run(cli, id, metrics).await;
+    }
+    let from_record = &args.from_record;
+    let args = &args.shared;
     let loaded = config::load_skip_env_checks(&cli.config_dir, None, cli.to_cli_overrides())?;
     config::validate::run_command_checks(
         &loaded,
@@ -225,7 +247,7 @@ pub async fn run(cli: &Cli, args: &PublishOneArgs) -> Result<PublishCommandSumma
         Target::Record(id) => record_target(&ctx, &categories, id).await?,
     };
     let rule_version_repo = rss_ai_news_storage::RuleVersionRepo::new_with_storage(pool.clone());
-    let flow = PublishFlow::new(ctx.clone());
+    let flow = PublishFlow::new(ctx.clone()).with_metrics(metrics);
     // R9 Q6: before anything can end the run early (a record of this date
     // already terminal runs no stage), so a same-day rerun still completes
     // the pending local renames.
@@ -249,21 +271,26 @@ pub async fn run(cli: &Cli, args: &PublishOneArgs) -> Result<PublishCommandSumma
         }),
     )
     .await?;
+    let (freeze, render) =
+        publication_options(&loaded, category, &date, OffsetDateTime::now_utc())?;
     let init = flow
-        .init(PublishInitOptions {
-            category_key: category.category.key.clone(),
-            report_date: date.clone(),
-            target_timezone: loaded.app.publish.target_timezone.clone(),
-            render_version,
-            selection_policy_version,
-            // The target's own identity (`owner/repo:branch`) is what the
-            // remote stage compares against before sending (target drift guard).
-            remote_target: ctx
-                .publish_target_remote
-                .as_ref()
-                .filter(|_| mode == "remote")
-                .and_then(|target| target.target_identity()),
-        })
+        .init_with_render_options(
+            PublishInitOptions {
+                category_key: category.category.key.clone(),
+                report_date: date.clone(),
+                target_timezone: loaded.app.publish.target_timezone.clone(),
+                render_version,
+                selection_policy_version,
+                // The target's own identity (`owner/repo:branch`) is what the
+                // remote stage compares against before sending (target drift guard).
+                remote_target: ctx
+                    .publish_target_remote
+                    .as_ref()
+                    .filter(|_| mode == "remote")
+                    .and_then(|target| target.target_identity()),
+            },
+            &render,
+        )
         .await?;
 
     let mut stages = Vec::new();
@@ -288,38 +315,12 @@ pub async fn run(cli: &Cli, args: &PublishOneArgs) -> Result<PublishCommandSumma
         return Err(CliError::PublishConflict { state });
     }
 
-    let display_name = category.category.display_name.clone();
-    let title = format!("{display_name} {date}");
-    let effective = loaded
-        .effective_for_category(&category.category.key)
-        .ok_or_else(|| {
-            CliError::Runtime(RuntimeError::Config(format!(
-                "category {} not found in loaded config",
-                category.category.key
-            )))
-        })?;
-    let path_template = Some(effective.path_template.clone());
-    let generated_at = OffsetDateTime::now_utc();
     let local = run_local_stages(
         &flow,
         publish_record_id,
         &state,
-        PublishFreezeOptions {
-            category_key: category.category.key.clone(),
-            max_items: effective.max_items_per_report,
-            min_importance_score: effective.min_importance_score,
-            include_unscored: effective.include_unscored,
-            ai_enabled: effective.ai_enabled,
-            candidate_window_hours: loaded.app.publish.candidate_window_hours,
-            excerpt_max_chars: 240,
-            path_template: path_template.clone(),
-        },
-        PublishRenderOptions {
-            category_display_name: display_name.clone(),
-            report_title: title.clone(),
-            generated_at,
-            path_template: path_template.clone(),
-        },
+        freeze,
+        render.clone(),
         &mut stages,
     )
     .await;
@@ -339,10 +340,10 @@ pub async fn run(cli: &Cli, args: &PublishOneArgs) -> Result<PublishCommandSumma
             .publish_remote_record(
                 publish_record_id,
                 PublishRemoteOptions {
-                    category_display_name: display_name,
-                    report_title: title,
-                    generated_at,
-                    path_template,
+                    category_display_name: render.category_display_name,
+                    report_title: render.report_title,
+                    generated_at: render.generated_at,
+                    path_template: render.path_template,
                 },
             )
             .await;
@@ -379,7 +380,21 @@ pub async fn run(cli: &Cli, args: &PublishOneArgs) -> Result<PublishCommandSumma
 /// (R22-2: the log file's directory included); `run` calls it again for
 /// callers that skip `check_invocation`. clap refuses `--date` as well, but
 /// cannot see the top-level `--category`.
-pub(crate) fn from_record_conflict(cli: &Cli, args: &PublishOneArgs) -> Result<(), CliError> {
+pub(crate) fn record_flag_conflict(cli: &Cli, args: &PublishOneArgs) -> Result<(), CliError> {
+    if args.resume_record.is_some() {
+        for (supplied, flag) in [
+            (cli.category.is_some(), "--category"),
+            (cli.timezone.is_some(), "--timezone"),
+            (args.from_record.is_some(), "--from-record"),
+            (args.shared.date.is_some(), "--date"),
+            (args.shared.force, "--force"),
+            (args.shared.local_only, "--local-only"),
+        ] {
+            if supplied {
+                return Err(CliError::PublishResumeConflict { flag });
+            }
+        }
+    }
     if args.from_record.is_none() {
         return Ok(());
     }
@@ -432,6 +447,38 @@ async fn record_target<'a>(
         })?;
     let _ = parse_date_start(Some(&record.report_date))?;
     Ok((category, record.report_date))
+}
+
+pub(super) fn publication_options(
+    loaded: &config::LoadedConfig,
+    category: &CategoryConfig,
+    date: &str,
+    generated_at: OffsetDateTime,
+) -> Result<(PublishFreezeOptions, PublishRenderOptions), CliError> {
+    let key = &category.category.key;
+    let effective = loaded.effective_for_category(key).ok_or_else(|| {
+        RuntimeError::Config(format!("category {key} not found in loaded config"))
+    })?;
+    let path_template = Some(effective.path_template);
+    let display_name = &category.category.display_name;
+    Ok((
+        PublishFreezeOptions {
+            category_key: key.clone(),
+            max_items: effective.max_items_per_report,
+            min_importance_score: effective.min_importance_score,
+            include_unscored: effective.include_unscored,
+            ai_enabled: effective.ai_enabled,
+            candidate_window_hours: loaded.app.publish.candidate_window_hours,
+            excerpt_max_chars: 240,
+            path_template: path_template.clone(),
+        },
+        PublishRenderOptions {
+            category_display_name: display_name.clone(),
+            report_title: format!("{display_name} {date}"),
+            generated_at,
+            path_template,
+        },
+    ))
 }
 
 /// Result of the local publish stages (freeze → render → store_local) for one
@@ -539,6 +586,27 @@ fn summary(
         forced,
         from_record: None,
     }
+}
+
+/// Count each category receipt once, after its local or batched remote stages finish.
+pub(super) fn record_category_result(
+    metrics: Option<&dyn rss_ai_news_observability::MetricsRecorder>,
+    category: &str,
+    stages: &[PublishStageOutcome],
+) {
+    let Some(metrics) = metrics else { return };
+    let status = if stages.iter().any(|s| s.verdict == StageVerdict::Failed) {
+        "failed"
+    } else if stages.iter().any(|s| s.verdict == StageVerdict::Skipped) {
+        "skipped"
+    } else {
+        "ok"
+    };
+    metrics.counter_inc(
+        "rss_publish_total",
+        &[("category", category), ("status", status)],
+        1,
+    );
 }
 
 pub(crate) fn stage(stage: &str, status: &str, verdict: StageVerdict) -> PublishStageOutcome {

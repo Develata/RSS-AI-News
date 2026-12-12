@@ -28,12 +28,21 @@ pub use dto::*;
 pub use rss_ai_news_domain::state::ReindexTarget;
 
 pub struct ReindexFlow {
+    metrics: Option<rss_ai_news_observability::SharedMetrics>,
     ctx: Arc<ReindexDeps>,
 }
 
 impl ReindexFlow {
+    pub fn with_metrics(
+        mut self,
+        metrics: Option<rss_ai_news_observability::SharedMetrics>,
+    ) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
     pub fn new(ctx: Arc<ReindexDeps>) -> Self {
-        Self { ctx }
+        Self { ctx, metrics: None }
     }
 
     pub async fn run(&self, opts: ReindexOptions) -> Result<ReindexSummary, RuntimeError> {
@@ -61,7 +70,14 @@ impl ReindexFlow {
             .reindex_job_repo
             .reclaim_expired_leases(maintenance_now)
             .await;
-        emit_maintenance_outcome(&emitter, "reindex_jobs", reclaimed, None).await;
+        emit_maintenance_outcome(
+            &emitter,
+            self.metrics.as_deref(),
+            "reindex_jobs",
+            reclaimed,
+            None,
+        )
+        .await;
 
         // 05-storage §8.1 续跑：先在单事务内领取同 target、同规则（kind +
         // sha256）且无存活 lease 的活动 job，从其 checkpoint 继续；没有活动 job

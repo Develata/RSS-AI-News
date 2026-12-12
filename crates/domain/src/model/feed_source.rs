@@ -14,6 +14,8 @@ pub struct FeedSource {
     pub priority: i64,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    /// Latest source publication second omitted from this HTTP representation by the discovery window.
+    pub newest_omitted_unix_s: Option<i64>,
     pub last_fetched_at: Option<OffsetDateTime>,
     pub last_success_at: Option<OffsetDateTime>,
     pub consecutive_failures: i64,

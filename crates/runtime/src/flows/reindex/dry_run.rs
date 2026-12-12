@@ -1,12 +1,12 @@
 //! `reindex --dry-run`：仅扫描 + 内存等价计算，不调任何写 API。
 //! 判别逻辑与 [`super::execute`] 的真实 run 完全一致，保证数字可信。
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::HashSet;
 
 use rss_ai_news_config::CategoryConfig;
 use rss_ai_news_domain::link_normalizer::normalize_link;
 use rss_ai_news_domain::state::FeedSourceStatus;
-use rss_ai_news_storage::{ArticleRepository, FeedEntryRepository, LinkHashReindexCandidate};
+use rss_ai_news_storage::{ArticleRepository, FeedEntryRepository};
 
 use crate::error::RuntimeError;
 
@@ -42,8 +42,12 @@ impl ReindexFlow {
         let mut summary = ReindexSummary::default();
         match opts.target {
             ReindexTarget::LinkHash => {
-                self.dry_run_link_hash(opts.batch_size, &mut summary)
-                    .await?
+                summary = scan_link_hashes(
+                    self.ctx.feed_entry_repo.as_ref(),
+                    opts.batch_size,
+                    MAX_HASH_DRY_RUN_ROWS,
+                )
+                .await?
             }
             ReindexTarget::ContentHash => {
                 self.dry_run_content_hash(opts.batch_size, &mut summary)
@@ -69,60 +73,6 @@ impl ReindexFlow {
             "reindex dry-run completed",
         );
         Ok(summary)
-    }
-
-    async fn dry_run_link_hash(
-        &self,
-        batch_size: u32,
-        summary: &mut ReindexSummary,
-    ) -> Result<(), RuntimeError> {
-        let rows = load_link_hash_rows(
-            self.ctx.feed_entry_repo.as_ref(),
-            batch_size,
-            MAX_HASH_DRY_RUN_ROWS,
-        )
-        .await?;
-
-        // Real run 的每次 move 都在 storage transaction 内对 old/new 两组按
-        // 最小 id 重选 canonical。Dry-run 先建立全表 group membership，再按
-        // 相同 id 顺序模拟 move，故 collision chain 与真实 outcome 等价。
-        let mut groups: HashMap<String, BTreeSet<i64>> = HashMap::new();
-        for row in &rows {
-            groups
-                .entry(row.link_hash.clone())
-                .or_default()
-                .insert(row.id);
-        }
-
-        for row in rows {
-            summary.scanned += 1;
-            let normalized = match normalize_link(&row.normalized_link) {
-                Ok(normalized) => normalized,
-                Err(_) => {
-                    summary.errors += 1;
-                    continue;
-                }
-            };
-            if normalized.link_hash == row.link_hash {
-                summary.unchanged += 1;
-                continue;
-            }
-
-            if let Some(old_group) = groups.get_mut(&row.link_hash) {
-                old_group.remove(&row.id);
-                if old_group.is_empty() {
-                    groups.remove(&row.link_hash);
-                }
-            }
-            let new_group = groups.entry(normalized.link_hash).or_default();
-            new_group.insert(row.id);
-            if new_group.first().copied() == Some(row.id) {
-                summary.updated += 1;
-            } else {
-                summary.conflict_skipped += 1;
-            }
-        }
-        Ok(())
     }
 
     async fn dry_run_content_hash(
@@ -204,30 +154,54 @@ impl ReindexFlow {
     }
 }
 
-// Collision-chain simulation needs every existing hash group. Refuse oversized
-// snapshots explicitly instead of silently producing incomplete counts.
+// Bound hash ownership memory and return an error in place of a partial report.
 const MAX_HASH_DRY_RUN_ROWS: usize = 100_000;
 const MAX_DRY_RUN_BATCH_ROWS: u32 = 1024;
 
-async fn load_link_hash_rows(
+async fn scan_link_hashes(
     repo: &dyn FeedEntryRepository,
     batch_size: u32,
     row_limit: usize,
-) -> Result<Vec<LinkHashReindexCandidate>, RuntimeError> {
+) -> Result<ReindexSummary, RuntimeError> {
+    let batch_size = batch_size.clamp(1, MAX_DRY_RUN_BATCH_ROWS);
     let mut after_id = 0;
-    let mut rows = Vec::new();
+    let mut summary = ReindexSummary::default();
+    let mut seen_hashes = HashSet::new();
     loop {
-        let batch = repo
-            .list_for_link_hash_reindex(after_id, batch_size.clamp(1, MAX_DRY_RUN_BATCH_ROWS))
+        let rows = repo
+            .list_for_link_hash_reindex(after_id, batch_size)
             .await?;
-        if batch.is_empty() {
-            return Ok(rows);
+        if rows.is_empty() {
+            return Ok(summary);
         }
-        if rows.len().saturating_add(batch.len()) > row_limit {
+        if summary.scanned as usize + rows.len() > row_limit {
             return Err(snapshot_limit_error("link_hash", row_limit));
         }
-        after_id = batch.last().expect("non-empty batch").id;
-        rows.extend(batch);
+        // Storage visits ids in ascending order. A move is shadowed iff a
+        // smaller id already has its destination hash. Unvisited ids cannot
+        // win that election, even when they currently occupy the destination.
+        for row in rows {
+            after_id = row.id;
+            summary.scanned += 1;
+            match normalize_link(&row.normalized_link) {
+                Err(_) => {
+                    // The real run leaves this row in its original group.
+                    seen_hashes.insert(row.link_hash);
+                    summary.errors += 1;
+                }
+                Ok(link) if link.link_hash == row.link_hash => {
+                    seen_hashes.insert(row.link_hash);
+                    summary.unchanged += 1;
+                }
+                Ok(link) => {
+                    if seen_hashes.insert(link.link_hash) {
+                        summary.updated += 1;
+                    } else {
+                        summary.conflict_skipped += 1;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -292,9 +266,9 @@ mod tests {
         .unwrap();
         let repo = FeedEntryRepo::new(pool.clone());
         for batch_size in [1, u32::MAX] {
-            let rows = load_link_hash_rows(&repo, batch_size, 3).await.unwrap();
-            assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), [1, 2, 3]);
-            let error = load_link_hash_rows(&repo, batch_size, 2).await.unwrap_err();
+            let summary = scan_link_hashes(&repo, batch_size, 3).await.unwrap();
+            assert_eq!((summary.scanned, summary.updated), (3, 3));
+            let error = scan_link_hashes(&repo, batch_size, 2).await.unwrap_err();
             assert!(error.to_string().contains("safety limit of 2 rows"));
             assert!(error.to_string().contains("no partial report"));
         }

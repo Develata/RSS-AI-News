@@ -2,7 +2,7 @@ mod common;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use rss_ai_news_config::{RetentionPolicy, SourceSecrets};
@@ -55,6 +55,112 @@ impl FeedFetcher for MockFeedFetcher {
             tokio::time::sleep(response.delay).await;
         }
         response.result
+    }
+}
+
+#[tokio::test]
+async fn repeated_http_200_amortizes_pool_checkouts_through_the_ingest_flow() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (dir, seed) = make_test_pool().await;
+    let config_id = insert_config_rule(&seed).await;
+    let source_id = insert_source(&seed, config_id, "s1", "https://example.com/s1.xml").await;
+    let checkouts = Arc::new(AtomicUsize::new(0));
+    let counter = checkouts.clone();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .before_acquire(move |_, _| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Ok(true) })
+        })
+        .connect_with(SqliteConnectOptions::new().filename(dir.join("test.sqlite")))
+        .await
+        .unwrap();
+    let mut samples = [0; 3];
+    // Seed once, then compare two already-known 200 responses. Source updates,
+    // run events and both duplicate audits use the same single connection.
+    for (round, count) in [1, 1, 193].into_iter().enumerate() {
+        let items =
+            "<item><guid>known</guid><title>N</title><link>https://example.com/n</link></item>"
+                .repeat(count);
+        let xml = format!(
+            "<rss version='2.0'><channel><title>F</title><link>https://example.com</link><description>F</description>{items}</channel></rss>"
+        );
+        let before = checkouts.load(Ordering::Relaxed);
+        let result = flow(
+            pool.clone(),
+            RetentionPolicy::OnFailure,
+            1,
+            category_with_sources(&["s1"]),
+            responses([(source_id, ok_payload(source_id, xml.as_bytes()))]),
+        )
+        .run(IngestOptions::default())
+        .await;
+        assert_eq!(result.sources_succeeded, 1, "{result:?}");
+        assert_eq!(result.entries_inserted, u32::from(round == 0));
+        assert_eq!(
+            result.entries_uid_dup as usize,
+            count - usize::from(round == 0)
+        );
+        samples[round] = checkouts.load(Ordering::Relaxed) - before;
+    }
+    let [_, small, large] = samples;
+    println!("Full ingest pool checkouts: 1 repeat = {small}, 193 repeats = {large}");
+    assert!(
+        large > small && large <= small + 8,
+        "1 repeat used {small} checkouts; 193 repeats used {large}"
+    );
+}
+
+#[tokio::test]
+async fn feed_metrics_register_only_selected_categories_and_accumulate_confirmed_inserts() {
+    let (_dir, pool) = make_test_pool().await;
+    let config_id = insert_config_rule(&pool).await;
+    let source_id = insert_source(&pool, config_id, "s1", "https://example.com/s1.xml").await;
+    let make_flow = || {
+        flow(
+            pool.clone(),
+            RetentionPolicy::Always,
+            1,
+            category_with_sources(&["s1"]),
+            responses([(source_id, ok_payload(source_id, RSS_BODY))]),
+        )
+    };
+    let metrics = rss_ai_news_observability::PrometheusMetrics::new();
+    let excluded = IngestOptions {
+        category_keys: vec!["other".into()],
+        ..Default::default()
+    };
+    make_flow().run_with_metrics(excluded, Some(&metrics)).await;
+    assert!(metrics.render().is_empty());
+
+    let idle = IngestOptions {
+        max_sources: Some(0),
+        ..Default::default()
+    };
+    make_flow().run_with_metrics(idle, Some(&metrics)).await;
+    assert!(
+        metrics
+            .render()
+            .lines()
+            .any(|line| line == r#"rss_entry_inserted_total{category="ai"} 0"#)
+    );
+
+    for expected_inserts in [3, 0] {
+        let summary = make_flow()
+            .run_with_metrics(IngestOptions::default(), Some(&metrics))
+            .await;
+        assert_eq!(summary.entries_inserted, expected_inserts);
+    }
+    let exported = metrics.render();
+    for sample in [
+        r#"rss_feed_fetch_total{category="ai",status="succeeded"} 2"#,
+        r#"rss_entry_discovered_total{category="ai"} 6"#,
+        r#"rss_entry_inserted_total{category="ai"} 3"#,
+        r#"rss_entry_dedup_total{category="ai",layer="uid"} 3"#,
+    ] {
+        assert!(exported.lines().any(|line| line == sample), "{exported}");
     }
 }
 
@@ -354,7 +460,21 @@ async fn source_state_write_failure_after_200_is_a_storage_failure() {
         responses([(source_id, ok_payload(source_id, RSS_BODY))]),
     );
 
-    let summary = flow.run(IngestOptions::default()).await;
+    let metrics = rss_ai_news_observability::InMemoryMetrics::default();
+    let summary = flow
+        .run_with_metrics(IngestOptions::default(), Some(&metrics))
+        .await;
+    assert_eq!(
+        metrics.counter_total(
+            "rss_feed_fetch_total",
+            &[("category", "ai"), ("status", "failed")]
+        ),
+        1
+    );
+    assert_eq!(
+        metrics.counter_total("rss_entry_inserted_total", &[("category", "ai")]),
+        3
+    );
 
     // Entries were stored, but the source state was not: not a success.
     assert!(summary.entries_inserted > 0);
@@ -724,21 +844,53 @@ async fn multi_source_concurrent_within_limit() {
             },
         ));
     }
-    let flow = flow(
+    // Five serialized 100ms sleeps can also fit into 800ms, and a slow
+    // filesystem used to fail even with two in flight. Observe fetches directly.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Paired {
+        inner: MockFeedFetcher,
+        first_pair: tokio::sync::Barrier,
+        started: AtomicUsize,
+        active: AtomicUsize,
+        peak: AtomicUsize,
+    }
+    #[async_trait]
+    impl FeedFetcher for Paired {
+        async fn fetch_raw(&self, req: &FeedFetchRequest) -> Result<RawFeedFetch, FeedError> {
+            let current = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(current, Ordering::SeqCst);
+            if self.started.fetch_add(1, Ordering::SeqCst) < 2 {
+                self.first_pair.wait().await;
+            }
+            let result = self.inner.fetch_raw(req).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            result
+        }
+    }
+    let fetcher = Arc::new(Paired {
+        inner: MockFeedFetcher {
+            responses: Mutex::new(responses(response_items)),
+            validators_sent: Mutex::default(),
+        },
+        first_pair: tokio::sync::Barrier::new(2),
+        started: AtomicUsize::new(0),
+        active: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+    });
+    let ctx = Arc::new(ingest_deps(
         pool,
-        RetentionPolicy::Always,
-        2,
-        category_with_sources(&keys),
-        responses(response_items),
-    );
-
-    let started = Instant::now();
-    let summary = flow.run(IngestOptions::default()).await;
-    let elapsed = started.elapsed();
-
+        Arc::new(app_config(RetentionPolicy::Always, 2)),
+        fetcher.clone(),
+    ));
+    let flow = IngestFlow::new(ctx, vec![category_with_sources(&keys)]);
+    let summary = tokio::time::timeout(Duration::from_secs(60), flow.run(IngestOptions::default()))
+        .await
+        .expect("the first two requests must be able to overlap");
     assert_eq!(summary.sources_succeeded, 5);
     assert_eq!(summary.entries_inserted, 5);
-    assert!(elapsed < Duration::from_millis(800), "elapsed: {elapsed:?}");
+    assert_eq!(fetcher.started.load(Ordering::SeqCst), 5);
+    assert_eq!(fetcher.peak.load(Ordering::SeqCst), 2);
+    assert_eq!(fetcher.active.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

@@ -36,6 +36,8 @@ pub enum RuntimeError {
         id: i64,
         expected_owner: String,
     },
+    #[error("cannot resume publish record {id}: {reason}")]
+    PublishResumeRefused { id: i64, reason: String },
     #[error("cancelled")]
     Cancelled,
 }
@@ -52,6 +54,7 @@ impl ClassifiedError for RuntimeError {
             Self::LinkNormalize(_)
             | Self::Config(_)
             | Self::LeaseConflict { .. }
+            | Self::PublishResumeRefused { .. }
             | Self::Cancelled => false,
         }
     }
@@ -67,6 +70,7 @@ impl ClassifiedError for RuntimeError {
             Self::LinkNormalize(_) => "link_normalize",
             Self::Config(_) => "runtime_config",
             Self::LeaseConflict { .. } => "lease_conflict",
+            Self::PublishResumeRefused { .. } => "publish_resume_refused",
             Self::Cancelled => "cancelled",
         }
     }

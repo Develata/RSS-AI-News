@@ -65,7 +65,7 @@ pub(super) async fn claim_publish_pg(
 pub(super) const SELECT_PUBLISH_RECORD_BY_ID: &str = r#"
 SELECT id, idempotency_key, category_key, report_date, target_timezone,
        render_version, selection_policy_version, state, snapshot_frozen_at,
-       rendered_at, local_stored_at, remote_published_at, local_path,
+       rendered_at, local_stored_at, remote_published_at, local_path, local_pending_rename,
        remote_target, commit_sha, lease_owner, lease_expires_at, attempt_count,
        last_error, last_error_kind, created_at, updated_at
 FROM publish_records
@@ -75,7 +75,7 @@ WHERE id = $1
 pub(super) const SELECT_PUBLISH_RECORD_BY_IDEMPOTENCY_KEY: &str = r#"
 SELECT id, idempotency_key, category_key, report_date, target_timezone,
        render_version, selection_policy_version, state, snapshot_frozen_at,
-       rendered_at, local_stored_at, remote_published_at, local_path,
+       rendered_at, local_stored_at, remote_published_at, local_path, local_pending_rename,
        remote_target, commit_sha, lease_owner, lease_expires_at, attempt_count,
        last_error, last_error_kind, created_at, updated_at
 FROM publish_records
@@ -230,7 +230,19 @@ pub(super) async fn claim_pending_in_category_pg(
 }
 
 pub(super) const ADVANCE_SNAPSHOT_SQL: &str = "UPDATE publish_records SET state = $1, snapshot_frozen_at = $2, local_path = COALESCE($3, local_path), remote_target = COALESCE($4, remote_target), commit_sha = COALESCE($5, commit_sha), lease_owner = NULL, lease_expires_at = NULL, stage_attempt_count = 0, next_attempt_at = NULL, unverified_write_path = NULL, unverified_write_blob_shas = NULL, unverified_write_authorized_at = NULL, last_error = NULL, last_error_kind = NULL, updated_at = $6 WHERE id = $7 AND lease_owner = $8 AND state = $9";
-pub(super) const ADVANCE_RENDERED_SQL: &str = "UPDATE publish_records SET state = $1, rendered_at = $2, local_path = COALESCE($3, local_path), remote_target = COALESCE($4, remote_target), commit_sha = COALESCE($5, commit_sha), lease_owner = NULL, lease_expires_at = NULL, stage_attempt_count = 0, next_attempt_at = NULL, unverified_write_path = NULL, unverified_write_blob_shas = NULL, unverified_write_authorized_at = NULL, last_error = NULL, last_error_kind = NULL, updated_at = $6 WHERE id = $7 AND lease_owner = $8 AND state = $9";
+macro_rules! advance_rendered_sql {
+    () => {
+        "UPDATE publish_records SET state = $1, rendered_at = $2, local_path = COALESCE($3, local_path), remote_target = COALESCE($4, remote_target), commit_sha = COALESCE($5, commit_sha), lease_owner = NULL, lease_expires_at = NULL, stage_attempt_count = 0, next_attempt_at = NULL, unverified_write_path = NULL, unverified_write_blob_shas = NULL, unverified_write_authorized_at = NULL, last_error = NULL, last_error_kind = NULL, updated_at = $6 WHERE id = $7 AND lease_owner = $8 AND state = $9"
+    };
+}
+pub(super) const ADVANCE_RENDERED_SQL: &str = advance_rendered_sql!();
+/// Legacy callers can advance a record without sealed bytes only when it
+/// predates the frozen-input contract.
+pub(super) const LEGACY_ADVANCE_RENDERED_SQL: &str = concat!(
+    advance_rendered_sql!(),
+    " AND NOT EXISTS (SELECT 1 FROM publish_render_artifacts WHERE publish_record_id = $7)"
+);
+
 pub(super) const ADVANCE_LOCAL_SQL: &str = "UPDATE publish_records SET state = $1, local_stored_at = $2, local_path = COALESCE($3, local_path), remote_target = COALESCE($4, remote_target), commit_sha = COALESCE($5, commit_sha), lease_owner = NULL, lease_expires_at = NULL, stage_attempt_count = 0, next_attempt_at = NULL, unverified_write_path = NULL, unverified_write_blob_shas = NULL, unverified_write_authorized_at = NULL, last_error = NULL, last_error_kind = NULL, updated_at = $6 WHERE id = $7 AND lease_owner = $8 AND state = $9";
 pub(super) const ADVANCE_REMOTE_SQL: &str = "UPDATE publish_records SET state = $1, remote_published_at = $2, local_path = COALESCE($3, local_path), remote_target = COALESCE($4, remote_target), commit_sha = COALESCE($5, commit_sha), lease_owner = NULL, lease_expires_at = NULL, stage_attempt_count = 0, next_attempt_at = NULL, unverified_write_path = NULL, unverified_write_blob_shas = NULL, unverified_write_authorized_at = NULL, last_error = NULL, last_error_kind = NULL, updated_at = $6 WHERE id = $7 AND lease_owner = $8 AND state = $9";
 // ── R6: the candidate set and the final-kind rule ──────────────────────
@@ -358,7 +370,8 @@ pub(super) const RECORD_AUTHORIZED_WRITE_SQL: &str = "UPDATE publish_records SET
 /// (R8 P1: a same-category `--force` record must not overwrite a write
 /// whose landing is unknown), or one of another category (`$2`) published
 /// there (`published_remote`, receipt `$5`; a same-category republish
-/// replaces its own report). Compared with
+/// replaces its own report). An exact recovery ($6) also yields to a later
+/// same-category publication at this destination. Compared with
 /// ASCII letters folded to lower case (the caller passes `$3`, `$4`, `$5`
 /// folded the same way): GitHub owner and repository names are
 /// case-insensitive; folding the branch and path as well errs toward
@@ -373,7 +386,7 @@ SELECT id FROM publish_records
 WHERE id <> $1
   AND ((state IN ('stored_local', 'failed') AND last_error_kind = 'remote_write_unverified'
         AND lower(remote_target) = $4 AND lower(unverified_write_path) = $3)
-    OR (state = 'published_remote' AND category_key <> $2 AND lower(remote_target) = $5))
+    OR (state = 'published_remote' AND (category_key <> $2 OR ($6 AND id > $1)) AND lower(remote_target) = $5))
 ORDER BY id ASC
 LIMIT 1
 "#;
@@ -384,7 +397,7 @@ WHERE id <> $1
   AND ((state IN ('stored_local', 'failed') AND last_error_kind = 'remote_write_unverified'
         AND translate(remote_target, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = $4
         AND translate(unverified_write_path, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = $3)
-    OR (state = 'published_remote' AND category_key <> $2
+    OR (state = 'published_remote' AND (category_key <> $2 OR ($6 AND id > $1))
         AND translate(remote_target, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') = $5))
 ORDER BY id ASC
 LIMIT 1
@@ -405,7 +418,7 @@ pub(super) const SET_SYNCHRONOUS_COMMIT_PG_SQL: &str = "SET LOCAL synchronous_co
 
 /// B2: another category's record that stored its report at local path
 /// `$1` (`$2` = this record's category), in any state.
-pub(super) const FIND_LOCAL_PATH_HOLDER_SQL: &str = "SELECT id, category_key FROM publish_records WHERE local_path = $1 AND category_key <> $2 ORDER BY id ASC LIMIT 1";
+pub(super) const FIND_LOCAL_PATH_HOLDER_SQL: &str = "SELECT id, category_key FROM publish_records WHERE local_path = $1 AND (category_key <> $2 OR ($4 AND id > $3)) ORDER BY id ASC LIMIT 1";
 /// R7 N3 / R8 D2 (PostgreSQL): serialises the local stores of one path
 /// (`$1` = the path) for the rest of the transaction.
 pub(super) const LOCK_LOCAL_PATH_PG_SQL: &str =
@@ -452,9 +465,44 @@ pub(super) const CLEAR_PENDING_RENAME_SQL: &str = "UPDATE publish_records SET lo
 /// overwritten with this older report). SQLite compares times by instant.
 /// R12-2: a NULL commit time is never due (its order against the path's
 /// other stores is unknown; the inventory lists it as `failed`).
-pub(super) const LIST_PENDING_RENAMES_SQLITE_SQL: &str = "SELECT p.id, p.category_key, p.local_path, p.local_pending_rename, EXISTS (SELECT 1 FROM publish_records newer WHERE newer.id <> p.id AND newer.local_path = p.local_path AND newer.local_stored_at IS NOT NULL AND (julianday(newer.local_stored_at) > julianday(p.local_stored_at) OR (julianday(newer.local_stored_at) = julianday(p.local_stored_at) AND newer.id > p.id))) AS superseded FROM publish_records p WHERE p.local_pending_rename IS NOT NULL AND p.local_path IS NOT NULL AND p.local_stored_at IS NOT NULL AND julianday(p.local_stored_at) <= julianday($1) ORDER BY julianday(p.local_stored_at) ASC, p.id ASC LIMIT $2";
-/// PostgreSQL variant of [`LIST_PENDING_RENAMES_SQLITE_SQL`].
-pub(super) const LIST_PENDING_RENAMES_PG_SQL: &str = "SELECT p.id, p.category_key, p.local_path, p.local_pending_rename, EXISTS (SELECT 1 FROM publish_records newer WHERE newer.id <> p.id AND newer.local_path = p.local_path AND newer.local_stored_at IS NOT NULL AND (newer.local_stored_at > p.local_stored_at OR (newer.local_stored_at = p.local_stored_at AND newer.id > p.id))) AS superseded FROM publish_records p WHERE p.local_pending_rename IS NOT NULL AND p.local_path IS NOT NULL AND p.local_stored_at IS NOT NULL AND p.local_stored_at <= $1 ORDER BY p.local_stored_at ASC, p.id ASC LIMIT $2";
+macro_rules! later_local_store {
+    ($new_time:literal, $record_time:literal) => {
+        concat!("EXISTS (SELECT 1 FROM publish_records newer WHERE newer.id <> p.id AND newer.local_path = p.local_path AND newer.local_stored_at IS NOT NULL AND (", $new_time, " > ", $record_time, " OR (", $new_time, " = ", $record_time, " AND newer.id > p.id)))")
+    };
+}
+macro_rules! pending_local_order {
+    (sqlite) => {
+        later_local_store!(
+            "julianday(newer.local_stored_at)",
+            "julianday(p.local_stored_at)"
+        )
+    };
+    (pg) => {
+        later_local_store!("newer.local_stored_at", "p.local_stored_at")
+    };
+}
+
+pub(super) const LIST_PENDING_RENAMES_SQLITE_SQL: &str = concat!(
+    "SELECT p.id, p.category_key, p.local_path, p.local_pending_rename, ",
+    pending_local_order!(sqlite),
+    " AS superseded FROM publish_records p WHERE p.local_pending_rename IS NOT NULL AND p.local_path IS NOT NULL AND p.local_stored_at IS NOT NULL AND julianday(p.local_stored_at) <= julianday($1) ORDER BY julianday(p.local_stored_at) ASC, p.id ASC LIMIT $2"
+);
+pub(super) const LIST_PENDING_RENAMES_PG_SQL: &str = concat!(
+    "SELECT p.id, p.category_key, p.local_path, p.local_pending_rename, ",
+    pending_local_order!(pg),
+    " AS superseded FROM publish_records p WHERE p.local_pending_rename IS NOT NULL AND p.local_path IS NOT NULL AND p.local_stored_at IS NOT NULL AND p.local_stored_at <= $1 ORDER BY p.local_stored_at ASC, p.id ASC LIMIT $2"
+);
+
+pub(super) const LOCAL_INSTALL_SQLITE_SQL: &str = concat!(
+    "SELECT julianday(p.local_stored_at) IS NOT NULL, ",
+    pending_local_order!(sqlite),
+    " FROM publish_records p WHERE p.id = $1 AND p.local_pending_rename = $2 AND p.local_path = $3"
+);
+pub(super) const LOCAL_INSTALL_PG_SQL: &str = concat!(
+    "SELECT p.local_stored_at IS NOT NULL, ",
+    pending_local_order!(pg),
+    " FROM publish_records p WHERE p.id = $1 AND p.local_pending_rename = $2 AND p.local_path = $3 FOR UPDATE OF p"
+);
 
 // ── B1 settle ──────────────────────────────────────────────────────────
 
@@ -515,10 +563,9 @@ macro_rules! settle_scope {
             " AND category_key = $1 \
          AND EXISTS (SELECT 1 FROM publish_items scoped \
          JOIN articles scoped_article ON scoped_article.id = scoped.article_id \
-         JOIN feed_entries scoped_entry ON scoped_entry.id = scoped_article.origin_feed_entry_id \
+         JOIN publish_entries scoped_entry ON scoped_entry.id = scoped_article.origin_feed_entry_id \
          WHERE scoped.publish_record_id = publish_records.id \
-         AND COALESCE(scoped_entry.published_at, scoped_entry.discovered_at) >= $2 \
-         AND COALESCE(scoped_entry.published_at, scoped_entry.discovered_at) <= $3)"
+         AND scoped_entry.source_time BETWEEN $2 AND $3)"
         )
     };
 }
@@ -528,6 +575,7 @@ macro_rules! settle_scope {
 /// least recently touched first, at most `$6`. SQLite compares times by
 /// instant (`julianday`), as the lease predicates do.
 pub(super) const LIST_SETTLE_CANDIDATES_SQLITE_SQL: &str = concat!(
+    publish_entries!(sqlite),
     "SELECT ",
     settle_candidate_columns!(),
     " FROM publish_records WHERE ",
@@ -538,6 +586,7 @@ pub(super) const LIST_SETTLE_CANDIDATES_SQLITE_SQL: &str = concat!(
 );
 /// PostgreSQL variant of [`LIST_SETTLE_CANDIDATES_SQLITE_SQL`].
 pub(super) const LIST_SETTLE_CANDIDATES_PG_SQL: &str = concat!(
+    publish_entries!(pg),
     "SELECT ",
     settle_candidate_columns!(),
     " FROM publish_records WHERE ",
@@ -550,6 +599,7 @@ pub(super) const LIST_SETTLE_CANDIDATES_PG_SQL: &str = concat!(
 /// (marked, no recorded path): never settled automatically, only reported.
 /// Ids above `$7` (a page), lowest first, at most `$6`.
 pub(super) const LIST_SETTLE_LEGACY_SQLITE_SQL: &str = concat!(
+    publish_entries!(sqlite),
     "SELECT ",
     settle_candidate_columns!(),
     " FROM publish_records WHERE ",
@@ -559,6 +609,7 @@ pub(super) const LIST_SETTLE_LEGACY_SQLITE_SQL: &str = concat!(
 );
 /// PostgreSQL variant of [`LIST_SETTLE_LEGACY_SQLITE_SQL`].
 pub(super) const LIST_SETTLE_LEGACY_PG_SQL: &str = concat!(
+    publish_entries!(pg),
     "SELECT ",
     settle_candidate_columns!(),
     " FROM publish_records WHERE ",
@@ -569,12 +620,14 @@ pub(super) const LIST_SETTLE_LEGACY_PG_SQL: &str = concat!(
 /// R8 P10: how many in-scope legacy records of `$1` for `$4` have an id
 /// above `$6` (the ones a capped report left out).
 pub(super) const COUNT_SETTLE_LEGACY_SQLITE_SQL: &str = concat!(
+    publish_entries!(sqlite),
     "SELECT COUNT(*) FROM publish_records WHERE ",
     settle_scope!(no_live_lease_sqlite!("$5")),
     " AND remote_target = $4 AND unverified_write_path IS NULL AND id > $6"
 );
 /// PostgreSQL variant of [`COUNT_SETTLE_LEGACY_SQLITE_SQL`].
 pub(super) const COUNT_SETTLE_LEGACY_PG_SQL: &str = concat!(
+    publish_entries!(pg),
     "SELECT COUNT(*) FROM publish_records WHERE ",
     settle_scope!(no_live_lease_pg!("$5")),
     " AND remote_target = $4 AND unverified_write_path IS NULL AND id > $6"
@@ -583,6 +636,7 @@ pub(super) const COUNT_SETTLE_LEGACY_PG_SQL: &str = concat!(
 /// (or none): the settle reports them skipped. Lowest ids first, at most
 /// `$6`. SQLite's `IS NOT` is the null-safe comparison.
 pub(super) const LIST_SETTLE_SKIPPED_SQLITE_SQL: &str = concat!(
+    publish_entries!(sqlite),
     "SELECT ",
     settle_candidate_columns!(),
     " FROM publish_records WHERE ",
@@ -591,6 +645,7 @@ pub(super) const LIST_SETTLE_SKIPPED_SQLITE_SQL: &str = concat!(
 );
 /// PostgreSQL variant of [`LIST_SETTLE_SKIPPED_SQLITE_SQL`].
 pub(super) const LIST_SETTLE_SKIPPED_PG_SQL: &str = concat!(
+    publish_entries!(pg),
     "SELECT ",
     settle_candidate_columns!(),
     " FROM publish_records WHERE ",
@@ -638,6 +693,16 @@ pub(super) const LIST_FAILED_UNKNOWN_PG_SQL: &str = concat!(
     unsettled_write_columns!(row_version_pg!()),
     unsettled_write!(no_live_lease_pg!("$2")),
     " AND ($1::TEXT IS NULL OR category_key = $1) ORDER BY id ASC"
+);
+pub(super) const FIND_FAILED_UNKNOWN_SQLITE_SQL: &str = concat!(
+    unsettled_write_columns!(row_version_sqlite!()),
+    unsettled_write!(no_live_lease_sqlite!("$2")),
+    " AND id = $1"
+);
+pub(super) const FIND_FAILED_UNKNOWN_PG_SQL: &str = concat!(
+    unsettled_write_columns!(row_version_pg!()),
+    unsettled_write!(no_live_lease_pg!("$2")),
+    " AND id = $1"
 );
 /// The `SET` part of a found settle: the remote advance (`$1` = now,
 /// `$2`..`$4` = receipt as in [`ADVANCE_REMOTE_SQL`], `$7` = the note kept
