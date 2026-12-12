@@ -58,6 +58,8 @@ impl From<PendingRenameLeft> for PendingRenameEntry {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PublishMaintenanceCommandSummary {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub retired_snapshot_ids: Vec<i64>,
     pub pending_renames_left: Vec<PendingRenameEntry>,
 }
 
@@ -86,6 +88,13 @@ impl CommandSummary for PublishMaintenanceCommandSummary {
     }
 
     fn render_pretty(&self, writer: &mut dyn Write) -> io::Result<()> {
+        if !self.retired_snapshot_ids.is_empty() {
+            writeln!(
+                writer,
+                "Retired stale pre-delivery snapshots {:?}",
+                self.retired_snapshot_ids
+            )?;
+        }
         if self.pending_renames_left.is_empty() {
             return writeln!(
                 writer,
@@ -128,7 +137,21 @@ pub(super) async fn run_with_metrics(
     let ctx = build_publish_deps(&loaded, &pool, true)?;
     let flow = PublishFlow::new(ctx).with_metrics(metrics);
     let left = flow.publish_maintenance().await?;
+    let mut retired_snapshot_ids = Vec::new();
+    if let Some(hours) = loaded.app.publish.stale_snapshot_hours {
+        for category in loaded.categories_filtered() {
+            retired_snapshot_ids.extend(
+                flow.retire_stale_snapshots(
+                    &category.category.key,
+                    &loaded.app.publish.target_timezone,
+                    hours,
+                )
+                .await?,
+            );
+        }
+    }
     Ok(PublishMaintenanceCommandSummary {
+        retired_snapshot_ids,
         pending_renames_left: left.into_iter().map(PendingRenameEntry::from).collect(),
     })
 }

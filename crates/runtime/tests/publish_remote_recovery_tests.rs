@@ -1304,6 +1304,18 @@ impl PublishRecordRepository for UnrecordedReceipts {
     async fn reclaim_expired_leases(&self, now: OffsetDateTime) -> Result<u64, StorageError> {
         self.inner.reclaim_expired_leases(now).await
     }
+    async fn retire_stale_snapshots(
+        &self,
+        category: &str,
+        timezone: &str,
+        today: &str,
+        cutoff: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> Result<Vec<i64>, StorageError> {
+        self.inner
+            .retire_stale_snapshots(category, timezone, today, cutoff, now)
+            .await
+    }
     async fn terminalize_exhausted(
         &self,
         max_attempts: u32,

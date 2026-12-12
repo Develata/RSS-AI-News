@@ -127,6 +127,9 @@ pub struct AiRateLimitConfig {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct PublishConfig {
+    /// Opt in to bounded retirement of idle, pre-delivery snapshots.
+    #[serde(default)]
+    pub stale_snapshot_hours: Option<NonZeroU32>,
     pub target_timezone: String,
     pub github_owner: String,
     pub github_repo: String,

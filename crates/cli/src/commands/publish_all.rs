@@ -224,6 +224,9 @@ pub(crate) async fn run_loaded(
     // independent, and results already stored locally must still reach the
     // remote batch below.
     for category in &categories {
+        if args.date.is_none() && !args.force {
+            super::publish::retire_for_schedule(&flow, loaded, category).await;
+        }
         let mut stages = Vec::new();
         let (freeze, render) =
             super::publish::publication_options(loaded, category, &date, generated_at)?;

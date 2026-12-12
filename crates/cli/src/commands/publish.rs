@@ -252,6 +252,9 @@ async fn run_one(
     // already terminal runs no stage), so a same-day rerun still completes
     // the pending local renames.
     flow.run_maintenance().await;
+    if args.date.is_none() && from_record.is_none() && !args.force {
+        retire_for_schedule(&flow, &loaded, category).await;
+    }
     let mode = if args.local_only || ctx.publish_target_remote.is_none() {
         "local"
     } else {
@@ -614,5 +617,26 @@ pub(crate) fn stage(stage: &str, status: &str, verdict: StageVerdict) -> Publish
         stage: stage.to_string(),
         status: status.to_string(),
         verdict,
+    }
+}
+
+pub(super) async fn retire_for_schedule(
+    flow: &PublishFlow,
+    loaded: &config::LoadedConfig,
+    category: &CategoryConfig,
+) {
+    let Some(hours) = loaded.app.publish.stale_snapshot_hours else {
+        return;
+    };
+    let key = &category.category.key;
+    match flow
+        .retire_stale_snapshots(key, &loaded.app.publish.target_timezone, hours)
+        .await
+    {
+        Ok(ids) if !ids.is_empty() => {
+            tracing::warn!(category = key, ?ids, "retired stale snapshots")
+        }
+        Err(error) => tracing::warn!(category = key, %error, "stale snapshot maintenance failed"),
+        _ => {}
     }
 }

@@ -845,3 +845,46 @@ pub(super) const PROMOTE_ARTICLE_PUBLISHED_SQL: &str = "UPDATE articles SET stat
 /// 找出第一个未 promote 的 id（保留 `ArticleStateConflict { article_id }` 的
 /// 单 id 语义）。
 pub(super) const PROMOTE_ARTICLES_PUBLISHED_BATCH_PG_SQL: &str = "UPDATE articles SET state = 'published', updated_at = $1 WHERE id = ANY($2) AND state = 'ready_for_publish' RETURNING id";
+
+// Only pre-delivery states can be abandoned on age alone. A frozen report may
+// already have a configured target. Any evidence of an actual write vetoes
+// retirement. PG locks the selected rows, SQLite serializes this single write.
+macro_rules! retire_stale {
+    ($age:literal, $lock:literal) => {
+        concat!(
+            r#"
+UPDATE publish_records
+SET state = 'failed', last_error_kind = 'stale_snapshot',
+    last_error = 'expired before local or remote delivery', updated_at = $5,
+    next_attempt_at = NULL
+WHERE id IN (
+  SELECT id FROM publish_records
+  WHERE category_key = $1 AND target_timezone = $2 AND report_date < $3
+    AND state IN ('snapshot_frozen','rendered')
+    AND lease_owner IS NULL AND lease_expires_at IS NULL
+    AND local_stored_at IS NULL AND local_pending_rename IS NULL AND local_path IS NULL
+    AND remote_published_at IS NULL AND commit_sha IS NULL
+    AND unverified_write_path IS NULL AND unverified_write_blob_shas IS NULL
+    AND unverified_write_authorized_at IS NULL
+    AND (last_error_kind IS NULL OR last_error_kind NOT LIKE 'remote%')
+    AND "#,
+            $age,
+            " ORDER BY report_date, id LIMIT 100 ",
+            $lock,
+            ") RETURNING id"
+        )
+    };
+}
+pub(super) const RETIRE_SQLITE: &str =
+    retire_stale!(
+    "date(report_date, '+0 days') = report_date AND julianday(snapshot_frozen_at) < julianday($4)
+     AND julianday(updated_at) < julianday($4)
+     AND (rendered_at IS NULL OR julianday(rendered_at) < julianday($4))
+     AND (next_attempt_at IS NULL OR julianday(next_attempt_at) <= julianday($5))", "");
+pub(super) const RETIRE_PG: &str = retire_stale!(
+    "report_date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' AND pg_input_is_valid(report_date, 'date')
+     AND snapshot_frozen_at < $4 AND updated_at < $4
+     AND (rendered_at IS NULL OR rendered_at < $4)
+     AND (next_attempt_at IS NULL OR next_attempt_at <= $5)",
+    "FOR UPDATE SKIP LOCKED"
+);

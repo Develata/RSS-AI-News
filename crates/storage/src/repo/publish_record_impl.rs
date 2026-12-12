@@ -1000,6 +1000,39 @@ impl PublishRecordRepository for PublishRecordRepo {
         }
     }
 
+    async fn retire_stale_snapshots(
+        &self,
+        category: &str,
+        timezone: &str,
+        today: &str,
+        cutoff: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> Result<Vec<i64>, StorageError> {
+        use super::publish_record_sql::{RETIRE_PG, RETIRE_SQLITE};
+        macro_rules! retire {
+            ($pool:expr, $sql:expr, $as_of:expr) => {
+                sqlx::query_scalar::<_, i64>($sql)
+                    .bind(category)
+                    .bind(timezone)
+                    .bind(today)
+                    .bind(cutoff)
+                    .bind($as_of)
+                    .fetch_all($pool)
+                    .await?
+            };
+        }
+        let mut ids = match &self.pool {
+            StoragePool::Sqlite(pool) => {
+                // Retry deadlines round up on write. Comparing to a rounded-up
+                // julianday(now) could retire a still-scheduled retry early.
+                let now = sqlite_lease_cutoff(now);
+                retire!(pool, RETIRE_SQLITE, now)
+            }
+            StoragePool::Postgres(pool) => retire!(pool, RETIRE_PG, now),
+        };
+        ids.sort_unstable();
+        Ok(ids)
+    }
     async fn terminalize_exhausted(
         &self,
         max_attempts: u32,

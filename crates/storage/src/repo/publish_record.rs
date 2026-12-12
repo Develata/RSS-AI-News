@@ -831,6 +831,15 @@ pub trait PublishRecordRepository: Send + Sync {
         retry_not_before: Option<OffsetDateTime>,
     ) -> Result<bool, StorageError>;
     async fn reclaim_expired_leases(&self, now: OffsetDateTime) -> Result<u64, StorageError>;
+    /// At most 100 older, idle pre-delivery snapshots. No article or item is deleted.
+    async fn retire_stale_snapshots(
+        &self,
+        category: &str,
+        timezone: &str,
+        today: &str,
+        cutoff: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> Result<Vec<i64>, StorageError>;
     /// W15 §4 sweep：阶段态（pending/snapshot_frozen/rendered/stored_local）+
     /// `stage_attempt_count >= max_attempts` + lease 空/过期 → `failed`。预算按
     /// 阶段计（ADR 0012）。保留既有 `last_error*`。返回转终态的行数。

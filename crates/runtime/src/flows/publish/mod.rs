@@ -106,6 +106,42 @@ fn rendered_timestamp(
 }
 
 impl PublishFlow {
+    /// Scheduled publication and explicit maintenance only. A named recovery
+    /// must never retire the very record the operator is trying to resume.
+    pub async fn retire_stale_snapshots(
+        &self,
+        category: &str,
+        timezone: &str,
+        hours: std::num::NonZeroU32,
+    ) -> Result<Vec<i64>, crate::RuntimeError> {
+        let now = OffsetDateTime::now_utc();
+        let today = default_report_date(now, timezone)?;
+        let cutoff = now.saturating_sub(time::Duration::hours(i64::from(hours.get())));
+        let ids = self
+            .ctx
+            .publish_record_repo
+            .retire_stale_snapshots(category, timezone, &today, cutoff, now)
+            .await?;
+        if !ids.is_empty() {
+            let emitter = RunEventEmitter {
+                run_id: &self.ctx.run.run_id,
+                stage: "publish",
+                repo: self.ctx.event_repo.as_ref(),
+            };
+            emitter
+                .emit(
+                    "stale_snapshots_retired",
+                    "warn",
+                    None,
+                    None,
+                    "released idle snapshots before delivery",
+                    Some(serde_json::json!({"category":category, "ids":ids,"hours":hours.get()})),
+                )
+                .await;
+        }
+        Ok(ids)
+    }
+
     pub fn with_metrics(
         mut self,
         metrics: Option<rss_ai_news_observability::SharedMetrics>,

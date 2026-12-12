@@ -271,6 +271,61 @@ async fn verify_artifact_contract(pool: &StoragePool) {
     let finished = repo.find_by_id(id).await.unwrap().unwrap();
     assert_eq!(finished.rendered_at, Some(now));
     assert!(finished.lease_owner.is_none());
+    // The final microsecond before a scheduled retry is still protected.
+    // Use a non-second boundary: SQLite clamps a fractional carry at .999.
+    execute(
+        pool,
+        "UPDATE publish_records SET next_attempt_at='2026-12-13T00:00:00.001Z' WHERE id=$1",
+        id,
+    )
+    .await;
+    execute(
+        pool,
+        "UPDATE publish_records SET unverified_write_path='pending.md' WHERE id=$1",
+        old_id,
+    )
+    .await;
+    let due = OffsetDateTime::parse(
+        "2026-12-13T00:00:00.001Z",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    let retire = |today: &'static str, at| {
+        repo.retire_stale_snapshots("ai", "UTC", today, due - Duration::hours(72), at)
+    };
+    assert!(
+        retire("2026-12-13", due - Duration::microseconds(1))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(retire("2026-12-12", due).await.unwrap().is_empty());
+    if let StoragePool::Postgres(pg) = pool {
+        let mut txn = pg.begin().await.unwrap();
+        sqlx::query("SELECT id FROM publish_records WHERE id=$1 FOR UPDATE")
+            .bind(id)
+            .fetch_one(&mut *txn)
+            .await
+            .unwrap();
+        let skipped =
+            tokio::time::timeout(std::time::Duration::from_secs(3), retire("2026-12-13", due))
+                .await
+                .expect("retirement must skip the locked report")
+                .unwrap();
+        assert!(skipped.is_empty());
+        txn.rollback().await.unwrap();
+    }
+    assert_eq!(retire("2026-12-13", due).await.unwrap(), [id]);
+    assert!(retire("2026-12-13", due).await.unwrap().is_empty());
+    assert_eq!(
+        repo.find_by_id(old_id).await.unwrap().unwrap().state,
+        "rendered"
+    );
+    assert_eq!(
+        repo.frozen_inputs(id).await.unwrap().as_deref(),
+        Some(inputs)
+    );
+    assert_eq!(repo.rendered_artifact(id).await.unwrap().unwrap(), body);
     // Metadata remains cheap even when the persisted bytes disagree with their digest.
     let corrupt =
         "UPDATE publish_render_artifacts SET markdown_content = $1 WHERE publish_record_id = $2";
