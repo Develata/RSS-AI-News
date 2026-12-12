@@ -1,0 +1,12 @@
+schema_version = "1"
+[category]
+key = "ai"
+display_name = "Bench"
+priority = 10
+[[sources]]
+key = "bench"
+display_name = "Bench"
+feed_url = "https://bench.test/feed"
+feed_kind = "rss"
+priority = 10
+enabled = true

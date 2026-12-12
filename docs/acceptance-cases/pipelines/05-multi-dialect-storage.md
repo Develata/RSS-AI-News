@@ -55,12 +55,14 @@ reindex transaction、raw_artifacts upsert 等关键写路径在两方言均测�
 | `pg_insert_pending_and_advance_article_atomically` | `crates/storage/tests/article_ai_result_pg_tests.rs` | PG 任务原子推进 |
 | `pg_freeze_snapshot_inserts_publish_items_in_tx` | `crates/storage/tests/publish_record_pg_tests.rs` | PG freeze tx |
 | `pg_rule_version_concurrent_seed_no_partial_unique_failure` | `crates/storage/tests/small_repos_pg_tests.rs` | PG partial unique 并发 |
+| `sqlite_0014_guards_incomplete_backfills_and_preserves_results` / `pg_0014_guards_incomplete_backfills_and_preserves_results` | `crates/storage/tests/ai_backfill_migration_tests.rs` | 0014 升级、拒绝不安全的降级、可降级时保留业务结果、再升级 |
+| `sqlite_0015_preserves_first_screen_evidence_on_downgrade` / `pg_0015_preserves_first_screen_evidence_on_downgrade` | `crates/storage/tests/ai_backfill_migration_tests.rs` | 0015 空表可降级，非空拒绝并保留首次筛稿证据 |
 
 ## 当前状态
 
-`passing`
+`partial`
 
-CI `migrate` job 用 PG service container 端到端跑 PG 迁移 + 部分集成测试。
+CI `test-pg` 的存储套件用临时 PG16 环境运行 J-58。须同时核对 `postgres-storage-tests` 和 J-58 的通过状态。存储测试中止时 J-58 可能跳过。
 
 ## 相关文档
 

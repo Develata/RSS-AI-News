@@ -52,6 +52,33 @@ pub(super) fn run(executor: &mut LaneExecutor<'_>) {
         &[],
         0,
     );
+    executor.command(
+        "receipt-checker-tests",
+        "python3",
+        &strings(["-B", ".ci/test_acceptance_receipt.py"]),
+        &[],
+        0,
+    );
+    match std::env::current_exe() {
+        Ok(runner) => {
+            executor.command(
+                "full-runner-tests",
+                "python3",
+                &strings([
+                    "-B",
+                    "tools/acceptance/test_full.py",
+                    &runner.to_string_lossy(),
+                ]),
+                &[],
+                0,
+            );
+        }
+        Err(error) => executor.check(
+            "full-runner-tests",
+            "locate acceptance runner",
+            Err(error.to_string()),
+        ),
+    }
     // The release workflow's image policy (version-tag reuse and alias
     // reconciliation), against a file-backed fake registry.
     executor.command(

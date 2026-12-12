@@ -62,6 +62,8 @@
 | `feed_replay_decodes_by_the_recorded_transport_charset` | `crates/runtime/src/flows/replay.rs` | DR-S5 按记录的 charset 重放 GBK feed |
 | `json_feed_replay_ignores_a_recorded_latin1_charset` | 同上 | DR-S5b JSON Feed 重放按内容识别、不转码 |
 
+真实 CLI 链路 `tests/user_journeys.rs::first_run_to_report_and_snapshot_recovery` 从当次抓取与 AI 生成的留档回放三种内容，核对 HTML diff、feed/AI 的 unsupported 原因、缺失 key 的诊断及回放前后文件字节。
+
 ## 当前状态
 
 `partial`

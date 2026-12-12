@@ -56,6 +56,7 @@ scheduler 镜像与 entrypoint 的验收**没有**专门的 Rust 测试；验收
 | 双镜像发布 | `.github/workflows/release.yml`（push tag 触发） |
 | env 模式真实执行一个 job、含空格参数不被拆分 | `ci.yml` `docker-build` 的 `smoke scheduler runs a job` 步骤与 docker lane 的 `docker-scheduler-job-contract`：每 2 s 一次的 7 段表达式，命令 `validate-config 'spaced arg'`（clap 在读配置前即拒绝，无副作用），断言 75 s 期限内的 `docker logs` 轮询见到 `unexpected argument 'spaced arg'`（期限后读到的日志只作诊断，不判通过） |
 | 目录型 / 悬空符号链接 crontab 拒绝、指向文件的符号链接可用、换行与回车拒绝、空文件降级、缺 env 失败、文件模式优先 | `docker/scheduler-entrypoint-test.sh`（static lane 的 `scheduler-entrypoint` 步骤；把 entrypoint 复制一份、supercronic 换成打印参数的 stub 后运行，不启动真实调度） |
+| Compose 挂载 crontab，失败任务与成功任务共存 | `docker/scheduler-compose-test.sh` 供 CI 和 docker lane 共用；使用发布用 Compose 服务与本地镜像，覆盖错误的 env schedule，检查失败任务的参数错误、成功迁移写入宿主 bind mount，以及相同服务内的 `migrate check` |
 | 触发命令 single-shot 语义 | 由 runtime 镜像的全套 Rust 测试间接覆盖（每次 cron 触发即一次完整 run） |
 
 ## 当前状态
@@ -63,8 +64,7 @@ scheduler 镜像与 entrypoint 的验收**没有**专门的 Rust 测试；验收
 `partial`
 
 已知缺口：
-- env 模式已有 CI e2e（真实执行一个 job）；文件模式、目录 / 悬空链接拒绝与换行拒绝由 static lane 的 shell 测试覆盖
-  （stub supercronic），compose 没有自动化 e2e
+- env 与挂载文件两种模式均有真实容器用例。生产 1Panel 的外部网络、凭据和具体文件权限仍需部署环境验证。
 - crontab 表达式没有 CI lint；supercronic 自带 `-test <crontab>`（只解析不执行），运维可在部署前手动预检
   （见 [docker-and-scheduler.md](../../operations/docker-and-scheduler.md) §日志查看）。实际执行 job 的 CI smoke 保留
 

@@ -152,8 +152,7 @@ RUN set -eux; \
     apt-get autoremove -y; \
     rm -rf /var/lib/apt/lists/*
 
-COPY docker/scheduler-entrypoint.sh /usr/local/bin/scheduler-entrypoint.sh
-RUN chmod +x /usr/local/bin/scheduler-entrypoint.sh
+COPY --chmod=0755 docker/scheduler-entrypoint.sh /usr/local/bin/scheduler-entrypoint.sh
 
 USER appuser
 

@@ -61,6 +61,8 @@
 - `commands/` 编号 `AC-C-NN`
 - 编号一经分配不复用，废弃 case 保留编号 + `deprecated` 状态
 
+面向实际操作的跨命令断言见[用户旅程矩阵](../operations/user-journeys.md)。
+
 ## 索引
 
 ### pipelines/
@@ -69,18 +71,18 @@
 |---|---|---|
 | AC-P-01 | [feed-ingest.md](./pipelines/01-feed-ingest.md) | passing |
 | AC-P-02 | [article-extract.md](./pipelines/02-article-extract.md) | passing |
-| AC-P-03 | [ai-analysis.md](./pipelines/03-ai-analysis.md) | passing |
+| AC-P-03 | [ai-analysis.md](./pipelines/03-ai-analysis.md) | partial |
 | AC-P-04 | [publish-local-and-github.md](./pipelines/04-publish-local-and-github.md) | passing |
-| AC-P-05 | [multi-dialect-storage.md](./pipelines/05-multi-dialect-storage.md) | passing |
+| AC-P-05 | [multi-dialect-storage.md](./pipelines/05-multi-dialect-storage.md) | partial |
 | AC-P-06 | [config-loading.md](./pipelines/06-config-loading.md) | passing |
-| AC-P-07 | [artifact-maintenance.md](./pipelines/07-artifact-maintenance.md) | partial（本地通过，待最终 CI） |
+| AC-P-07 | [artifact-maintenance.md](./pipelines/07-artifact-maintenance.md) | passing |
 
 ### commands/
 
 | 编号 | 文件 | 状态 |
 |---|---|---|
 | AC-C-01 | [replay.md](./commands/replay.md) | partial |
-| AC-C-02 | [backfill.md](./commands/backfill.md) | passing |
+| AC-C-02 | [backfill.md](./commands/backfill.md) | partial |
 | AC-C-03 | [reindex.md](./commands/reindex.md) | passing |
 | AC-C-04 | [doctor.md](./commands/doctor.md) | passing |
 | AC-C-05 | [validate-config.md](./commands/validate-config.md) | passing |

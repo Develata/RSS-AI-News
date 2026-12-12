@@ -22,6 +22,8 @@ retention policy 留档为 `raw_artifacts.kind='html_payload'`。
   兜底写入（无 html artifact），state=`FallbackPersisted`（W18，[../../plan/17-extract-fetch-fallback.md](../../plan/17-extract-fetch-fallback.md)）
 - HTML 留档在策略调用**之前**完成（保证 replay-html 可重放真实输入）
 - `--max-batches N` 限批生效；`--max-batches 0` 等于不限直到队列消尽
+- 两条可领取记录、每批一条且上限一批时，首次提取后数据库仍有一条 pending，第二次恰好完成最后一条。两次 JSON 都报告领取 1、处理 1 批、触及预算；pretty 提示剩余量未知。再次执行才观察到领取 0 且未触及预算。显式 `--skip-fetch` 单独报告跳过。
+- 429 的冷却已写回时，这一轮报告 `retries_deferred=1`；冷却内再次运行仍有 `pending_fetch`，但领取及新推迟的数目均为 0，无重复请求。
 
 ### 失败条件（failure path）
 
@@ -42,6 +44,10 @@ retention policy 留档为 `raw_artifacts.kind='html_payload'`。
 
 | 测试名 | 路径 | 覆盖标准 |
 |---|---|---|
+| `rejects_known_oversize_without_waiting_for_body` | `crates/extractor/tests/fetcher_tests.rs` | 服务声明正文长 1,000,000 字节且暂不发正文，配置上限 1024 字节时从响应头即可报 TooLarge |
+| `gzip_limit_applies_to_the_decoded_body_in_both_directions` | 同上 | 对 gzip 按解压后的正文计限额，压缩封装较大但解压为 1 字节的正文可通过，解压到 100 字节超过测试上限时拒绝 |
+| `extract::extract_budget_reports_observed_work_for_ingest_and_run` | `tests/user_journeys/extract.rs` | 真实 CLI 与环回 feed，两种输出分别检查 skip、留有一条、恰好处理完、空领取，随后用只读导出核对每条记录状态 |
+| `extract::extract_reports_a_deferred_retry_without_claiming_it_again` | 同上 | 两种输出检查本轮 429 成功回队、下一轮暂不可领，核对原行仍 pending 及真实 HTTP 请求次数 |
 | `extract_persists_new_article_on_success` | `crates/runtime/tests/extract_tests.rs` | Readability happy |
 | `extract_dedup_skipped_when_content_hash_matches_existing_article` | 同上 | 第三层去重 |
 | `extract_falls_back_to_summary_when_strategy_chain_fails` | 同上 | SummaryFallback 兜底 |
@@ -55,7 +61,7 @@ retention policy 留档为 `raw_artifacts.kind='html_payload'`。
 | `cross_host_redirect_sends_no_referer` | `crates/extractor/tests/fetcher_tests.rs` | R2-S11 重定向不带 Referer |
 | `extract_429_cooldown_honours_retry_after` | `crates/runtime/tests/extract_tests.rs` | R2-S10 冷却 = max(释放 + 退避, retry_at) |
 | `extract_429_deadline_does_not_move_with_a_delayed_release` | 同上 | R3E-S10 retry_at 收包时确定，延迟释放不平移 |
-| `retry_after_seconds_on_429_are_kept` / `retry_after_http_date_on_429_is_kept_as_that_instant` / `missing_or_invalid_retry_after_on_429_is_none` | `crates/extractor/tests/fetcher_tests.rs` | R2-S10 / R3E-S10 Retry-After 解析为绝对时刻 |
+| `retry_after_seconds_on_429_are_kept` / `retry_after_http_date_on_429_is_kept_as_that_instant` / `missing_or_invalid_retry_after_on_429_is_none` | `crates/extractor/tests/fetcher_tests.rs` | 超限的 429 错误正文仍按限流处理；R2-S10 / R3E-S10 Retry-After 解析为绝对时刻 |
 | `retry_after_of_48_hours_is_capped_one_day_after_receipt` | 同上 | R3E-S10 上限 = 收包时刻 + 1 天 |
 | `status_classification_retries_429_and_5xx_only` | `crates/extractor/src/error.rs`、`crates/feed/src/error.rs`（单元测试） | 仅 429 / 5xx 可重试；403/404/408 不变 |
 | `transient_article_insert_failure_is_retried_with_cooldown` | `crates/runtime/tests/extract_storage_failure_tests.rs` | 瞬时写入失败回队 + 冷却 |
@@ -93,7 +99,10 @@ retention policy 留档为 `raw_artifacts.kind='html_payload'`。
 | `max_batches_caps_loop_and_reports_reached_flag` | 同上 | 限批生效 |
 | `max_batches_zero_means_unlimited_until_queue_drained` | 同上 | 0 = 不限 |
 | `timeout_on_first_entry_does_not_block_later_healthy_entry` | 同上 | 超时不阻断后续条目；同 run 不重领 |
-| `cooling_entry_is_skipped_until_deadline_then_retried_by_later_run` | 同上 | 截止前跳过、之后重试 |
+| `extract_refills_idle_slot_within_lease_without_exceeding_batch_cap` | `crates/runtime/tests/extract_tests.rs` | 两槽、每批两条、两批上限，租约恰好够两波。首条由信号阻塞，第二批在空槽里相继处理两条同正文记录。释放首条后共两条写入、两条去重。首条引用由第二批先写入的文章，第五条仍待抓 |
+| `a_new_batch_waits_if_an_extra_wave_would_exceed_the_lease` | `crates/runtime/tests/extract_storage_failure_tests.rs` | 19 秒租约放不下两波各 10 秒的工作，后批等前批完成。三条成功，未发生提前领取 |
+| `empty_or_failed_overlap_claim_drains_inflight_success` | `crates/runtime/tests/extract_storage_failure_tests.rs` | 早领为空与注入领取存储错误分别执行；之前领取的一条都完成并持久化。仅存储错误分支报告 claim_error |
+| `cooling_entry_is_skipped_until_deadline_then_retried_by_later_run` | `crates/runtime/tests/extract_tests.rs` | 截止前跳过、之后重试 |
 | `queue_of_only_cooling_entries_exits_without_spinning` | 同上 | 只剩冷却行不空转 |
 | `max_batches_still_caps_a_run_with_retryable_failures` | 同上 | 限批在 retryable 下仍生效 |
 | `oldest_first_backlog_still_starves_fresh_entries_under_cap` | 同上 | 已知限制：旧积压可挤占新条目 |
@@ -123,6 +132,8 @@ retention policy 留档为 `raw_artifacts.kind='html_payload'`。
 | `summary_fallback_uses_summary_raw_when_present` | 同上 | fallback 策略 |
 | `summary_fallback_returns_none_when_summary_empty_or_only_html_tags` | 同上 | fallback 边界 |
 | `articles_content_hash_duplicate_is_conflict` | `crates/storage/tests/dedup_tests.rs` | repo 层冲突 |
+
+从真实 CLI 观测尚未完成的领取，核对一轮内的成功成文和限流冷却，以及下一轮仍未到期的行。观测点与可执行测试见[用户旅程 J-36](../../operations/user-journeys.md)。
 
 ## 当前状态
 

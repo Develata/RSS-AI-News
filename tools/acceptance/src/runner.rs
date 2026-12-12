@@ -116,9 +116,11 @@ fn run_lane(
 
 #[cfg(test)]
 mod tests {
-    use crate::{Lane, Profile};
+    use std::path::Path;
 
-    use super::selected_lanes;
+    use crate::{Lane, Profile, Status};
+
+    use super::{ExecOptions, run_lane, selected_lanes};
 
     #[test]
     fn explicit_lanes_are_deduplicated_without_reordering() {
@@ -128,5 +130,42 @@ mod tests {
         );
         assert_eq!(profile, None);
         assert_eq!(lanes, vec![Lane::Sqlite, Lane::Static]);
+    }
+
+    #[test]
+    fn dry_run_registers_checks_that_need_live_command_output() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let exec = ExecOptions {
+            dry_run: true,
+            ..ExecOptions::default()
+        };
+        for (lane, expected) in [
+            (Lane::Workspace, "ai-backfill-probe"),
+            (Lane::Workspace, "ai-delivery-probe"),
+            (Lane::Workspace, "jev-screening-probe"),
+            (Lane::Sqlite, "ai-backfill-blocked"),
+            (Lane::Sqlite, "jev-observe-query"),
+            (Lane::Sqlite, "stale-snapshot-batch"),
+            (Lane::Static, "receipt-checker-tests"),
+            (Lane::Static, "full-runner-tests"),
+            (Lane::Sqlite, "binary-version-contract"),
+            (Lane::Release, "binary-version-contract"),
+            (Lane::Docker, "docker-scheduler-running-contract"),
+        ] {
+            let report = run_lane(
+                lane,
+                &root,
+                &root.join("target"),
+                env!("CARGO_PKG_VERSION"),
+                exec,
+            );
+            let mut matches = report.steps.iter().filter(|s| s.id == expected);
+            assert_eq!(
+                matches.next().map(|s| s.status),
+                Some(Status::Planned),
+                "{lane}/{expected}"
+            );
+            assert!(matches.next().is_none(), "duplicate {lane}/{expected}");
+        }
     }
 }

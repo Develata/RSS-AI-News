@@ -8,7 +8,7 @@ use std::{
 use super::super::{
     executor::LaneExecutor,
     process::{Finished, run_bounded},
-    resources::{DockerCleanup, prepare_smoke_workspace},
+    resources::{DockerCleanup, SmokeWorkspace, prepare_smoke_workspace},
     util::{program_exists, strings},
 };
 
@@ -18,7 +18,9 @@ pub(super) fn run(executor: &mut LaneExecutor<'_>) {
     if !executor.dry_run() && !docker_present {
         return;
     }
-    executor.command("docker-info", "docker", &strings(["info"]), &[], 0);
+    if !super::docker_ready(executor, "docker-info") {
+        return;
+    }
 
     let suffix = std::process::id();
     let runtime_tag = format!("rss-ai-news-acceptance:{suffix}-runtime");
@@ -72,7 +74,7 @@ pub(super) fn run(executor: &mut LaneExecutor<'_>) {
         &[],
         0,
     );
-    executor.command(
+    let started = executor.command(
         "docker-scheduler-start",
         "docker",
         &strings([
@@ -89,35 +91,25 @@ pub(super) fn run(executor: &mut LaneExecutor<'_>) {
         &[],
         0,
     );
-    // `None` in a dry run or after an earlier failure: the job-contract
-    // check below is then recorded as planned or skipped by the executor.
-    let job_seen = (!executor.dry_run() && executor.can_continue())
-        .then(|| wait_for_scheduler_job(&container, executor.step_timeout()));
-    let inspect = executor.command(
-        "docker-scheduler-running",
-        "docker",
-        &strings(["inspect", "--format", "{{.State.Running}}", &container]),
+    // Never poll or accept logs from a name we did not successfully start.
+    if started.is_some() || executor.dry_run() {
+        verify_scheduler(executor, &container);
+    } else if executor.can_continue() {
+        for id in [
+            "docker-scheduler-running",
+            "docker-scheduler-running-contract",
+            "docker-scheduler-job-contract",
+        ] {
+            executor.skip(id, "scheduler smoke", "docker-scheduler-start failed");
+        }
+    }
+    scheduler_compose(executor, &scheduler_tag);
+    executor.command(
+        "docker-rollback-runbook",
+        "python3",
+        &strings(["-B", "docker/runbook-compose-test.py", &scheduler_tag]),
         &[],
         0,
-    );
-    if let Some(output) = inspect {
-        executor.check(
-            "docker-scheduler-running-contract",
-            "scheduler container remains running after boot",
-            (output.stdout.trim() == "true")
-                .then_some(())
-                .ok_or_else(|| format!("docker inspect returned {:?}", output.stdout.trim())),
-        );
-    }
-    // The verdict is whether the marker was seen before the 75 s deadline
-    // (R3G-S15); a later log read only adds bounded diagnostics to a failure.
-    let step_timeout = executor.step_timeout();
-    executor.check(
-        "docker-scheduler-job-contract",
-        "scheduler ran one job with its spaced argument intact",
-        scheduler_job_verdict(job_seen.unwrap_or(true), || {
-            scheduler_log_tail(&container, step_timeout)
-        }),
     );
     let Some(smoke) = prepare_smoke_workspace(
         executor,
@@ -148,6 +140,66 @@ pub(super) fn run(executor: &mut LaneExecutor<'_>) {
     );
 
     cleanup.finish(executor);
+}
+
+fn verify_scheduler(executor: &mut LaneExecutor<'_>, container: &str) {
+    let job_seen = (!executor.dry_run() && executor.can_continue())
+        .then(|| wait_for_scheduler_job(container, executor.step_timeout()));
+    let inspect = executor.command(
+        "docker-scheduler-running",
+        "docker",
+        &strings(["inspect", "--format", "{{.State.Running}}", container]),
+        &[],
+        0,
+    );
+    super::check_output(
+        executor,
+        "docker-scheduler-running-contract",
+        "scheduler container remains running after boot",
+        inspect,
+        |output| {
+            (output.stdout.trim() == "true")
+                .then_some(())
+                .ok_or_else(|| format!("docker inspect returned {:?}", output.stdout.trim()))
+        },
+    );
+    // The verdict is whether the marker was seen before the 75 s deadline
+    // (R3G-S15); a later log read only adds bounded diagnostics to a failure.
+    let step_timeout = executor.step_timeout();
+    executor.check(
+        "docker-scheduler-job-contract",
+        "scheduler ran one job with its spaced argument intact",
+        scheduler_job_verdict(job_seen.unwrap_or(true), || {
+            scheduler_log_tail(container, step_timeout)
+        }),
+    );
+}
+
+fn scheduler_compose(executor: &mut LaneExecutor<'_>, image: &str) {
+    if !executor.can_continue() {
+        return;
+    }
+    let workspace = match SmokeWorkspace::create("compose", executor.dry_run()) {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            executor.check(
+                "docker-compose-workspace",
+                "create isolated Compose directory",
+                Err(error.to_string()),
+            );
+            return;
+        }
+    };
+    let path = workspace.path().to_string_lossy();
+    let args = |mode| strings(["docker/scheduler-compose-test.sh", image, mode, &path]);
+    executor.command("docker-scheduler-compose", "sh", &args("--run"), &[], 0);
+    // The first shell may have been killed. Start a new one with the same
+    // project and files, even if fail-fast is already active.
+    let down = executor.cleanup_command("docker-scheduler-compose-down", "sh", &args("--down"), 0);
+    if down.is_none() && !executor.dry_run() {
+        // The cleanup step records the full retry command and workspace.
+        workspace.retain();
+    }
 }
 
 /// Seven fields (seconds first): fire every 2 s, so one job runs promptly.
@@ -252,7 +304,9 @@ fn poll_saw_marker(
 ) -> bool {
     returned_at <= deadline
         && polled.as_ref().is_ok_and(|finished| {
-            !finished.timed_out
+            finished.exit_code == Some(0)
+                && !finished.timed_out
+                && !finished.pipes_held
                 && (finished.stdout.text.contains(marker) || finished.stderr.text.contains(marker))
         })
 }
@@ -274,6 +328,97 @@ mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", script]);
         command
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timed_out_compose_is_removed_even_with_fail_fast() {
+        use crate::{
+            Status,
+            runner::{
+                executor::{ExecOptions, LaneExecutor},
+                resources::SmokeWorkspace,
+            },
+        };
+        use std::{
+            fs,
+            os::unix::fs::{PermissionsExt, symlink},
+            path::Path,
+        };
+
+        let repo = SmokeWorkspace::create("compose-test", false).unwrap();
+        let root = repo.path();
+        fs::create_dir(root.join("docker")).unwrap();
+        fs::create_dir(root.join("bin")).unwrap();
+        let product = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        symlink(product, root.join("product")).unwrap();
+        fs::write(
+            root.join("docker/scheduler-compose-test.sh"),
+            "PATH=\"$PWD/bin:$PATH\"; export PATH\nexec sh product/docker/scheduler-compose-test.sh \"$@\"\n",
+        ).unwrap();
+        // The Compose daemon's state outlives the "up" process. Only "down"
+        // with that same workspace and project can remove the marker.
+        let docker = root.join("bin/docker");
+        fs::write(
+            &docker,
+            r#"#!/bin/sh
+set -eu
+test "$1" = compose
+test "$2" = --env-file
+work=$(dirname "$3")
+case " $* " in
+  *" up -d "*)
+    printf '%s\n' "$work" "$RSS_ACCEPTANCE_CONTAINER" > expected
+    touch live
+    if test -f fail-up; then exit 1; fi
+    exec sleep 30;;
+  *" down --timeout "*)
+    printf '%s\n' "$work" "$RSS_ACCEPTANCE_CONTAINER" > observed
+    cmp expected observed
+    if ! test -f fail-up; then sleep 6; fi
+    rm live;;
+  *) exit 3;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(docker, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut executor = LaneExecutor::new(
+            root,
+            root,
+            "test",
+            ExecOptions {
+                fail_fast: true,
+                // Leave time for the real shell's setup on a busy host. The
+                // fake down still exceeds this limit, exercising the cleanup grace.
+                step_timeout: Duration::from_secs(5),
+                ..ExecOptions::default()
+            },
+        );
+        super::scheduler_compose(&mut executor, "fixture-image");
+        let steps = executor.into_steps();
+        assert_eq!(steps.len(), 2, "{steps:?}");
+        assert_eq!(steps[0].status, Status::Failed);
+        assert!(steps[0].error.as_ref().unwrap().contains("timed out"));
+        assert_eq!(steps[1].status, Status::Passed, "{steps:?}");
+        assert!(!root.join("live").exists());
+        let receipt = fs::read_to_string(root.join("observed")).unwrap_or_else(|error| {
+            panic!("expected Compose up before timeout and down afterwards: {error}, {steps:?}")
+        });
+        assert!(!Path::new(receipt.lines().next().unwrap()).exists());
+
+        // CI invokes the script directly; on failure its own trap cleans up.
+        fs::write(root.join("fail-up"), "").unwrap();
+        let result = Command::new("sh")
+            .args(["docker/scheduler-compose-test.sh", "fixture-image"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(!root.join("live").exists());
+        let standalone = fs::read_to_string(root.join("observed")).unwrap();
+        assert_ne!(standalone, receipt);
+        assert!(!Path::new(standalone.lines().next().unwrap()).exists());
     }
 
     #[test]
@@ -362,6 +507,17 @@ mod tests {
             },
             stderr: Captured::default(),
         })
+    }
+
+    #[test]
+    fn scheduler_rejects_a_marker_from_a_failed_or_incomplete_log_read() {
+        let deadline = Instant::now();
+        for (exit, held) in [(Some(1), false), (None, false), (Some(0), true)] {
+            let mut poll = finished(false, "ran: marker").unwrap();
+            poll.exit_code = exit;
+            poll.pipes_held = held;
+            assert!(!poll_saw_marker(&Ok(poll), "marker", deadline, deadline));
+        }
     }
 
     /// `run_bounded` checks for exit before its timeout every 50 ms, so a

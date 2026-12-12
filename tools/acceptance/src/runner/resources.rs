@@ -23,9 +23,14 @@ pub(crate) fn prepare_smoke_config(
     let mut app = fs::read_to_string(&app_source)
         .map_err(|error| format!("cannot read {}: {error}", app_source.display()))?;
     if postgres {
+        app = app.replace("\r\n", "\n");
         app = app.replacen("driver = \"sqlite\"", "driver = \"postgres\"", 1);
         if !app.contains("driver = \"postgres\"") {
             return Err("could not set database.driver=postgres in smoke config".to_string());
+        }
+        app = app.replacen("[ai]\nenabled = true", "[ai]\nenabled = false", 1);
+        if !app.contains("[ai]\nenabled = false") {
+            return Err("could not disable AI in PostgreSQL smoke config".to_string());
         }
     }
     // Keep publish smokes inside the disposable workspace, never the repo.
@@ -47,11 +52,13 @@ pub(crate) fn prepare_smoke_config(
     }
     fs::write(config_dir.join("app.toml"), app)
         .map_err(|error| format!("cannot write smoke app.toml: {error}"))?;
-    fs::copy(
-        repo_root.join("configs/categories/ai.toml.example"),
-        category_dir.join("ai.toml"),
-    )
-    .map_err(|error| format!("cannot copy smoke category config: {error}"))?;
+    let category = if postgres {
+        repo_root.join("tools/acceptance/fixtures/offline-category.toml")
+    } else {
+        repo_root.join("configs/categories/ai.toml.example")
+    };
+    fs::copy(category, category_dir.join("ai.toml"))
+        .map_err(|error| format!("cannot copy smoke category config: {error}"))?;
     Ok(())
 }
 
@@ -77,7 +84,7 @@ pub(crate) fn prepare_smoke_workspace(
 
 pub(crate) struct SmokeWorkspace {
     path: PathBuf,
-    dry_run: bool,
+    remove_on_drop: bool,
 }
 
 impl SmokeWorkspace {
@@ -90,8 +97,29 @@ impl SmokeWorkspace {
                 "rss-ai-news-acceptance-{label}-{}-{nonce}",
                 std::process::id()
             )),
-            dry_run,
+            remove_on_drop: !dry_run,
         }
+    }
+
+    /// Atomically claim a workspace before giving its identity to a child.
+    /// A name collision must not give this process ownership of the directory.
+    pub(crate) fn create(label: &str, dry_run: bool) -> std::io::Result<Self> {
+        let mut workspace = Self::new(label, true);
+        if !dry_run {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new().mode(0o700).create(&workspace.path)?;
+            }
+            #[cfg(not(unix))]
+            fs::create_dir(&workspace.path)?;
+            workspace.remove_on_drop = true;
+        }
+        Ok(workspace)
+    }
+
+    pub(crate) fn retain(mut self) {
+        self.remove_on_drop = false;
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -101,7 +129,7 @@ impl SmokeWorkspace {
 
 impl Drop for SmokeWorkspace {
     fn drop(&mut self) {
-        if !self.dry_run {
+        if self.remove_on_drop {
             drop(fs::remove_dir_all(&self.path));
         }
     }

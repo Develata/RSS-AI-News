@@ -1,15 +1,16 @@
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{fs, path::Path};
+
+mod case_index;
+pub(crate) use case_index::check_acceptance_documents;
 
 use serde_json::Value;
 
-pub(crate) fn assert_published_after(stdout: &str, expected: Option<&str>) -> Result<(), String> {
-    let envelope: Value = serde_json::from_str(stdout)
-        .map_err(|error| format!("recent-entries stdout is not JSON: {error}"))?;
-    if envelope.get("status").and_then(Value::as_str) != Some("success") {
-        return Err(format!("unexpected command status: {}", envelope["status"]));
+pub(crate) fn assert_published_after(
+    envelope: &Value,
+    expected: Option<&str>,
+) -> Result<(), String> {
+    if envelope["command"] != "recent-entries" || envelope["status"] != "success" {
+        return Err("expected a successful recent-entries result".into());
     }
     let actual = envelope
         .pointer("/summary/published_after")
@@ -26,31 +27,23 @@ pub(crate) fn assert_published_after(stdout: &str, expected: Option<&str>) -> Re
 
 /// CLI output contract (docs/plan/11 §5): stdout is exactly one JSON document
 /// and its `status` agrees with the process exit code.
-pub(crate) fn assert_single_json_document(
+pub(crate) fn parse_command_envelope(
     stdout: &str,
     truncated: bool,
     exit_code: i32,
-) -> Result<(), String> {
+) -> Result<Value, String> {
     if truncated {
         return Err("stdout exceeded the capture limit".to_string());
     }
-    let documents = serde_json::Deserializer::from_str(stdout)
-        .into_iter::<Value>()
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("stdout is not a JSON document stream: {error}"))?;
-    let [document] = documents.as_slice() else {
-        return Err(format!(
-            "expected exactly one JSON document on stdout, found {}",
-            documents.len()
-        ));
-    };
+    let document: Value = serde_json::from_str(stdout)
+        .map_err(|error| format!("expected exactly one JSON document on stdout: {error}"))?;
     let status = document.get("status").and_then(Value::as_str);
     let consistent = match exit_code {
         0 => matches!(status, Some("success" | "ok" | "warn")),
         _ => matches!(status, Some("fail" | "error")),
     };
     if consistent {
-        Ok(())
+        Ok(document)
     } else {
         Err(format!(
             "status {status:?} contradicts exit code {exit_code}"
@@ -78,49 +71,6 @@ pub(crate) fn check_tooling_dependency_boundary(repo_root: &Path) -> Result<(), 
             "acceptance tooling must not depend on product crates: {product_dependencies:?}"
         ))
     }
-}
-
-pub(crate) fn check_acceptance_documents(repo_root: &Path) -> Result<(), String> {
-    let root = repo_root.join("docs/acceptance-cases");
-    let mut files = Vec::new();
-    collect_markdown_files(&root, &mut files)?;
-    let mut invalid = Vec::new();
-    for path in files {
-        if path.file_name().and_then(|name| name.to_str()) == Some("README.md") {
-            continue;
-        }
-        let content = fs::read_to_string(&path)
-            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-        let valid_status = ["`passing`", "`partial`", "`regression`", "`deprecated`"]
-            .iter()
-            .any(|status| content.contains(status));
-        if !content.contains("## 当前状态") || !valid_status {
-            invalid.push(path.display().to_string());
-        }
-    }
-    if invalid.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "acceptance documents missing a valid current status: {invalid:?}"
-        ))
-    }
-}
-
-fn collect_markdown_files(root: &Path, output: &mut Vec<PathBuf>) -> Result<(), String> {
-    for entry in
-        fs::read_dir(root).map_err(|error| format!("cannot read {}: {error}", root.display()))?
-    {
-        let path = entry
-            .map_err(|error| format!("cannot read directory entry: {error}"))?
-            .path();
-        if path.is_dir() {
-            collect_markdown_files(&path, output)?;
-        } else if path.extension().and_then(|extension| extension.to_str()) == Some("md") {
-            output.push(path);
-        }
-    }
-    Ok(())
 }
 
 /// The workflow directory scanned for toolchain installs (every `*.yml` /
@@ -609,22 +559,21 @@ pub(crate) fn validate_version(version: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::assert_single_json_document;
+    use super::parse_command_envelope;
 
     #[test]
     fn single_json_document_contract() {
-        assert!(assert_single_json_document(r#"{"status":"success"}"#, false, 0).is_ok());
-        assert!(assert_single_json_document("{\"status\":\"fail\"}\n", false, 1).is_ok());
+        assert!(parse_command_envelope(r#"{"status":"success"}"#, false, 0).is_ok());
+        assert!(parse_command_envelope("{\"status\":\"fail\"}\n", false, 1).is_ok());
         // Two documents (the old doctor behaviour).
         assert!(
-            assert_single_json_document(r#"{"status":"fail"} {"status":"error"}"#, false, 1)
-                .is_err()
+            parse_command_envelope(r#"{"status":"fail"} {"status":"error"}"#, false, 1).is_err()
         );
         // Markdown before the envelope (the old rebuild-report behaviour).
-        assert!(assert_single_json_document("# Report\n{\"status\":\"ok\"}", false, 0).is_err());
+        assert!(parse_command_envelope("# Report\n{\"status\":\"ok\"}", false, 0).is_err());
         // Status contradicts exit code.
-        assert!(assert_single_json_document(r#"{"status":"success"}"#, false, 1).is_err());
-        assert!(assert_single_json_document(r#"{"status":"success"}"#, true, 0).is_err());
+        assert!(parse_command_envelope(r#"{"status":"success"}"#, false, 1).is_err());
+        assert!(parse_command_envelope(r#"{"status":"success"}"#, true, 0).is_err());
     }
 
     use std::fs;
@@ -633,11 +582,11 @@ mod tests {
 
     #[test]
     fn published_after_contract_distinguishes_default_and_explicit() {
-        let none = r#"{"status":"success","summary":{"published_after":null}}"#;
-        assert!(assert_published_after(none, None).is_ok());
-        assert!(assert_published_after(none, Some("2000-01-01T00:00:00Z")).is_err());
-        let some = r#"{"status":"success","summary":{"published_after":"2000-01-01T00:00:00Z"}}"#;
-        assert!(assert_published_after(some, Some("2000-01-01T00:00:00Z")).is_ok());
+        let none = serde_json::json!({"command":"recent-entries","status":"success","summary":{"published_after":null}});
+        assert!(assert_published_after(&none, None).is_ok());
+        assert!(assert_published_after(&none, Some("2000-01-01T00:00:00Z")).is_err());
+        let some = serde_json::json!({"command":"recent-entries","status":"success","summary":{"published_after":"2000-01-01T00:00:00Z"}});
+        assert!(assert_published_after(&some, Some("2000-01-01T00:00:00Z")).is_ok());
     }
 
     #[test]

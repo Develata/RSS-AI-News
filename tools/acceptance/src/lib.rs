@@ -114,6 +114,9 @@ pub struct StepReport {
     pub id: String,
     pub command: String,
     pub status: Status,
+    /// Process contract, available even in dry runs. Internal checks have
+    /// neither a process nor an expected exit.
+    pub expected_exit_code: Option<i32>,
     pub exit_code: Option<i32>,
     pub duration_ms: u128,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -181,6 +181,7 @@ impl<'a> LaneExecutor<'a> {
                 id: id.to_string(),
                 command: display,
                 status: Status::Planned,
+                expected_exit_code: Some(expected_exit),
                 exit_code: None,
                 duration_ms: 0,
                 stdout_tail: None,
@@ -212,20 +213,25 @@ impl<'a> LaneExecutor<'a> {
             command.env(key, value);
         }
 
-        match run_bounded(command, self.options.step_timeout) {
+        // Leave room for Docker's three-second stop grace and resource
+        // removal even when the smoke itself is given a one-second timeout.
+        let timeout = if always_run {
+            self.options.step_timeout.max(Duration::from_secs(15))
+        } else {
+            self.options.step_timeout
+        };
+        match run_bounded(command, timeout) {
             Ok(finished) => {
                 let code = finished.exit_code;
                 let passed =
                     !finished.timed_out && !finished.pipes_held && code == Some(expected_exit);
-                let safe_stdout = self.redact(&finished.stdout.text, envs);
-                let safe_stderr = self.redact(&finished.stderr.text, envs);
                 if !passed {
                     self.failed = true;
                 }
                 let error = if finished.timed_out {
                     Some(format!(
                         "timed out after {}s; process tree killed (best-effort)",
-                        self.options.step_timeout.as_secs()
+                        timeout.as_secs()
                     ))
                 } else if finished.pipes_held {
                     Some(
@@ -243,10 +249,11 @@ impl<'a> LaneExecutor<'a> {
                     } else {
                         Status::Failed
                     },
+                    expected_exit_code: Some(expected_exit),
                     exit_code: code,
                     duration_ms: started.elapsed().as_millis(),
-                    stdout_tail: (!passed).then(|| tail(&safe_stdout)),
-                    stderr_tail: (!passed).then(|| tail(&safe_stderr)),
+                    stdout_tail: (!passed).then(|| tail(&self.redact(&finished.stdout.text, envs))),
+                    stderr_tail: (!passed).then(|| tail(&self.redact(&finished.stderr.text, envs))),
                     error,
                 });
                 passed.then_some(ProcessOutput {
@@ -260,6 +267,7 @@ impl<'a> LaneExecutor<'a> {
                     id: id.to_string(),
                     command: display,
                     status: Status::Failed,
+                    expected_exit_code: Some(expected_exit),
                     exit_code: None,
                     duration_ms: started.elapsed().as_millis(),
                     stdout_tail: None,
@@ -288,6 +296,7 @@ impl<'a> LaneExecutor<'a> {
                 id: id.to_string(),
                 command: description.to_string(),
                 status: Status::Planned,
+                expected_exit_code: None,
                 exit_code: None,
                 duration_ms: 0,
                 stdout_tail: None,
@@ -312,11 +321,26 @@ impl<'a> LaneExecutor<'a> {
             id: id.to_string(),
             command: description.to_string(),
             status,
+            expected_exit_code: None,
             exit_code: None,
             duration_ms: 0,
             stdout_tail: None,
             stderr_tail: None,
             error,
+        });
+    }
+
+    pub(crate) fn skip(&mut self, id: &str, description: &str, reason: &str) {
+        self.steps.push(StepReport {
+            id: id.to_owned(),
+            command: description.to_owned(),
+            status: Status::Skipped,
+            expected_exit_code: None,
+            exit_code: None,
+            duration_ms: 0,
+            stdout_tail: None,
+            stderr_tail: None,
+            error: Some(reason.to_owned()),
         });
     }
 
@@ -352,6 +376,12 @@ fn apply_small_volume_cargo_defaults(program: &Path, command: &mut Command) {
         ("CARGO_BUILD_JOBS", "1"),
         ("CARGO_INCREMENTAL", "0"),
         ("CARGO_PROFILE_DEV_DEBUG", "0"),
+        // macOS can reject a stripped SQLx proc macro with a misaligned
+        // LINKEDIT string pool. Keep the application profile unchanged.
+        #[cfg(target_os = "macos")]
+        ("CARGO_PROFILE_DEV_BUILD_OVERRIDE_STRIP", "none"),
+        #[cfg(target_os = "macos")]
+        ("CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP", "none"),
     ] {
         if env::var_os(key).is_none() {
             command.env(key, default);
@@ -365,6 +395,28 @@ mod tests {
 
     use super::{ExecOptions, LaneExecutor};
     use crate::Status;
+
+    #[test]
+    fn low_resource_keeps_macos_build_dependencies_loadable() {
+        use std::{ffi::OsStr, process::Command};
+
+        let mut cargo = Command::new("cargo");
+        super::apply_small_volume_cargo_defaults(Path::new("cargo"), &mut cargo);
+        for key in [
+            "CARGO_PROFILE_DEV_BUILD_OVERRIDE_STRIP",
+            "CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP",
+        ] {
+            let default = cargo
+                .get_envs()
+                .find(|(name, _)| *name == key)
+                .and_then(|(_, value)| value);
+            let needed = cfg!(target_os = "macos") && std::env::var_os(key).is_none();
+            assert_eq!(default, needed.then_some(OsStr::new("none")), "{key}");
+        }
+        let mut cli = Command::new("rss-ai-news");
+        super::apply_small_volume_cargo_defaults(Path::new("rss-ai-news"), &mut cli);
+        assert_eq!(cli.get_envs().count(), 0);
+    }
 
     #[cfg(unix)]
     #[test]

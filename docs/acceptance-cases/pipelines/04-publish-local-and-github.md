@@ -16,6 +16,7 @@
 - **freeze**：将命中 `[publish].min_importance_score` × `include_unscored` × `candidate_window_hours` 的 article 冻结为 `publish_items`；
   - AI 路径：选 `ArticleState=ReadyForPublish`
   - AI-off 直通：`Persisted` article 在同 tx 内提升为候选（无需 ai_result）
+  - AI 开关两条路径与 settle 均以同一闭区间筛选来源时刻。无发布时间时取发现时间，SQLite 旧数据的时区偏移和亚毫秒精度参与比较。
   - 候选为空 → 返回 `SnapshotEmpty`（不算失败）；记录回到 `pending`、退还 attempt，同日后续运行有新候选时照常发布
 - **render**：snapshot_frozen → rendered；空 items 失败
 - **store-local**：写本地文件 + 推进 article 到 `Published`（无远端目标时）/ 保持文章不动（有远端目标待 push）；
@@ -124,6 +125,9 @@
 
 | 测试名 | 路径 | 覆盖标准 |
 |---|---|---|
+| `sqlite_publish_window_compares_source_instants_at_stored_precision` | `crates/storage/tests/publish_select_tests.rs` | 两种选稿、闭区间 ±1 ns、带偏移的发现时间 |
+| `pg_ai_selection_includes_the_exact_microsecond_boundary` | `crates/storage/tests/publish_record_pg_tests.rs` | PG16 精确命中来源时刻，下一微秒出窗；过滤高分拒稿，从两个同分的合格结果中读取较小 id 的摘要、标签和分数 |
+| `settle_uses_the_exact_source_instant_of_the_frozen_article` | `crates/storage/tests/publish_freeze_tests.rs` | 未决记录按同一纳秒边界查找，跨日后出窗 |
 | `init_creates_publish_record_returns_created_outcome` | `crates/runtime/tests/publish_freeze_tests.rs` | init happy |
 | `init_returns_already_exists_on_idempotency_key_conflict` | 同上 | 幂等键 |
 | `freeze_with_ai_path_inserts_publish_items_and_advances_record_to_snapshot_frozen` | 同上 | AI 路径 freeze |
@@ -421,6 +425,14 @@
 | `pg_claim_by_ids_skips_row_locked_by_another_transaction` | `crates/storage/tests/publish_record_pg_tests.rs` | PG 按 ID claim `SKIP LOCKED` 不阻塞 |
 | `publish_store_local_failure_is_reported_as_failure` | 同上 | 本地写失败 → exit 1 |
 
+## 按记录 ID 精确续跑（J-37）
+
+`publish --resume-record <ID>` 单独使用。真实 CLI 用临时 SQLite 库建立同日普通记录与带稿件的强制记录，在强制记录冻结后中断。改变分类显示名、Markdown 模板和路径模板后再次调用，验证仍按原路径、原标题与原模板渲染。在本地写入之前再次中断，此时可直接读取数据库内已登记的 Markdown。恢复成功时逐字节核对文件，`rebuild-report --publish-id <ID>` 的输出也须与文件完全一致。移走已发布的文件再运行精确续跑，验证回执仍带原记录 ID、规则版本、文章数与本地路径，文件保持缺失。同日期的普通记录始终保持原状态与尝试次数。
+
+升级前记录的夹具保留已冻结文章和中间状态。缺少原始渲染凭据时，CLI 退出 1，JSON 标明 `publish_resume_refused` 及记录 ID。程序没有生成日报，发布记录的状态、尝试次数、文章状态、记录数与渲染规则数保持原值。六种参数冲突分别验证退出 2、提示冲突及无数据库创建。真实 CLI 的本地用例见 [J-37 测试](../../../tests/user_journeys/resume_publish.rs)。
+
+对 `stored_local` 与 `failed` 两类带 `remote_write_unverified` 的记录，真实 GitHub 适配器连接本机 HTTP 替身。固定 HEAD 或路径历史有获授权的 blob 时，核对落库的提交 SHA、远端路径与文章终态；再次运行时连读取请求也为零。缺文件、同名异内容、候选歧义、缺授权或原始字节不符时，重复调用均明确拒绝。所有分支逐次检查远端写入为零、另一份日报及其文章未受影响；拒绝还要保留原尝试次数、候选及稿件归属。[远端续跑验收](../../../crates/runtime/tests/publish_remote_recovery/resume.rs)
+
 ## 当前状态
 
 `passing`
@@ -431,3 +443,7 @@
 - 状态机：[../../plan/08-state-machines.md](../../plan/08-state-machines.md)（PublishState）
 - 模板与 path：[../../plan/06-config.md](../../plan/06-config.md) §[publish.template]
 - 决策：`../../adr/0003-publish-snapshot-immutable.md`、`../../adr/0008-per-category-path-template.md`
+
+## 过期与归属
+
+[J-65、J-68](../../operations/user-journeys.md) 要求维护只处理明确处于交付前的过期记录。`screening::scheduled_retirement_keeps_history_and_allows_exactly_one_new_delivery` 另用真实 CLI 中断 force、排除显式日期、过期后重新选稿、检查历史、正文和再次发布。

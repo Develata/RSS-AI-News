@@ -4,6 +4,8 @@
 
 `rss-ai-news-acceptance` 是仓库级、Rust-native 的验收编排器。它把分散的 Cargo、CLI、SQLite、PostgreSQL、Docker 与 release identity checks 组织为可枚举、可单跑、可生成 JSON evidence 的 lanes；不复制业务实现，也不进入 production binary。
 
+用户操作的前置条件、反馈、数据变化及逐行测试凭据见[用户旅程矩阵](./user-journeys.md)。
+
 ## 架构边界
 
 - 位置：`tools/acceptance/`，作为 workspace tooling crate。
@@ -43,14 +45,47 @@ cargo acceptance run --lane release --expected-version 0.11.0
 
 `--lane` 可重复；显式 lanes 与 `--profile` 互斥。默认 profile 为 `local`。默认收集全部选中 lane 的结果；`--fail-fast` 可在首个失败后停止。
 
+### 一次性 PostgreSQL 全量验收
+
+在本地 Docker 和 Docker Compose 可用、允许绑定环回端口的环境执行下列命令。需要 Python 3.10+。目标为仓库外的新目录。
+
+```sh
+python3 -B tools/acceptance/full.py "$(mktemp -d)/evidence"
+```
+
+脚本先清除继承的数据库地址，生成 `plan.json`。随后用[独立 Compose 配置](../../tools/acceptance/fixtures/postgres.compose.yaml)和随机项目名启动 PostgreSQL 16 容器，仅映射至本机环回随机端口。它只用于迁移和深查，PG 存储和 CLI 旅程另用 Testcontainers 创建临时 PG16。脚本，用新凭据运行同一候选的 `cargo acceptance --format json run --profile full`，按确切容器 ID 清理。最后用 `.ci/check_acceptance_receipt.py` 对照计划检查六通道 `receipt.json`。输入范围、运行前后摘要、命令退出码、原始 JSON 摘要见脚本和 `run.json`。当 Docker 不能启动时仍收集其它通道，PG 缺少前提会失败，脚本退出非零。macOS 默认保留 release 构建依赖符号。显式设置 `CARGO_PROFILE_DEV_DEBUG=0` 时同样保留 dev 构建依赖符号，避免本机 SQLx 过程宏加载失败。
+
+每个通道在 `run.json` 的 `lanes` 下列出计划数、通过数、失败 ID、明确跳过的 ID 和未出现在回执中的 ID。最后一类常见于前提检查失败。重复或计划外步骤会使汇总失败。汇总只负责定位，放行还需全部通道、独立校验、输入一致性和一次性 PG 清理成功。清理失败时记录尚待核对的容器 ID，仍执行回执校验。
+
+### 历史 AI 回填
+
+[用户旅程表](./user-journeys.md)已有 68 条旅程，引用 180 个不同测试名。J-60 至 J-68 验证 Jev 筛稿、放行、诊断和过期快照归属。J-51 至 J-59 覆盖标签重入、输入缺失、重试、回退、租约、0014 与 0015 升降级、完整表清单和深度检查。每个通道只从自己的成功测试进程取证。
+
+| 可独立执行的通道 | 验证内容 |
+|---|---|
+| `sqlite` | `sqlite-journey-tests` 从旅程表生成去重排序后的 `--exact` 列表，运行 12 条旅程的 24 个测试。`ai-backfill-blocked` 另用发布版 CLI 和临时库，检查地址漂移、误标普通任务、重启、请求重建和定义损坏。另有 `jev-observe-query` 检查只读统计的分母与去重，`stale-snapshot-batch` 检查分类限额和目标时区跨日。均无需监听端口。 |
+| `workspace` | 全工作区测试照常执行。`ai-backfill-probe` 用临时 SQLite 和环回 HTTP 接收实际发送的请求，核对两轮请求体与版本、队列及逐次尝试摘要，验证另一分类的普通任务与旧任务阻断。`ai-delivery-probe` 对照尝试日志故障与实际收件，并拦截 307 二次转发。`jev-screening-probe` 在同批合成文章上对照 Jev、LLM、数据库和本地成稿。模拟传输不能替代实际收件。 |
+| `postgres` | `postgres-storage-tests` 独立核对 J-58 的 0014 与 0015 升级、保护性拒绝降级、可降级场景与再升级。`postgres-journey-tests` 为实际 CLI 在 PG16 上运行的旅程取证。 |
+
+六通道当前共 156 步，含 68 条用户旅程。独立核对时，用同一构建目录执行以下脚本。保留 JSON 时将标准输出写到仓库外的独立文件。随机端口的环回 HTTP 不涉及付费模型。
+
+```sh
+cargo build --release --locked --bin rss-ai-news
+for probe in ai_backfill ai_backfill_blocked pinned_delivery jev_screening jev_observe stale_snapshots; do
+  python3 -B "tools/acceptance/probes/$probe.py" "${CARGO_TARGET_DIR:-target}/release/rss-ai-news" || exit 1
+done
+```
+
+运行 `python3 -B tools/acceptance/probes/ai_backfill.py target/release/rss-ai-news` 可单独查看 HTTP 实收明细。无环回权限时可运行 `python3 -B tools/acceptance/probes/ai_backfill_blocked.py target/release/rss-ai-news` 复核阻断和数据保留。静态通道另跑回执、一次性数据库和前提失败反例。若 `docker info` 失败，相关通道停止后续构建与测试。未指定 `--fail-fast` 时其余通道继续。
+
 ## Profiles 与 lanes
 
 | Lane | local | full | 责任 |
 |---|---:|---:|---|
 | `static` | ✓ | ✓ | rustfmt、Clippy、rustdoc（`RUSTDOCFLAGS=-D warnings`）、swallowed-error、dependency policy、release 镜像策略脚本测试（含真实适配器 `release-registry.sh` 的 stub-curl + stub-docker 用例，需 `jq`；GitHub `ubuntu-latest` runner 预装）、GitHub Release 策略脚本测试（`release-github`，假 GitHub）、scheduler entrypoint 测试、工具链 pin 一致性（`toolchain-pins`） |
-| `workspace` | ✓ | ✓ | workspace locked build/test |
-| `sqlite` | ✓ | ✓ | release binary、SQLite migrate run/check、CLI contract smokes |
-| `postgres` |  | ✓ | storage `--ignored`（只跑 PG / Docker 用例，普通用例由 workspace lane 覆盖）与 CLI migrate parity；要求 `DATABASE_URL` + Docker |
+| `workspace` | ✓ | ✓ | workspace locked build/test、公开命令清单与逐旅程测试结果 |
+| `sqlite` | ✓ | ✓ | release binary、SQLite migrate run/check、离线具名旅程、回填阻断和 CLI 输出检查 |
+| `postgres` |  | ✓ | 存储层 PostgreSQL 测试、具名真实 CLI 用户旅程、migrate 与 doctor 深度诊断。要求一次性 PostgreSQL 的 `DATABASE_URL` 与 Docker；故障恢复旅程自建 PG 16 容器 |
 | `docker` |  | ✓ | runtime/debug/scheduler build 与 container smokes |
 | `release` | ✓ | ✓ | workspace/lock/binary/README/version identity、部署镜像版本（compose `RSS_AI_NEWS_VERSION` 默认值与部署文档示例，`deployment-versions`；compose 另单独校验
 `services.rss-ai-news-scheduler.image` 的实际值必须恰为 `ghcr.io/develata/rss-ai-news:${RSS_AI_NEWS_VERSION:-<候选>}-scheduler`，
@@ -61,9 +96,13 @@ cargo acceptance run --lane release --expected-version 0.11.0
 `${{ env.RUST_TOOLCHAIN }}` 输入查不出；后者只认本仓库的块状写法，行内映射、anchor / merge key、`x-*` 扩展字段可以让扫描
 读到的值与 `docker compose config` 实际解析出的服务镜像不同。这类改动靠 review 拦截。
 
+Docker 通道的 `docker-rollback-runbook` 从排障手册直接读取两段回滚命令，在临时 Compose 服务中执行。它核对所选 SQLite 库、每次维护的独立 JSON 和退出码、带空格和中文的报告文件哈希，以及文件缺失时的非零回执。[回滚证明脚本](../../docker/runbook-compose-test.py)
+
 ## CLI JSON 输出契约 gate
 
-SQLite lane 用真实 release binary 运行三条无网络命令，断言 stdout **恰好一个 JSON 文档**且
+`full` 的 PostgreSQL smoke 使用调用者提供的一次性 `DATABASE_URL`。workspace 测试子进程将该变量设为空，使各用例使用自己的数据库夹具。专门验收数据库覆盖规则的用例仍自行设置显式 URL。
+
+SQLite lane 用真实 release binary 运行八条无网络 JSON 用例，断言 stdout **恰好一个 JSON 文档**且
 `status` 与退出码一致（见 [plan/11 §5](../plan/11-error-and-recovery.md)）：
 
 | step | 命令 | 期望退出码 |
@@ -73,6 +112,8 @@ SQLite lane 用真实 release binary 运行三条无网络命令，断言 stdout
 | `json-contract-rebuild-report-missing` | `--category ai rebuild-report --publish-id 999999` | 1 |
 
 smoke 配置的 `local_output_dir` 被改写到一次性工作区内，任何 publish smoke 都不写仓库目录。
+
+其余五条分别检查 `publish-audit-empty`、`publish-audit-refused`、`publish-maintenance-clean`、`backfill-extract-empty` 和 `replay-missing-artifact`。每条根据固定输入断言命令名以及 summary 或 errors 中的具体字段。stdout 被截断、多出第二个 JSON 文档或退出码与反馈矛盾均为失败。
 
 ## `recent-entries` opt-in gate
 
@@ -96,17 +137,19 @@ SQLite lane 必须用真实 release binary 验证两种调用：
 - child Cargo 默认沿用 Cargo 自身设置，与日常开发构建共享 target 缓存。`--low-resource` 显式启用
   `CARGO_BUILD_JOBS=1`、`CARGO_INCREMENTAL=0`、`CARGO_PROFILE_DEV_DEBUG=0`，用于小 volume 降低并行 linker
   与 incremental artifacts 的资源峰值；它会改变 Cargo 指纹、触发全量重编，调用方已显式设置同名变量时不覆盖。
+  macOS 的 `--low-resource` 另外为构建依赖设置 `CARGO_PROFILE_DEV_BUILD_OVERRIDE_STRIP=none` 和 `CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=none`，不改变产品的符号剥离设置。
   实测（本机、依赖已缓存、仅重编 workspace crates）：`static+sqlite+release` 由强制串行时的 821s 降至 114s。
 - 子进程输出按流只保留末尾 4 MiB（截断时标记，契约检查拒绝截断输出）；每个 step 有墙钟上限
   `--step-timeout-secs`（默认 3600），超时即按 POSIX `ps -A -o pid= -o ppid=` 快照自底向上 best-effort 杀掉该 step 的进程树并判失败
-  （Linux / macOS；Windows 仅杀直接子进程）。子进程退出后若有遗留后台进程占住输出管道，管道等待在 deadline 后
+  （Linux / macOS；Windows 仅杀直接子进程）。独立 Docker 清理步骤至少保留 15 秒用于停机和移除网络，即使普通步骤的上限更短。子进程退出后若有遗留后台进程占住输出管道，管道等待在 deadline 后
   另给约 2 秒宽限（清理本身不另设硬上限），随后判 `pipes_held` 失败并保留已读输出；该遗留进程已脱离进程树，
   不会被杀。docker lane 等待 scheduler smoke job 时的每次 `docker logs --tail 200` 轮询也走同一受限执行
   （上限取 75 秒总期限剩余时间与 `--step-timeout-secs` 的较小者），卡住的轮询不会越过期限与 cleanup（R3-15）。
-  `docker-scheduler-job-contract` 只看期限内是否见到标记（R3G-S15）：一次轮询只有未超时、且在总期限之前返回时，其输出中的
+  `docker-scheduler-job-contract` 只看期限内是否见到标记（R3G-S15）：一次轮询只有退出 0、管道已关闭、未超时且在总期限之前返回时，其输出中的
   标记才算数（受限执行每 50 ms 先查退出再查超时，期限刚过时退出的轮询仍会报告未超时，R4-8）；失败时再读一次 `docker logs --tail 50`（限 10 秒）
-  放进错误信息，仅作诊断，不参与判定（原先期限后的无界 `docker-scheduler-logs` step 已移除）。子进程与 runner 同一进程组，
-  终端 Ctrl-C 会一并终止正在运行的构建。
+  放进错误信息，仅作诊断，不参与判定（原先期限后的无界 `docker-scheduler-logs` step 已移除）。
+  连接终端时保留前台进程组，Ctrl-C 同时送达正在运行的构建。三个标准流均未连接终端时，Unix 子进程使用独立进程组；超时还会在回收直接子进程前通知该组，覆盖 `ps` 不可用时的同组后代。自行脱离该组的进程仍受快照能力限制。
+  只有容器启动命令成功后才轮询任务日志。
 - 产品 CLI smoke 在一次性工作区内运行（`cwd` 为该目录，不读仓库根 `.env`），并清除产品固定读取的环境变量
   （`DATABASE_URL`、`OPENAI_API_KEY`、`OPENAI_BASE_URL`、`GITHUB_TOKEN`、`RSSHUB_*`、`HTTP(S)_PROXY`）；
   分类 `api_key_env` 引用的动态变量不在清除范围内（smoke 配置不启用该覆盖，也不执行 AI）。postgres lane
@@ -119,7 +162,11 @@ SQLite lane 必须用真实 release binary 验证两种调用：
 
 ## CI 与 release
 
-CI 仍以 `.github/workflows/ci.yml` 的三个并行 jobs 为执行真相源：`test`（static + workspace）、`test-pg`（postgres + sqlite + release）与 `docker-build`（覆盖 docker lane）。Tag 前必须：
+CI 仍以 `.github/workflows/ci.yml` 的三个并行 jobs 为执行真相源：`test`（static + workspace）、`test-pg`（postgres + sqlite + release）与 `docker-build`（覆盖 docker lane）。前两个 job 将 JSON 计划和执行回执一起保存为 artifact（名称含本次 checkout 对应的 GitHub SHA 与 run attempt），有失败步骤也保存。docker-build 在 job 日志中保留 Compose 与镜像 smoke 的结果。
+
+两个上传 JSON 的 Ubuntu job 都先用同一候选 runner、同一组通道生成 dry-run 计划，再实际执行。校验脚本要求版本相同、通道与步骤顺序、步骤 ID、命令及参数与计划一致，并逐项通过。只允许执行器生成的容器和镜像名中的进程号、临时目录名中的进程号与时间戳跨次改变，同一轮内各步必须保持一致。脱敏的环境变量按键名核对。每个步骤保留 `expected_exit_code` 和 `exit_code`。计划中实际退出码为空，执行时须匹配计划的整数退出码，内部检查两项均为空。带错误的通过回执会被拒绝。旅程回执还要保留 `command` 中的具名测试清单，与计划及当前旅程表逐项一致。旧版精简回执只供历史查阅。每条旅程之前必须有成功的对应测试进程。SQLite 的精确测试名过滤列表另与旅程表核对。删掉 PostgreSQL 旅程、拿另一通道的 ID 替代，都会使校验失败。Docker 镜像 CI job 用 buildx、容器 smoke 和 Compose 日志验收。执行失败时仍尝试校验与上传，保留失败退出码。可用 `python3 -B .ci/test_acceptance_receipt.py` 单跑反例。[CI 回执校验器](../../.ci/check_acceptance_receipt.py)
+
+Tag 前必须：
 
 1. 在 candidate commit 运行 `local` profile；
 2. push candidate commit，确认 exact-SHA 三个 CI jobs 全绿（由 CI 执行 PG/Docker lanes）；

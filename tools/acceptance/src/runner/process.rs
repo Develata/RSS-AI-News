@@ -8,8 +8,8 @@
 //! - A timed-out step is killed together with its descendants, best-effort
 //!   (Unix: found from one POSIX `ps -A -o pid= -o ppid=` snapshot per
 //!   round), so no orphan `rustc`/`cargo` keeps running.
-//! - Children stay in the runner's process group, so a terminal Ctrl-C (sent
-//!   to the foreground group) stops them together with the runner.
+//! - Terminal runs share the foreground group for Ctrl-C. Non-interactive
+//!   Unix steps own a process group so timeouts also work without a ps snapshot.
 //! - `run_bounded` always reaps the child before returning. The pipe wait gets
 //!   ~2 s of grace past the deadline (cleanup itself is not separately
 //!   bounded), so the step returns even when a leftover background process keeps
@@ -61,6 +61,18 @@ pub(crate) fn run_bounded(mut command: Command, timeout: Duration) -> io::Result
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    let isolated = {
+        use std::{io::IsTerminal, os::unix::process::CommandExt};
+        let terminal =
+            io::stdin().is_terminal() || io::stdout().is_terminal() || io::stderr().is_terminal();
+        if !terminal {
+            command.process_group(0);
+        }
+        !terminal
+    };
+    #[cfg(not(unix))]
+    let isolated = false;
     let mut child = command.spawn()?;
     let stdout = child.stdout.take().map(spawn_reader);
     let stderr = child.stderr.take().map(spawn_reader);
@@ -71,7 +83,7 @@ pub(crate) fn run_bounded(mut command: Command, timeout: Duration) -> io::Result
             break (status, false);
         }
         if Instant::now() >= deadline {
-            kill_tree(&mut child);
+            kill_tree(&mut child, isolated);
             break (child.wait()?, true);
         }
         thread::sleep(POLL_INTERVAL);
@@ -172,7 +184,7 @@ fn spawn_reader(mut stream: impl Read + Send + 'static) -> Reader {
     Reader { buffer, done }
 }
 
-fn kill_tree(child: &mut Child) {
+fn kill_tree(child: &mut Child, isolated: bool) {
     // Descendants first (deepest last in the list, killed first) while the
     // child is still alive, so none is re-parented away from the tree; repeat
     // to catch processes forked during the previous round.
@@ -195,6 +207,23 @@ fn kill_tree(child: &mut Child) {
             }
         }
     }
+    // Only signal a group created for this command, before the group
+    // leader is reaped and its pid could be reused. A restricted host may
+    // have no ps at all. Keep the single-child fallback on every platform.
+    #[cfg(unix)]
+    if isolated {
+        let group = format!("-{}", child.id());
+        if let Err(error) = Command::new("kill")
+            .args(["-KILL", &group])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            eprintln!("acceptance: failed to signal step group {group}: {error}");
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = isolated;
     if let Err(error) = child.kill() {
         eprintln!("acceptance: failed to kill timed-out child: {error}");
     }
@@ -288,11 +317,22 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
 
         let grandchild = std::fs::read_to_string(&pid_file).unwrap();
-        let alive = Command::new("kill")
-            .args(["-0", grandchild.trim()])
-            .status()
-            .unwrap()
-            .success();
+        // Group termination can leave a briefly unreaped orphan. The pipe
+        // must already be closed and the process must actually disappear.
+        assert!(!finished.pipes_held);
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let alive = loop {
+            let running = Command::new("kill")
+                .args(["-0", grandchild.trim()])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            if !running || std::time::Instant::now() >= deadline {
+                break running;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(!alive, "grandchild {grandchild} survived the timeout");
     }

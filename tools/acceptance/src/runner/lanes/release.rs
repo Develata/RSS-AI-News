@@ -70,11 +70,13 @@ pub(super) fn run(executor: &mut LaneExecutor<'_>) {
 
 pub(super) fn verify_binary_identity(executor: &mut LaneExecutor<'_>, binary: &Path) {
     let version = executor.command("binary-version", binary, &strings(["--version"]), &[], 0);
-    if let Some(output) = version {
-        let expected = format!("rss-ai-news {}", executor.expected_version());
-        executor.check(
-            "binary-version-contract",
-            "release binary --version matches candidate version",
+    let expected = format!("rss-ai-news {}", executor.expected_version());
+    super::check_output(
+        executor,
+        "binary-version-contract",
+        "release binary --version matches candidate version",
+        version,
+        |output| {
             (output.stdout.trim() == expected)
                 .then_some(())
                 .ok_or_else(|| {
@@ -83,8 +85,8 @@ pub(super) fn verify_binary_identity(executor: &mut LaneExecutor<'_>, binary: &P
                         output.stdout.trim(),
                         expected
                     )
-                }),
-        );
-    }
+                })
+        },
+    );
     executor.command("binary-help", binary, &strings(["--help"]), &[], 0);
 }

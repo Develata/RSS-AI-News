@@ -63,7 +63,25 @@ jobs:
       # static first, so fmt / clippy findings lead the log: fmt, clippy
       # -D warnings, swallowed-error gate, dependency policy, tooling boundary,
       # acceptance-case status; then the locked workspace build and tests.
-      - run: cargo acceptance run --lane static --lane workspace
+      - name: Test acceptance receipt checks
+        run: python3 -B .ci/test_acceptance_receipt.py
+      - name: Run acceptance and retain step results
+        shell: bash
+        run: |
+          args=(--lane static --lane workspace)
+          cargo acceptance --format json run "${args[@]}" --dry-run > "$RUNNER_TEMP/acceptance-plan.json"
+          result=0
+          cargo acceptance --format json run "${args[@]}" | tee "$RUNNER_TEMP/acceptance.json" || result=$?
+          python3 .ci/check_acceptance_receipt.py "$RUNNER_TEMP/acceptance.json" "$RUNNER_TEMP/acceptance-plan.json" static workspace
+          exit "$result"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: success() || failure()
+        with:
+          name: acceptance-workspace-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/acceptance.json
+            ${{ runner.temp }}/acceptance-plan.json
+          if-no-files-found: error
 
   # postgres: the ignored (PG / Docker) storage tests (--ignored; the normal
   # ones run in the workspace lane) plus CLI migrate run/check
@@ -104,7 +122,23 @@ jobs:
       # Storage PG tests stay --test-threads=1: measured 108s vs 99s at 4
       # threads (per-binary container/schema setup dominates, and Cargo runs
       # test binaries serially), not worth the extra contention risk.
-      - run: cargo acceptance run --lane postgres --lane sqlite --lane release
+      - name: Run acceptance and retain step results
+        shell: bash
+        run: |
+          args=(--lane postgres --lane sqlite --lane release)
+          cargo acceptance --format json run "${args[@]}" --dry-run > "$RUNNER_TEMP/acceptance-plan.json"
+          result=0
+          cargo acceptance --format json run "${args[@]}" | tee "$RUNNER_TEMP/acceptance.json" || result=$?
+          python3 .ci/check_acceptance_receipt.py "$RUNNER_TEMP/acceptance.json" "$RUNNER_TEMP/acceptance-plan.json" postgres sqlite release
+          exit "$result"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: success() || failure()
+        with:
+          name: acceptance-storage-release-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/acceptance.json
+            ${{ runner.temp }}/acceptance-plan.json
+          if-no-files-found: error
 
   docker-build:
     name: docker build smoke
@@ -183,6 +217,10 @@ jobs:
             echo "::error::scheduler did not run the job with its argv intact"
             exit 1
           fi
+      - name: verify scheduler file mode through Compose
+        run: sh docker/scheduler-compose-test.sh rss-ai-news:scheduler
+      - name: verify rollback receipts and report hashes through Compose
+        run: python3 -B docker/runbook-compose-test.py rss-ai-news:scheduler
       # validate-config 不需要外部凭据；只需要示例 config 触发 W3 fail-fast 校验。
       # 容器启动 + 配置加载 + 错误退出码 78 (ConfigError) 一并被 smoke 覆盖。
       - name: prepare smoke config

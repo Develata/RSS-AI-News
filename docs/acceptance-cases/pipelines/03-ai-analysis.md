@@ -114,10 +114,15 @@ AI-off 直通模式跳过整段。
 | `render_does_not_break_utf8_at_boundary` | 同上 | UTF-8 边界 |
 | `render_does_not_re_substitute_placeholders_inside_replaced_content` | 同上 | placeholder 不二次替换 |
 | `ai_result_unique_tuple_duplicate_returns_none_via_repo` | `crates/storage/tests/dedup_tests.rs` | `(article_id, prompt_version_id)` 唯一 |
+| `pinned_attempts_reconstruct_the_same_requests_and_apply_the_current_threshold` | `crates/runtime/tests/ai_pinned_tests.rs` | 回退、重试和执行时门槛 |
+| `failed_attempt_journal_distinguishes_no_send_from_lost_response_receipt` | 同上 | 登记失败不发请求，回执丢失留下 unknown，过期才恢复 |
+| `missing_input_cannot_turn_an_experiment_into_a_live_call` | 同上 | 误标普通任务且缺输入时仍阻断 |
 
 ## 当前状态
 
-`passing`
+`partial`
+
+固定输入的离线模型测试与服务端收件分开验收。`ai-delivery-probe` 核对 307 不转发、发送前登记失败零收件、丢失回执有一次收件且状态未知。`jev-screening-probe` 对照同批真实环回请求与本地发布结果。真实 Jev 召回与计费仍待观察。见[用户旅程](../../operations/user-journeys.md)。
 
 ## 相关文档
 
@@ -125,3 +130,7 @@ AI-off 直通模式跳过整段。
 - 状态机：[../../plan/08-state-machines.md](../../plan/08-state-machines.md)（ArticleState / AiResultState）
 - 回放：[../../plan/10-replay-and-backfill.md](../../plan/10-replay-and-backfill.md) §replay-ai / §backfill-ai
 - 配置：[../../plan/06-config.md](../../plan/06-config.md) §[ai] × include_unscored 真值表
+
+## 可选 Jev 正式筛稿
+
+[J-60 至 J-64、J-66 和 J-67](../../operations/user-journeys.md) 列出完整测试名。检查强制跳过、观察与原子回滚、定向请求额度、未路由来源、限流、跨进程额度和审批漂移。缺省仍全部进入生成路径。证据保留与回滚见 J-57 和 J-58。PG16 和真实提供方的验收单独记录。

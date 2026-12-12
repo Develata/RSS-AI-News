@@ -5,10 +5,10 @@
 按时间窗 + 目标段重做线上业务：
 - `--target extract`：把窗内（UTC 日历日，`--date-from` 与 `--date-to` 当天都含）`Failed` 的 `FeedEntry` 重置回 `PendingFetch`（`FallbackPersisted` 不重置），
   等待下一次 ingest / extract 重做；给了全局 `--category` 时只处理该分类（条目所属 source 的分类），不给时全部分类（DR-S7b）
-- `--target ai`：`get_or_create` 一行 `rule_versions(kind='prompt')`（已有 active 时为 `pending`，不激活），
+- `--target ai`：登记或复用 `rule_versions(kind='prompt')` 及实验定义，始终保持 `pending`，
   对窗内**所选分类**（全局 `--category`，单分类时可省略）的非 retired article 批量插入新 prompt_version 的
   `Pending` ai_result（不动旧 ai_result），仍为 `Persisted` 的 article 同事务推进到 `AiPending`；文章按来源条目的
-  source 归属分类（DR-S7）。模型取全局，见 [plan/10 §5.2](../../plan/10-replay-and-backfill.md) 已知限制
+  source 归属分类（DR-S7）。模型依次取命令行、分类和全局配置。详见 [plan/10 §5.2](../../plan/10-replay-and-backfill.md)
 
 与 `reindex` 的边界：`backfill` 重做业务，**不**算法升级；`reindex` 升级算法 → 重算字段。
 
@@ -36,7 +36,12 @@
   保留结果都没有分数的改为 `AiDone`，门槛为 0 也是；修复后的 `ReadyForPublish` 都能被选稿选中（DR-R8-3，两方言）
 - summary（pretty/JSON）输出 prompt_version_id / tag / model_id / inserted / conflict 计数
 
+新实验保留原始模板、标题、截断正文和完整请求链。无原始输入或实验来源矛盾时不得采用现场模板。重复执行时保留任务和输入，定义变化时拒绝同标签复用。对应[旅程 J-51 至 J-58](../../operations/user-journeys.md)。
+
 ### 失败条件（failure path）
+
+- 回填实验缺少有效服务地址、显式标签为空白或使用保留值 `default` 时，退出 1 且不打开写库。入队无需 API 密钥。
+- AI 多分类未选择目标、提取指定未知分类时，在创建 SQLite 文件或执行迁移前报告分类错误。
 
 - DB 写失败透传为 `RuntimeError::Storage`，exit 1
 - `--target extract --repair-publish-skipped` / `--target ai --include-legacy-discovered` → exit 2，
@@ -91,12 +96,26 @@
 | `backfill_summary_pretty_renders` | `crates/cli/tests/w9c_cli_tests.rs` | summary pretty |
 | `backfill_summary_serializes_inserted_count` | 同上 | summary JSON |
 
+真实 CLI 用例 `an_invalid_backfill_category_leaves_storage_unopened`（`tests/user_journeys.rs`）同时检查错误反馈和数据库文件。
+
+### 跨进程恢复和日期边界
+
+[用户旅程 J-45 至 J-50](../../operations/user-journeys.md) 分别在 SQLite 和独立 PG16 环境执行 [真实 CLI 用例](../../../tests/user_journeys/backfill.rs)。注入第二次写入失败，检查提取操作的完整回滚和 AI 操作按篇提交的前缀。另用正、负偏移构造与目标日相交的四个时刻，除回执计数外核对入队 ID、跳过修复结果、另一个分类以及重复执行的增量。
+
+[双分类探针](../../../tools/acceptance/probes/ai_backfill.py)记录服务实际收到的模型与消息，校对版本指纹、当前模板、回退、重试和旧任务。它对实际收到的请求字节与入队、尝试摘要逐一比对。[离线阻断探针](../../../tools/acceptance/probes/ai_backfill_blocked.py)另验地址变化、误标普通任务、重启和输入损坏。
+
 ## 当前状态
 
-`passing`
+`partial`
+
+[发送探针](../../../tools/acceptance/probes/pinned_delivery.py)按实际 HTTP 收件路径、任务状态及尝试表区分未发送、回执未知和重定向。PG16 迁移与并发另由存储和 CLI 旅程验证。服务商侧是否恰好执行一次仍无法确认。固定输入契约与旧数据处置见 [plan/10 §5.2](../../plan/10-replay-and-backfill.md)。
 
 ## 相关文档
 
 - 设计：[../../plan/10-replay-and-backfill.md](../../plan/10-replay-and-backfill.md) §backfill
 - 状态机：[../../plan/08-state-machines.md](../../plan/08-state-machines.md)
 - AI prompt versioning：[../../plan/03-ai.md](../../plan/03-ai.md)
+
+## 重新放行
+
+[J-60、J-66](../../operations/user-journeys.md) 使用 `--rescreened-only`。分类与日期条件在选择时生效，强制拦截、未发布及不存在 AI 行在写事务内复核。第二次调用扫描 0 篇，不改已发布文稿。

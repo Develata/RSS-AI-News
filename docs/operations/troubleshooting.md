@@ -52,6 +52,26 @@ rss-ai-news -o json doctor      # JSON 输出便于 grep / 管道
 - `max_input_chars` 截断破坏关键上下文 → 调大或改 prompt 让模型在前文给结论
 - 模型本身被替换且 API schema 变化 → 切回旧模型或加适配
 
+### ai_input_blocked
+
+先看 `ai-run` 的 `summary.process_input_blocked` 和 `errors`。本次被阻断的任务未发送请求，不消耗这次尝试。它仍为 pending，现有已完成任务和未受影响的分类可以继续。以下只读查询适用于已升级到 0014 的两种数据库，避免将模板和文章正文写入排障记录。
+
+```sql
+SELECT fs.category_key, r.id, r.article_id, r.prompt_version, r.input_origin,
+       r.input_block_reason, r.attempt_count, r.lease_owner
+FROM article_ai_results r
+JOIN articles a ON a.id = r.article_id
+JOIN feed_entries fe ON fe.id = a.origin_feed_entry_id
+JOIN feed_sources fs ON fs.id = fe.source_id
+WHERE r.input_block_reason IS NOT NULL
+ORDER BY fs.category_key, r.id
+LIMIT 100
+```
+
+- 地址不符时恢复原分类服务地址。原备用链所需租约超过预算时减小 `ai-run --batch-size` 或核对 `lease.ai_duration_seconds`。重启后先复核，满足条件的行会重新进入领取范围。
+- 若原始输入丢失或内容损坏，先核对备份。不要用当前内容补写原始摘要，也不要改成普通任务。只有模板指纹的旧实验无法还原原始输入。确认需要新实验时，用新标签和明确的分类、日期窗口重新入队。新实验不会清除旧阻断，后续运行仍可能返回 1。
+- 检查 `ai_backfill_attempts` 时，`unknown` 表示调用结局不确定。发送前登记失败没有该次尝试记录。登记后进程中断、应答丢失或回执写入失败时，记录可能仍为 unknown。核对提供方记录和过期租约后再决定恢复方式。
+
 ### 4. publish 远端 422 lost-update
 
 `publish_many` 有内置一次重试（详见 [../adr/0003-publish-snapshot-immutable.md](../adr/0003-publish-snapshot-immutable.md)
@@ -151,14 +171,7 @@ WHERE target_kind = 'article' AND target_id = ?;
 
 ## metrics 查询
 
-`--metrics-bind 127.0.0.1:9090` 启动后 `curl http://127.0.0.1:9090/metrics`。
-
-关注指标（命名 prefix `rss_ai_news_`）：
-- `*_total{stage=...,category=...}` — 各段的成功 / 失败 / dedup 计数
-- `*_duration_seconds_bucket{...}` — histogram
-- `*_lease_held{...}` — gauge：当前持有的 lease 数
-
-详见 [../plan/07-observability.md](../plan/07-observability.md) §4 metrics。
+对 `ingest` 或 `run` 显式传入 `--metrics-bind 127.0.0.1:9090`，在运行期间用 `curl http://127.0.0.1:9090/metrics` 查看进度。若一个来源已结束，先对照 `rss_entry_discovered_total` 和 `rss_entry_inserted_total` 判断新增量。抽取领取后，`rss_extract_claimed_total` 会先增长；下载、持久化和去重有结果时，`rss_extract_entries_total` 再按结局递增。延后重试见 `outcome="retryable_failed"`。单次运行的动态计数须结合结束回执、数据库与后续运行判断长期积压。[指标口径和生命周期](../plan/07-observability.md#4-metrics)
 
 ## 升级 / 回滚清单
 
@@ -688,7 +701,7 @@ shell 单词，只复制粘贴它。先用同一个 `<ID>` 跑上面的控制字
       ```sh
       n=1; while [ -e "maintenance-$n.json" ]; do n=$((n + 1)); done
       rc=0
-      COMPOSE_STATUS_STDOUT=0 docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T \
+      docker compose --progress quiet -f docker-compose.scheduler.yml run --rm --no-deps -T \
         --entrypoint /usr/local/bin/rss-ai-news rss-ai-news-scheduler --config-dir /app/configs --output-format json \
         publish-maintenance </dev/null >"maintenance-$n.json" || rc=$?
       printf '%s\n' "$rc" >"maintenance-$n.exit"
@@ -697,7 +710,7 @@ shell 单词，只复制粘贴它。先用同一个 `<ID>` 跑上面的控制字
       最终权限（沿用被替换文件的权限）、fsync 与内容核对；只处理本地文件，不访问 GitHub；按正常写入路径打开数据库。`-T` 不分配
       终端，stdout 里只有 JSON（日志在 stderr）；`</dev/null` 让 compose 不去读终端里接着粘贴进来的行（否则它会把下一行
       保存退出码的那一行当作容器的输入吞掉）；`|| rc=$?` 让 shell 开着 `set -e`（`errexit`）时也不会在预期的 exit 1 处直接退出，
-      退出码照样写进 `.exit`；`COMPOSE_STATUS_STDOUT=0` 让 Compose 自己的状态输出留在 stderr，不混进 JSON（DR-R16-2）；全局 flag `--output-format` 写在子命令**之前**，写在后面会以参数错误 exit 2
+      退出码照样写进 `.exit`；全局选项 `--progress quiet` 抑制 Compose 进度输出，服务继续使用身份核对时的环境变量解析数据库地址（DR-R16-2）；全局 flag `--output-format` 写在子命令**之前**，写在后面会以参数错误 exit 2
       （DR-R14-1）。必须 **exit 0**（`maintenance-$n.exit` 是 `0`，JSON 的 `summary.pending_renames_left` 是 `[]`）才继续。
       exit 1 时 `summary.pending_renames_left[]` 每条给出 `publish_record_id`、`local_path`（P）、`temp_path`（T）、`reason`、
       `detail`，`report_missing` 还有 `hint`；按 `reason` 处理，下面引用的消息都是 `detail`。判断与取证都读**这一次**保存的输出：
@@ -887,7 +900,7 @@ shell 单词，只复制粘贴它。先用同一个 `<ID>` 跑上面的控制字
               ```sh
               v=before   # 第二次写 v=after
               rc=0
-              COMPOSE_STATUS_STDOUT=0 docker compose -f docker-compose.scheduler.yml run --rm --no-deps -T \
+              docker compose --progress quiet -f docker-compose.scheduler.yml run --rm --no-deps -T \
                 --entrypoint /usr/bin/perl rss-ai-news-scheduler \
                 -ne 'chomp; $n++; system("sha256sum", "--", pack("H*", $_)) == 0 or $bad++; END { exit($n ? ($bad ? 1 : 0) : 3) }' \
                 <paths.hex >"sums-$v.txt" || rc=$?

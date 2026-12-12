@@ -31,7 +31,7 @@
   （与 ingest 配置同步规则一致），last_fetched_at / last_success_at 始终保留（2026-11-21）
 - 无并发写入的静态数据库中，`--dry-run` 与 real run 计数一致；dry-run 的 **reindex 流程自身**不写任何业务表。
   2026-09-10 起 CLI 启动也严格只读：不创建数据库、不迁移、不轮换 config、不写 run_events。
-  全局或子命令 --dry-run 均生效，abort 与 dry-run 的组合在访问配置/数据库前拒绝。
+  全局或子命令 --dry-run 均生效，abort 与 dry-run 的组合在创建日志、访问配置或数据库前以参数错误拒绝（exit 2，`dry_run_unsupported`，消息点名 `--abort`）。
   碰撞模拟最多处理100000行，超过明确失败，不返回部分计数。
 
 - `--abort <job_id>` 中止 running 任务，**保留** 已 checkpoint 的数据；幂等
@@ -95,6 +95,7 @@
 | `abort_already_terminal_job_is_idempotent_noop` | 同上 | abort 幂等 |
 | `abort_missing_job_returns_not_found_outcome` | 同上 | abort 缺失 |
 | `reindex_link_hash_dry_run_matches_collision_chain_and_final_invariant` | `crates/runtime/tests/reindex_tests.rs` | collision-chain dry-run/real 计数等价 + final canonical invariant |
+| `link_hash_dry_run_preserves_invalid_and_unchanged_owners_across_pages` | 同上 | 每页 1 行，非法 URL 和未变 URL 都保有原哈希；后续两次移动均计为冲突。预演和实际报告同为扫描 4、错误 1、未变 1、冲突 2、更新 0 |
 | `chained_link_hash_moves_promote_remaining_shadow` | `crates/storage/tests/w9c_storage_tests.rs` | SQLite affected-group transaction promote |
 | `pg_chained_link_hash_moves_promote_remaining_shadow` | `crates/storage/tests/feed_entry_pg_tests.rs` | PostgreSQL table-lock transaction promote |
 | `dry_run_link_hash_matches_real_run_numbers_and_writes_nothing` | `crates/runtime/tests/reindex_tests.rs` | dry-run 一致 |
