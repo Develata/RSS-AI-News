@@ -6,6 +6,8 @@ use rss_ai_news_storage::{
 use serde_json::json;
 use time::OffsetDateTime;
 
+pub use super::ai_run::pinned::BackfillInputOptions;
+use super::ai_run::pinned::Definition;
 use crate::context::BackfillDeps;
 use crate::error::RuntimeError;
 use crate::events::RunEventEmitter;
@@ -41,10 +43,22 @@ pub struct BackfillAiOptions {
     pub date_to: Option<OffsetDateTime>,
     pub batch_size: u32,
     pub new_prompt_version_tag: String,
-    pub new_prompt_version_sha256: String,
+    pub input: BackfillInputOptions,
     pub new_prompt_version_description: String,
     pub model_id: String,
     pub output_schema_version: i64,
+}
+
+impl BackfillAiOptions {
+    /// Check CLI labels before opening a writer. Direct flow callers share the same validation.
+    pub fn validate_prompt_tag(tag: &str) -> Result<(), RuntimeError> {
+        if matches!(tag.trim(), "" | "default") {
+            return Err(RuntimeError::Config(
+                "请使用非空且不为 default 的 --prompt-version-tag".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// DR-S6b: `backfill --target ai --repair-publish-skipped`.
@@ -188,6 +202,7 @@ impl BackfillFlow {
     }
 
     pub async fn ai(&self, opts: BackfillAiOptions) -> Result<BackfillAiSummary, RuntimeError> {
+        BackfillAiOptions::validate_prompt_tag(&opts.new_prompt_version_tag)?;
         let emitter = RunEventEmitter {
             run_id: &self.ctx.run.run_id,
             stage: "backfill",
@@ -204,14 +219,15 @@ impl BackfillFlow {
             )
             .await;
 
+        let (definition, encoded) = Definition::new(&opts)?;
         let prompt_version_id = self
             .ctx
-            .rule_version_repo
-            .get_or_create(
-                "prompt",
+            .ai_result_repo
+            .register_experiment(
                 &opts.new_prompt_version_tag,
                 &opts.new_prompt_version_description,
-                &opts.new_prompt_version_sha256,
+                &opts.input.template_sha256(),
+                &encoded,
             )
             .await?;
 
@@ -220,7 +236,8 @@ impl BackfillFlow {
             ..BackfillAiSummary::default()
         };
         let mut after_id = 0;
-        let batch_size = opts.batch_size.max(1);
+        // The query now projects bounded article text. Avoid buffering an unbounded CLI batch.
+        let batch_size = opts.batch_size.clamp(1, 128);
 
         loop {
             let rows = self
@@ -232,30 +249,40 @@ impl BackfillFlow {
                     opts.date_to,
                     batch_size,
                     after_id,
+                    rss_ai_news_storage::repo::article::BackfillProjection {
+                        max_input_chars: opts.input.max_input_chars,
+                        prompt_version: prompt_version_id,
+                        schema: opts.output_schema_version,
+                        model: &opts.model_id,
+                    },
                 )
                 .await?;
-            if rows.is_empty() {
-                break;
-            }
-            for row in &rows {
-                after_id = row.article_id;
+            let Some(last) = rows.last() else { break };
+            after_id = last.article_id;
+            for row in rows {
                 summary.articles_scanned += 1;
+                if row.already_enqueued {
+                    summary.ai_tasks_conflict += 1;
+                    continue;
+                }
                 let item = NewAiResult {
                     article_id: row.article_id,
                     prompt_version: prompt_version_id,
                     output_schema_version: opts.output_schema_version,
                     model_id: opts.model_id.clone(),
                 };
+                let input = definition.freeze(row, prompt_version_id, &encoded.sha256)?;
                 // C3: a still-`persisted` article moves to `ai_pending` with its
                 // task, so the task's success can advance it.
-                if self
+                let now = OffsetDateTime::now_utc();
+                let inserted = self
                     .ctx
                     .ai_result_repo
-                    .insert_backfill_pending(&item, OffsetDateTime::now_utc())
+                    .insert_backfill_pending(&input, &item, now)
                     .await?
                     .ai_result_id
-                    .is_some()
-                {
+                    .is_some();
+                if inserted {
                     summary.ai_tasks_inserted += 1;
                 } else {
                     summary.ai_tasks_conflict += 1;

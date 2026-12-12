@@ -38,6 +38,9 @@ pub struct AiRunCommandSummary {
     pub process_release_failed: u32,
     /// Tasks whose own storage read failed (R2-S5), whatever release followed.
     pub process_storage_failed: u32,
+    pub process_input_blocked: u32,
+    #[serde(skip)]
+    pub blocked_messages: Vec<String>,
     /// Pending-row inserts that failed with a storage error.
     pub task_gen_insert_failed: u32,
     /// `error_kind` when listing task-gen candidates failed.
@@ -73,6 +76,8 @@ impl AiRunCommandSummary {
         self.process_lease_lost += other.process_lease_lost;
         self.process_release_failed += other.process_release_failed;
         self.process_storage_failed += other.process_storage_failed;
+        self.process_input_blocked += other.process_input_blocked;
+        self.blocked_messages.extend(other.blocked_messages);
         self.task_gen_insert_failed += other.task_gen_insert_failed;
         self.task_gen_error = self.task_gen_error.take().or(other.task_gen_error);
         self.process_claim_error = self
@@ -85,6 +90,10 @@ impl AiRunCommandSummary {
     /// retried by the state machine and do not count here.
     fn infra_errors(&self) -> Vec<RenderedError> {
         let mut errors = Vec::new();
+        errors.extend(self.blocked_messages.iter().map(|message| RenderedError {
+            kind: "ai_input_blocked".into(),
+            message: message.clone(),
+        }));
         if let Some(kind) = &self.task_gen_error {
             errors.push(RenderedError {
                 kind: format!("ai_task_gen_{kind}"),
@@ -137,6 +146,7 @@ impl CommandSummary for AiRunCommandSummary {
             || self.task_gen_insert_failed > 0
             || self.process_release_failed > 0
             || self.process_storage_failed > 0
+            || self.process_input_blocked > 0
             || self.process_claim_error.is_some())
         .then_some(ExitCode::RuntimeError.as_i32());
         storage
@@ -169,6 +179,13 @@ impl CommandSummary for AiRunCommandSummary {
                 writer,
                 "  Categories:            {}",
                 self.categories.join(", ")
+            )?;
+        }
+        if self.process_input_blocked > 0 {
+            writeln!(
+                writer,
+                "  Blocked AI inputs:     {}",
+                self.process_input_blocked
             )?;
         }
         writeln!(writer, "  Task-gen scanned:      {}", self.task_gen_scanned)?;
@@ -311,9 +328,7 @@ async fn run_category(
     // F15-3: 生产读路径走 active_rule_or_register（先读 active，无则 seed
     // 首版）。直接 get_or_create 会被 partial unique index 误判（同 kind
     // 仅一行 active），导致 reindex 切换后无法继续 ingest。
-    let prompt_version = rule_version_repo
-        .active_rule_or_register("prompt", "default", "default prompt version", "0")
-        .await?;
+    let prompt_version = rule_version_repo.live_prompt_version().await?;
     let output_schema_version = rule_version_repo
         .active_rule_or_register("ai_output_schema", "v1", "AI v1 schema", "v1")
         .await?;
@@ -398,6 +413,10 @@ async fn run_category(
         })
         .await;
 
+    let blocked_messages=summary.process.blocked_samples.into_iter().map(|(id,reason)|{
+        let category=category.key();
+        format!("{category} 任务 {id} 本次未发送请求。{reason}。请恢复已验证的原始输入，或核对旧任务后以新的 --prompt-version-tag 重建实验。新标签不会清除旧任务。")
+    }).collect();
     Ok(AiRunCommandSummary {
         categories: vec![category.category.key.clone()],
         task_gen_scanned: summary.task_gen.scanned,
@@ -412,6 +431,8 @@ async fn run_category(
         process_lease_lost: summary.process.lease_lost,
         process_release_failed: summary.process.release_failed,
         process_storage_failed: summary.process.storage_failed,
+        process_input_blocked: summary.process.input_blocked,
+        blocked_messages,
         task_gen_insert_failed: summary.task_gen.insert_failed,
         task_gen_error: summary.task_gen.list_error,
         process_claim_error: summary.process.claim_error,

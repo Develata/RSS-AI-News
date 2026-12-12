@@ -6,12 +6,40 @@
 
 pub(super) const INSERT_AI_PENDING_SQL: &str = r#"
 INSERT INTO article_ai_results (
-    article_id, prompt_version, output_schema_version, model_id, state
+    article_id, prompt_version, output_schema_version, model_id, input_origin, state
 )
-VALUES ($1, $2, $3, $4, 'pending')
+VALUES ($1, $2, $3, $4, 'live', 'pending')
 ON CONFLICT(article_id, prompt_version, output_schema_version, model_id) DO NOTHING
 RETURNING id
 "#;
+
+pub(super) const INSERT_BACKFILL_PENDING_SQL: &str = r#"
+INSERT INTO article_ai_results (
+    article_id, prompt_version, output_schema_version, model_id, input_origin, input_json, input_sha256, state
+)
+VALUES ($1, $2, $3, $4, 'pinned', $5, $6, 'pending')
+ON CONFLICT(article_id, prompt_version, output_schema_version, model_id) DO NOTHING
+RETURNING id
+"#;
+
+// A task may use the live fast path only if neither its columns nor its
+// version contain experiment evidence. Keep all three claim paths identical.
+macro_rules! with_ai_claim_projection {
+    ($claim:literal) => {
+        concat!(
+            $claim,
+            r#"
+RETURNING id, article_id, prompt_version, output_schema_version, model_id,
+    CASE WHEN input_origin='live' AND (
+             input_json IS NOT NULL OR input_sha256 IS NOT NULL OR EXISTS (
+                 SELECT 1 FROM ai_backfill_definitions d
+                 WHERE d.prompt_version=article_ai_results.prompt_version
+             )
+         ) THEN 'invalid' ELSE input_origin END AS input_origin, attempt_count
+"#
+        )
+    };
+}
 
 /// SQLite claim. SQLite stores times as RFC3339 TEXT with a variable-width
 /// fraction, so text order is not instant order within a second; the lease
@@ -20,7 +48,8 @@ RETURNING id
 /// `sqlite_instant_cutoff(now)` (rounded down), so the comparison is exact
 /// and never early. Text unparseable by `julianday()` (NULL) falls back to the
 /// old text comparison via `COALESCE` (same rule as `feed_entries`).
-pub(super) const CLAIM_AI_PENDING_SQLITE_SQL: &str = r#"
+pub(super) const CLAIM_AI_PENDING_SQLITE_SQL: &str = with_ai_claim_projection!(
+    r#"
 UPDATE article_ai_results
 SET state = 'running',
     lease_owner = $1,
@@ -34,7 +63,7 @@ WHERE id IN (
     JOIN articles a ON a.id = aar.article_id
     JOIN feed_entries fe ON fe.id = a.origin_feed_entry_id
     JOIN feed_sources fs ON fs.id = fe.source_id
-    WHERE aar.state = 'pending'
+    WHERE aar.state = 'pending' AND aar.input_block_reason IS NULL
       AND (aar.lease_expires_at IS NULL
            OR COALESCE(julianday(aar.lease_expires_at) < julianday($5),
                        aar.lease_expires_at < $5))
@@ -43,14 +72,15 @@ WHERE id IN (
     ORDER BY aar.id ASC
     LIMIT $8
 )
-RETURNING id, article_id, prompt_version, output_schema_version, model_id
-"#;
+"#
+);
 
 /// PG claim. `FOR UPDATE OF aar`: only the AI rows are locked / skipped. A
 /// bare `FOR UPDATE` would lock every joined table, so a source or article
 /// row locked by another transaction would hide claimable AI rows and the
 /// worker would read the empty batch as an exhausted queue.
-pub(super) const CLAIM_AI_PENDING_PG_SQL: &str = r#"
+pub(super) const CLAIM_AI_PENDING_PG_SQL: &str = with_ai_claim_projection!(
+    r#"
 UPDATE article_ai_results
 SET state = 'running',
     lease_owner = $1,
@@ -64,7 +94,7 @@ WHERE id IN (
     JOIN articles a ON a.id = aar.article_id
     JOIN feed_entries fe ON fe.id = a.origin_feed_entry_id
     JOIN feed_sources fs ON fs.id = fe.source_id
-    WHERE aar.state = 'pending'
+    WHERE aar.state = 'pending' AND aar.input_block_reason IS NULL
       AND (aar.lease_expires_at IS NULL OR aar.lease_expires_at < $5)
       AND aar.attempt_count < $6
       AND fs.category_key = $7
@@ -72,8 +102,8 @@ WHERE id IN (
     LIMIT $8
     FOR UPDATE OF aar SKIP LOCKED
 )
-RETURNING id, article_id, prompt_version, output_schema_version, model_id
-"#;
+"#
+);
 
 // ── C9: publish-window ("fresh") share ────────────────────────────────
 // "Fresh" = the article would be eligible if publish froze now:
@@ -104,7 +134,7 @@ FROM article_ai_results aar
 JOIN articles a ON a.id = aar.article_id
 JOIN feed_entries fe ON fe.id = a.origin_feed_entry_id
 JOIN feed_sources fs ON fs.id = fe.source_id
-WHERE aar.state = 'pending'
+WHERE aar.state = 'pending' AND aar.input_block_reason IS NULL
   AND (aar.lease_expires_at IS NULL
        OR COALESCE(julianday(aar.lease_expires_at) < julianday($1),
                    aar.lease_expires_at < $1))
@@ -126,7 +156,7 @@ FROM article_ai_results aar
 JOIN articles a ON a.id = aar.article_id
 JOIN feed_entries fe ON fe.id = a.origin_feed_entry_id
 JOIN feed_sources fs ON fs.id = fe.source_id
-WHERE aar.state = 'pending'
+WHERE aar.state = 'pending' AND aar.input_block_reason IS NULL
   AND (aar.lease_expires_at IS NULL OR aar.lease_expires_at < $1)
   AND aar.attempt_count < $2
   AND fs.category_key = $3
@@ -145,7 +175,7 @@ FROM article_ai_results aar
 JOIN articles a ON a.id = aar.article_id
 JOIN feed_entries fe ON fe.id = a.origin_feed_entry_id
 JOIN feed_sources fs ON fs.id = fe.source_id
-WHERE aar.state = 'pending'
+WHERE aar.state = 'pending' AND aar.input_block_reason IS NULL
   AND (aar.lease_expires_at IS NULL
        OR COALESCE(julianday(aar.lease_expires_at) < julianday($1),
                    aar.lease_expires_at < $1))
@@ -166,7 +196,7 @@ FROM article_ai_results aar
 JOIN articles a ON a.id = aar.article_id
 JOIN feed_entries fe ON fe.id = a.origin_feed_entry_id
 JOIN feed_sources fs ON fs.id = fe.source_id
-WHERE aar.state = 'pending'
+WHERE aar.state = 'pending' AND aar.input_block_reason IS NULL
   AND (aar.lease_expires_at IS NULL OR aar.lease_expires_at < $1)
   AND aar.attempt_count < $2
   AND fs.category_key = $3
@@ -180,7 +210,8 @@ FOR UPDATE OF aar SKIP LOCKED
 /// Claims one selected candidate (both dialects). The batch transaction
 /// holds the write lock (SQLite `BEGIN IMMEDIATE`) or the row lock (PG), so
 /// the row is still `pending`; the predicate only keeps the statement safe.
-pub(super) const CLAIM_AI_BY_ID_SQL: &str = r#"
+pub(super) const CLAIM_AI_BY_ID_SQL: &str = with_ai_claim_projection!(
+    r#"
 UPDATE article_ai_results
 SET state = 'running',
     lease_owner = $1,
@@ -188,9 +219,9 @@ SET state = 'running',
     attempt_count = attempt_count + 1,
     started_at = COALESCE(started_at, $3),
     updated_at = $3
-WHERE id = $4 AND state = 'pending'
-RETURNING id, article_id, prompt_version, output_schema_version, model_id
-"#;
+WHERE id = $4 AND state = 'pending' AND input_block_reason IS NULL
+"#
+);
 
 /// C9 / R2-B1 batch-size-1 alternation state (migration 0009).
 pub(super) const SELECT_SHARE_SIDE_SQL: &str =
@@ -270,7 +301,7 @@ SET state = 'permanent_failed',
     lease_owner = NULL,
     lease_expires_at = NULL,
     updated_at = $1
-WHERE state = 'pending'
+WHERE state = 'pending' AND input_block_reason IS NULL
   AND attempt_count >= $2
   AND (lease_expires_at IS NULL OR lease_expires_at < $3)
 "#;
@@ -285,7 +316,7 @@ SET state = 'permanent_failed',
     lease_owner = NULL,
     lease_expires_at = NULL,
     updated_at = $1
-WHERE state = 'pending'
+WHERE state = 'pending' AND input_block_reason IS NULL
   AND attempt_count >= $2
   AND (lease_expires_at IS NULL
        OR COALESCE(julianday(lease_expires_at) < julianday($3), lease_expires_at < $3))
@@ -384,7 +415,29 @@ WHERE article_id = $1 AND state = 'succeeded' AND keep_decision = 1 AND id != $2
 // every other state never match. Binds: `$1` category, `$2` / `$3` window
 // (SQLite: `sqlite_utc_seconds` text), `$4` threshold, `$5` now.
 
-pub(super) const REPAIR_PUBLISH_SKIPPED_PG_SQL: &str = r#"
+// Start at publish_skipped and check only that article’s origin. Building a
+// category-wide IN list twice is expensive even for an empty repair. The same
+// scope drives the count and the update. PostgreSQL can plan this as a semi-join.
+macro_rules! repair_scope {
+    ($window:expr) => {
+        concat!(
+            r#"
+WHERE state = 'publish_skipped'
+  AND EXISTS (
+      SELECT 1 FROM feed_entries fe
+      JOIN feed_sources fs ON fs.id = fe.source_id
+      WHERE fe.id = articles.origin_feed_entry_id AND fs.category_key = $1
+  )
+  AND "#,
+            $window
+        )
+    };
+}
+
+macro_rules! repair_skipped {
+    ($scope:expr) => {
+        concat!(
+            r#"
 UPDATE articles
 SET state = CASE
         WHEN (SELECT MAX(r.importance_score) FROM article_ai_results r
@@ -394,67 +447,32 @@ SET state = CASE
         ELSE 'ai_done'
     END,
     updated_at = $5
-WHERE state = 'publish_skipped'
+"#,
+            $scope,
+            r#"
   AND EXISTS (SELECT 1 FROM article_ai_results r
               WHERE r.article_id = articles.id AND r.state = 'succeeded' AND r.keep_decision = 1)
-  AND id IN (
-      SELECT a.id FROM articles a
-      JOIN feed_entries fe ON fe.id = a.origin_feed_entry_id
-      JOIN feed_sources fs ON fs.id = fe.source_id
-      WHERE fs.category_key = $1
-  )
-  AND ($2 IS NULL OR created_at >= $2)
-  AND ($3 IS NULL OR created_at < $3)
-RETURNING state
-"#;
+RETURNING state = 'ready_for_publish'
+"#
+        )
+    };
+}
 
-pub(super) const REPAIR_PUBLISH_SKIPPED_SQLITE_SQL: &str = r#"
-UPDATE articles
-SET state = CASE
-        WHEN (SELECT MAX(r.importance_score) FROM article_ai_results r
-              WHERE r.article_id = articles.id AND r.state = 'succeeded'
-                AND r.keep_decision = 1) >= $4
-        THEN 'ready_for_publish'
-        ELSE 'ai_done'
-    END,
-    updated_at = $5
-WHERE state = 'publish_skipped'
-  AND EXISTS (SELECT 1 FROM article_ai_results r
-              WHERE r.article_id = articles.id AND r.state = 'succeeded' AND r.keep_decision = 1)
-  AND id IN (
-      SELECT a.id FROM articles a
-      JOIN feed_entries fe ON fe.id = a.origin_feed_entry_id
-      JOIN feed_sources fs ON fs.id = fe.source_id
-      WHERE fs.category_key = $1
-  )
-  AND ($2 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') >= $2)
-  AND ($3 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') < $3)
-RETURNING state
-"#;
+macro_rules! repair_queries {
+    ($count:ident, $update:ident, $window:expr) => {
+        pub(super) const $count: &str =
+            concat!("SELECT COUNT(*) FROM articles ", repair_scope!($window));
+        pub(super) const $update: &str = repair_skipped!(repair_scope!($window));
+    };
+}
 
-/// `publish_skipped` articles in the repair's scope (same `$1`..`$3`).
-pub(super) const COUNT_PUBLISH_SKIPPED_PG_SQL: &str = r#"
-SELECT COUNT(*) FROM articles
-WHERE state = 'publish_skipped'
-  AND id IN (
-      SELECT a.id FROM articles a
-      JOIN feed_entries fe ON fe.id = a.origin_feed_entry_id
-      JOIN feed_sources fs ON fs.id = fe.source_id
-      WHERE fs.category_key = $1
-  )
-  AND ($2 IS NULL OR created_at >= $2)
-  AND ($3 IS NULL OR created_at < $3)
-"#;
-
-pub(super) const COUNT_PUBLISH_SKIPPED_SQLITE_SQL: &str = r#"
-SELECT COUNT(*) FROM articles
-WHERE state = 'publish_skipped'
-  AND id IN (
-      SELECT a.id FROM articles a
-      JOIN feed_entries fe ON fe.id = a.origin_feed_entry_id
-      JOIN feed_sources fs ON fs.id = fe.source_id
-      WHERE fs.category_key = $1
-  )
-  AND ($2 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') >= $2)
-  AND ($3 IS NULL OR replace(substr(created_at, 1, 19), 'T', ' ') < $3)
-"#;
+repair_queries!(
+    COUNT_PUBLISH_SKIPPED_PG_SQL,
+    REPAIR_PUBLISH_SKIPPED_PG_SQL,
+    "($2 IS NULL OR created_at >= $2) AND ($3 IS NULL OR created_at < $3)"
+);
+repair_queries!(
+    COUNT_PUBLISH_SKIPPED_SQLITE_SQL,
+    REPAIR_PUBLISH_SKIPPED_SQLITE_SQL,
+    sqlite_backfill_window!("created_at", "$2", "$3")
+);

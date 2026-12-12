@@ -255,7 +255,7 @@ pub async fn run(pool: &StoragePool, retry: &RetryConfig) -> Result<DeepScanRepo
                        'article_ai_result_id=' || CAST(aar.id AS TEXT) ||
                        ' attempt_count=' || CAST(aar.attempt_count AS TEXT) AS message
                 FROM article_ai_results aar
-                WHERE aar.state = 'pending'
+                WHERE aar.state = 'pending' AND aar.input_block_reason IS NULL
                   AND aar.attempt_count >= $1
             "#,
             lease_filter: Some(lease.unleased_or_expired),

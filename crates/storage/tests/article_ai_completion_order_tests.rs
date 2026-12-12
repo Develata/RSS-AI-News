@@ -119,9 +119,16 @@ async fn running_tasks(pool: &StoragePool, article_id: i64, models: &[&str]) -> 
                 .await
                 .expect("task_gen insert")
         } else {
-            repo.insert_backfill_pending(&item, now)
-                .await
-                .expect("backfill insert")
+            repo.insert_backfill_pending(
+                &rss_ai_news_storage::repo::ai_input::HashedInput {
+                    json: "{}".into(),
+                    sha256: "test".into(),
+                },
+                &item,
+                now,
+            )
+            .await
+            .expect("backfill insert")
         };
         assert!(inserted.ai_result_id.is_some(), "{model} inserted");
     }

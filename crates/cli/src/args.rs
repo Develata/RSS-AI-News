@@ -387,7 +387,7 @@ pub struct BackfillArgs {
     /// 新 prompt 版本的说明（仅 --target ai）
     #[arg(long = "prompt-version-description")]
     pub prompt_version_description: Option<String>,
-    /// 本次使用的模型（仅 --target ai；默认 [ai].model）
+    /// 回填首选模型，省略时采用分类有效模型。入队需已配置模型服务地址，无需 API 密钥
     #[arg(long = "model")]
     pub model: Option<String>,
     /// 同时恢复时间窗内 v0.5.2 及更早版本遗留的 `discovered` 条目（仅 --target extract，

@@ -45,7 +45,7 @@ async fn listed(pool: &StoragePool, category: &str) -> Vec<i64> {
     loop {
         // Batch size 1 also exercises the keyset cursor under the join.
         let page = repo
-            .list_in_window_for_backfill(category, None, None, 1, after)
+            .list_in_window_for_backfill(category, None, None, 1, after, Default::default())
             .await
             .expect("list");
         let Some(last) = page.last() else {

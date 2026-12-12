@@ -2,6 +2,7 @@
 // expand the same UTC day predicate at compile time.
 #[macro_use]
 mod backfill_window;
+pub mod ai_input;
 pub mod article;
 pub mod article_ai_result;
 mod article_ai_result_impl;

@@ -684,6 +684,10 @@ async fn pg_insert_conflict_reconciles_persisted_article_with_existing_row() {
     for (article_id, expected) in [(persisted, "ai_pending"), (published, "published")] {
         let outcome = repo
             .insert_backfill_pending(
+                &rss_ai_news_storage::repo::ai_input::HashedInput {
+                    json: "{}".into(),
+                    sha256: "test".into(),
+                },
                 &NewAiResult {
                     article_id,
                     prompt_version: prompt_id,

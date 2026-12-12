@@ -12,6 +12,7 @@ use crate::{ClaimRequest, ReleaseFailureOutcome, StorageError, StoragePool, clas
 
 use super::{sqlite_instant_cutoff, sqlite_stored_deadline, sqlite_window_bounds};
 
+use super::ai_input::HashedInput;
 use super::article_ai_result::{
     AiCompleteArticleAdvance, AiSuccessOutcome, ArticleAiResultRepo, ArticleAiResultRepository,
     ClaimedAiResult, FreshWindow, InsertPendingOutcome, NewAiResult, ReleaseSuccessOutcome,
@@ -21,11 +22,11 @@ use super::article_ai_result_sql::{
     ADVANCE_ARTICLE_FROM_AI_PHASE_SQL, ADVANCE_ARTICLE_TO_AI_PENDING_SQL,
     ADVANCE_PERSISTED_ARTICLE_SQL, BEST_OTHER_KEPT_SCORE_SQL, CLAIM_AI_BY_ID_SQL,
     CLAIM_AI_PENDING_PG_SQL, CLAIM_AI_PENDING_SQLITE_SQL, COUNT_PUBLISH_SKIPPED_PG_SQL,
-    COUNT_PUBLISH_SKIPPED_SQLITE_SQL, INSERT_AI_PENDING_SQL, OTHER_SUCCEEDED_AI_EXISTS_SQL,
-    RECLAIM_AI_LEASES_SQL, RECLAIM_AI_LEASES_SQLITE_SQL, RELEASE_AI_FAILURE_SQL,
-    RELEASE_AI_RETRYABLE_FAILURE_SQL, RELEASE_AI_SUCCESS_SQL, REPAIR_PUBLISH_SKIPPED_PG_SQL,
-    REPAIR_PUBLISH_SKIPPED_SQLITE_SQL, SELECT_AI_IDENTITY_ROW_PG_SQL,
-    SELECT_AI_IDENTITY_ROW_SQLITE_SQL, SELECT_ARTICLE_STATE_SQL,
+    COUNT_PUBLISH_SKIPPED_SQLITE_SQL, INSERT_AI_PENDING_SQL, INSERT_BACKFILL_PENDING_SQL,
+    OTHER_SUCCEEDED_AI_EXISTS_SQL, RECLAIM_AI_LEASES_SQL, RECLAIM_AI_LEASES_SQLITE_SQL,
+    RELEASE_AI_FAILURE_SQL, RELEASE_AI_RETRYABLE_FAILURE_SQL, RELEASE_AI_SUCCESS_SQL,
+    REPAIR_PUBLISH_SKIPPED_PG_SQL, REPAIR_PUBLISH_SKIPPED_SQLITE_SQL,
+    SELECT_AI_IDENTITY_ROW_PG_SQL, SELECT_AI_IDENTITY_ROW_SQLITE_SQL, SELECT_ARTICLE_STATE_SQL,
     SELECT_BACKLOG_CLAIM_CANDIDATES_PG_SQL, SELECT_BACKLOG_CLAIM_CANDIDATES_SQLITE_SQL,
     SELECT_FRESH_CLAIM_CANDIDATES_PG_SQL, SELECT_FRESH_CLAIM_CANDIDATES_SQLITE_SQL,
     SELECT_SHARE_SIDE_SQL, TERMINALIZE_EXHAUSTED_AI_SQL, TERMINALIZE_EXHAUSTED_AI_SQLITE_SQL,
@@ -136,7 +137,7 @@ fn parse_share_side(value: &str) -> Result<ShareSide, StorageError> {
 }
 
 /// Records `mark` inside the caller's SQLite transaction (R2-B1).
-async fn sqlite_upsert_share_side(
+pub(super) async fn sqlite_upsert_share_side(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     mark: &ShareMark<'_>,
     now: OffsetDateTime,
@@ -153,7 +154,7 @@ async fn sqlite_upsert_share_side(
 }
 
 /// Records `mark` inside the caller's PostgreSQL transaction (R2-B1).
-async fn pg_upsert_share_side(
+pub(super) async fn pg_upsert_share_side(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     mark: &ShareMark<'_>,
     now: OffsetDateTime,
@@ -408,12 +409,13 @@ impl ArticleAiResultRepository for ArticleAiResultRepo {
 
     async fn insert_backfill_pending(
         &self,
+        input: &HashedInput,
         item: &NewAiResult,
         now: OffsetDateTime,
     ) -> Result<InsertPendingOutcome, StorageError> {
         match &self.pool {
-            StoragePool::Sqlite(p) => sqlite_insert_backfill_pending(p, item, now).await,
-            StoragePool::Postgres(p) => pg_insert_backfill_pending(p, item, now).await,
+            StoragePool::Sqlite(p) => sqlite_insert_backfill_pending(p, input, item, now).await,
+            StoragePool::Postgres(p) => pg_insert_backfill_pending(p, input, item, now).await,
         }
     }
 
@@ -847,15 +849,18 @@ async fn sqlite_reconcile_conflict(
 
 async fn sqlite_insert_backfill_pending(
     pool: &SqlitePool,
+    input: &HashedInput,
     item: &NewAiResult,
     now: OffsetDateTime,
 ) -> Result<InsertPendingOutcome, StorageError> {
-    let mut tx = pool.begin().await.map_err(StorageError::from)?;
-    let inserted_id = sqlx::query_scalar::<_, i64>(INSERT_AI_PENDING_SQL)
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let inserted_id = sqlx::query_scalar::<_, i64>(INSERT_BACKFILL_PENDING_SQL)
         .bind(item.article_id)
         .bind(item.prompt_version)
         .bind(item.output_schema_version)
         .bind(&item.model_id)
+        .bind(&input.json)
+        .bind(&input.sha256)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|error| classify_insert_error(error, item))?;
@@ -1370,15 +1375,22 @@ async fn pg_reconcile_conflict(
 
 async fn pg_insert_backfill_pending(
     pool: &PgPool,
+    input: &HashedInput,
     item: &NewAiResult,
     now: OffsetDateTime,
 ) -> Result<InsertPendingOutcome, StorageError> {
-    let mut tx = pool.begin().await.map_err(StorageError::from)?;
-    let inserted_id = sqlx::query_scalar::<_, i64>(INSERT_AI_PENDING_SQL)
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT id FROM articles WHERE id=$1 FOR UPDATE")
+        .bind(item.article_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let inserted_id = sqlx::query_scalar::<_, i64>(INSERT_BACKFILL_PENDING_SQL)
         .bind(item.article_id)
         .bind(item.prompt_version)
         .bind(item.output_schema_version)
         .bind(&item.model_id)
+        .bind(&input.json)
+        .bind(&input.sha256)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|error| classify_insert_error(error, item))?;
@@ -1534,14 +1546,14 @@ async fn pg_compute_article_advance(
 }
 // ── DR-S6b repair ──────────────────────────────────────────────────────
 
-fn repair_outcome(examined: i64, states: &[String]) -> RepairPublishSkippedOutcome {
-    let count = |wanted: &str| {
-        u32::try_from(states.iter().filter(|state| *state == wanted).count()).unwrap_or(u32::MAX)
-    };
+// SQL returns one Boolean per changed row, without allocating or decoding
+// a state string for every updated article.
+fn repair_outcome(examined: i64, ready: &[bool]) -> RepairPublishSkippedOutcome {
+    let to_ready = ready.iter().filter(|&&value| value).count();
     RepairPublishSkippedOutcome {
         examined: u32::try_from(examined).unwrap_or(u32::MAX),
-        to_ready_for_publish: count("ready_for_publish"),
-        to_ai_done: count("ai_done"),
+        to_ready_for_publish: u32::try_from(to_ready).unwrap_or(u32::MAX),
+        to_ai_done: u32::try_from(ready.len() - to_ready).unwrap_or(u32::MAX),
     }
 }
 
@@ -1551,7 +1563,7 @@ async fn sqlite_repair_publish_skipped(
 ) -> Result<RepairPublishSkippedOutcome, StorageError> {
     let from = request.date_from.map(super::sqlite_utc_seconds);
     let to = request.date_to.map(super::sqlite_utc_seconds);
-    let mut tx = pool.begin().await.map_err(StorageError::from)?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let examined = sqlx::query_scalar::<_, i64>(COUNT_PUBLISH_SKIPPED_SQLITE_SQL)
         .bind(&request.category_key)
         .bind(&from)
@@ -1559,7 +1571,7 @@ async fn sqlite_repair_publish_skipped(
         .fetch_one(&mut *tx)
         .await
         .map_err(StorageError::from)?;
-    let states = sqlx::query_scalar::<_, String>(REPAIR_PUBLISH_SKIPPED_SQLITE_SQL)
+    let ready = sqlx::query_scalar::<_, bool>(REPAIR_PUBLISH_SKIPPED_SQLITE_SQL)
         .bind(&request.category_key)
         .bind(&from)
         .bind(&to)
@@ -1569,14 +1581,16 @@ async fn sqlite_repair_publish_skipped(
         .await
         .map_err(StorageError::from)?;
     tx.commit().await.map_err(StorageError::from)?;
-    Ok(repair_outcome(examined, &states))
+    Ok(repair_outcome(examined, &ready))
 }
 
 async fn pg_repair_publish_skipped(
     pool: &PgPool,
     request: &RepairPublishSkippedRequest,
 ) -> Result<RepairPublishSkippedOutcome, StorageError> {
-    let mut tx = pool.begin().await.map_err(StorageError::from)?;
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .await?;
     let examined = sqlx::query_scalar::<_, i64>(COUNT_PUBLISH_SKIPPED_PG_SQL)
         .bind(&request.category_key)
         .bind(request.date_from)
@@ -1584,7 +1598,7 @@ async fn pg_repair_publish_skipped(
         .fetch_one(&mut *tx)
         .await
         .map_err(StorageError::from)?;
-    let states = sqlx::query_scalar::<_, String>(REPAIR_PUBLISH_SKIPPED_PG_SQL)
+    let ready = sqlx::query_scalar::<_, bool>(REPAIR_PUBLISH_SKIPPED_PG_SQL)
         .bind(&request.category_key)
         .bind(request.date_from)
         .bind(request.date_to)
@@ -1594,7 +1608,7 @@ async fn pg_repair_publish_skipped(
         .await
         .map_err(StorageError::from)?;
     tx.commit().await.map_err(StorageError::from)?;
-    Ok(repair_outcome(examined, &states))
+    Ok(repair_outcome(examined, &ready))
 }
 
 #[cfg(test)]

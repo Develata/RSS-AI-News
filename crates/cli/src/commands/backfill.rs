@@ -1,6 +1,7 @@
 use std::io::{self, Write};
 
 use rss_ai_news_config::{self as config, CategoryConfig};
+use rss_ai_news_runtime::flows::backfill::BackfillInputOptions;
 use rss_ai_news_runtime::{
     BackfillAiOptions, BackfillExtractOptions, BackfillFlow, RepairPublishSkippedOptions,
     RuntimeError,
@@ -151,11 +152,14 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
     let categories: Vec<CategoryConfig> = loaded.categories_filtered().cloned().collect();
     let date_from = parse_date_start(args.date_from.as_deref())?;
     let date_to = parse_date_to(args.date_to.as_deref())?;
-    // W14-B：backfill 只播种 pending AI 行（model 取全局 [ai].model 做行身份），
+    // W14-B：backfill 只播种 pending AI 行（冻结分类有效模型和模板），
     // 不调用 AI client——凭证由后续 ai-run 按板块解析，此处无需传入。
-    let pool = open_write_storage(&loaded).await?;
-    let ctx = build_backfill_deps(&loaded, &pool)?;
-    let flow = BackfillFlow::new(ctx.clone());
+    // Opening a writer can migrate the database and rotate its configuration.
+    // Each target first resolves the category on which it is allowed to act.
+    let open_deps = async {
+        let pool = open_write_storage(&loaded).await?;
+        build_backfill_deps(&loaded, &pool)
+    };
 
     match args.target {
         BackfillTarget::Extract => {
@@ -169,7 +173,7 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
                 ),
                 None => None,
             };
-            let summary = flow
+            let summary = BackfillFlow::new(open_deps.await?)
                 .extract(BackfillExtractOptions {
                     date_from,
                     date_to,
@@ -206,6 +210,7 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
                     )))
                 })?;
             if args.repair_publish_skipped {
+                let flow = BackfillFlow::new(open_deps.await?);
                 // DR-S6b: repair only; the threshold is the category's
                 // effective one, as in ai-run's success release.
                 let min_importance_score = i32::from(effective.min_importance_score.get());
@@ -242,22 +247,40 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
                 });
             }
             // 与 ai-run 同源：省略 / 空串 = 内置默认模板，sha 由生效模板派生。
+            if let Some(tag) = args.prompt_version_tag.as_deref() {
+                BackfillAiOptions::validate_prompt_tag(tag)?;
+            }
+            let base = loaded.ai_base_url_for_category(category).ok_or_else(|| {
+                RuntimeError::Config(
+                    "AI 回填需先确定模型服务地址，请配置分类 base_url 或 OPENAI_BASE_URL。入队无需 API 密钥。".into()
+                )
+            })?;
+            let endpoint_sha256 = BackfillInputOptions::endpoint_digest(base)?;
             let prompt_template = effective.prompt_template;
+            let pool = open_write_storage(&loaded).await?;
+            let ctx = build_backfill_deps(&loaded, &pool)?;
+            let flow = BackfillFlow::new(ctx.clone());
             // F15-3: 同 ai_run，走 active_rule_or_register 读路径
             let output_schema_version = ctx
                 .rule_version_repo
                 .active_rule_or_register("ai_output_schema", "v1", "AI v1 schema", "v1")
                 .await?;
-            let options = build_backfill_ai_options(
+            let mut options = build_backfill_ai_options(
                 args,
                 category.key(),
-                &loaded.app.ai.model,
+                &effective.model,
                 &prompt_template,
                 output_schema_version,
                 date_from,
                 date_to,
                 OffsetDateTime::now_utc(),
             );
+            options.input.endpoint_sha256 = Some(endpoint_sha256);
+            options.input.fallback_models = effective.fallback_models;
+            options.input.max_input_chars = effective.max_input_chars;
+            options.input.max_tokens = loaded.app.ai.max_tokens;
+            options.input.temperature = loaded.app.ai.temperature;
+            options.input.reasoning_effort = effective.reasoning_effort;
             let tag = options.new_prompt_version_tag.clone();
             let model_id = options.model_id.clone();
             let summary = flow.ai(options).await?;
@@ -312,8 +335,11 @@ pub fn build_backfill_ai_options(
         .unwrap_or_else(|| "manual backfill via CLI".to_string());
     let model_id = args
         .model
-        .clone()
-        .unwrap_or_else(|| loaded_model.to_string());
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or(loaded_model)
+        .to_string();
     BackfillAiOptions {
         // DR-S7: candidates are this category's articles only.
         category_key: category_key.to_string(),
@@ -321,7 +347,10 @@ pub fn build_backfill_ai_options(
         date_to,
         batch_size: args.batch_size,
         new_prompt_version_tag: tag,
-        new_prompt_version_sha256: sha256_hex(prompt_template.as_bytes()),
+        input: BackfillInputOptions {
+            template: prompt_template.into(),
+            ..Default::default()
+        },
         new_prompt_version_description: description,
         model_id,
         output_schema_version,
@@ -473,7 +502,7 @@ mod tests {
         let without_tag = args_with_target(BackfillTarget::Ai);
         let a = build_backfill_ai_options(&with_tag, "ai", "m", body, 1, None, None, now);
         let b = build_backfill_ai_options(&without_tag, "ai", "m", body, 1, None, None, now);
-        assert_eq!(a.new_prompt_version_sha256, b.new_prompt_version_sha256);
+        assert_eq!(a.input.template_sha256(), b.input.template_sha256());
         assert_ne!(a.new_prompt_version_tag, b.new_prompt_version_tag);
     }
 

@@ -112,7 +112,7 @@ pub(super) async fn finish_ai_success(
 }
 
 /// Why a release changed nothing.
-enum NotApplied<'a> {
+pub(super) enum NotApplied<'a> {
     /// Owner guard matched no row: another owner holds the lease now.
     LeaseLost,
     /// The release statement failed; the row keeps this run's lease until it
@@ -122,7 +122,7 @@ enum NotApplied<'a> {
 
 /// Outcome of a release that did not land: no `ai_completed` / `ai_failed`
 /// event and no state counted, only `ai_release_not_applied` with the reason.
-async fn release_not_applied(
+pub(super) async fn release_not_applied(
     emitter: &RunEventEmitter<'_>,
     claimed: &ClaimedAiResult,
     attempted: &str,
@@ -342,5 +342,6 @@ fn ai_task_status_str(status: &AiTaskStatus) -> &'static str {
         AiTaskStatus::PermanentFailed => "permanent_failed",
         AiTaskStatus::LeaseLost => "lease_lost",
         AiTaskStatus::ReleaseFailed => "release_failed",
+        AiTaskStatus::InputBlocked => "input_blocked",
     }
 }

@@ -74,6 +74,8 @@ pub struct TaskGenSummary {
 
 #[derive(Debug, Default, Clone)]
 pub struct AiProcessSummary {
+    pub input_blocked: u32,
+    pub blocked_samples: Vec<(i64, String)>,
     pub claimed: u32,
     pub succeeded: u32,
     pub filtered: u32,
@@ -122,6 +124,7 @@ pub struct AiTaskOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AiTaskStatus {
+    InputBlocked,
     Succeeded,
     Filtered,
     RetryableFailed,

@@ -23,7 +23,8 @@ pub struct AiTask {
 /// and DeepSeek document (DeepSeek maps minimal → low and medium/xhigh →
 /// high). Providers without reasoning may reject the field outright, which is
 /// why it is opt-in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
     None,
     Minimal,

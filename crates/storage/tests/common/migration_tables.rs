@@ -8,6 +8,8 @@ pub fn assert_complete(mut names: Vec<String>) {
         names,
         [
             "_sqlx_migrations",
+            "ai_backfill_attempts",
+            "ai_backfill_definitions",
             "ai_fresh_share_state",
             "article_ai_results",
             "articles",

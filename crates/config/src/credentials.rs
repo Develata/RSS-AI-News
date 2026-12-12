@@ -15,7 +15,19 @@ pub struct AiCredentials {
     pub api_key: SecretString,
 }
 
+fn inherited_url(env: &EnvConfig) -> Option<&str> {
+    env.openai_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
 impl LoadedConfig {
+    /// Backfill resolves routing without reading or requiring an API key.
+    pub fn ai_base_url_for_category<'a>(&'a self, category: &'a CategoryConfig) -> Option<&'a str> {
+        category.ai_base_url().or_else(|| inherited_url(&self.env))
+    }
+
     /// 解析指定板块的有效 AI 凭证（override 非空 > 全局 env）。
     ///
     /// 失败返回 `ConfigError::ValidationFailed`，诊断含缺失的 env 变量名
@@ -76,12 +88,7 @@ fn resolve_ai_credentials(
 
     let base_url = match category.ai_base_url() {
         Some(override_url) => Some(override_url.to_string()),
-        None => match env
-            .openai_base_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
+        None => match inherited_url(env) {
             // Validated here too, so callers that skip the global env gate
             // (`run`) still classify a malformed inherited URL as a config
             // error (exit 78) instead of a runtime failure at request time.

@@ -317,7 +317,12 @@ async fn ai_opts(pool: &SqlitePool, tag: &str, batch_size: u32) -> BackfillAiOpt
         date_to: None,
         batch_size,
         new_prompt_version_tag: tag.to_string(),
-        new_prompt_version_sha256: format!("sha-{tag}"),
+        input: rss_ai_news_runtime::flows::backfill::BackfillInputOptions {
+            template: "{title} {body_text}".into(),
+            max_tokens: 128,
+            max_input_chars: 1024,
+            ..Default::default()
+        },
         new_prompt_version_description: "test".to_string(),
         model_id: "test-model".to_string(),
         output_schema_version,

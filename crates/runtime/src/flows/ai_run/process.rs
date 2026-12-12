@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use rss_ai_news_ai::{AiError, AiResponse, AiTask, ParsedResponse, parse_response};
 use rss_ai_news_domain::error::ClassifiedError;
-use rss_ai_news_storage::{AiSuccessOutcome, ClaimedAiResult};
+use rss_ai_news_storage::{AiSuccessOutcome, ClaimedAiResult, repo::ai_input::Attempt};
 use serde_json::json;
 
 use crate::artifact::ArtifactWriter;
@@ -16,93 +16,132 @@ use super::release::{
     finish_ai_failure, finish_ai_success, release_permanent_ai_failure,
     release_retryable_ai_failure,
 };
-use super::{AiRunOptions, AiTaskOutcome};
+use super::{
+    AiRunOptions, AiTaskOutcome, AiTaskStatus,
+    pinned::{self, Prepared, Resolution},
+    release::{NotApplied, release_not_applied},
+};
+
+pub(super) fn blocked(task: &ClaimedAiResult, reason: &str) -> AiTaskOutcome {
+    AiTaskOutcome {
+        article_ai_result_id: task.id,
+        article_id: task.article_id,
+        status: AiTaskStatus::InputBlocked,
+        article_advance: None,
+        error_kind: Some(reason.into()),
+        storage_failed: false,
+    }
+}
 
 pub(super) async fn process_one(
-    metrics: Option<rss_ai_news_observability::SharedMetrics>,
     ctx: Arc<AiDeps>,
     owner: String,
     claimed: ClaimedAiResult,
     opts: Arc<AiRunOptions>,
+    metrics: Option<rss_ai_news_observability::SharedMetrics>,
 ) -> AiTaskOutcome {
     let emitter = RunEventEmitter {
         run_id: &ctx.run.run_id,
         stage: "ai_run",
         repo: ctx.event_repo.as_ref(),
     };
-    let article = match ctx.article_repo.find_by_id(claimed.article_id).await {
-        Ok(Some(article)) => article,
-        Ok(None) => {
-            let message = format!("article {} not found", claimed.article_id);
-            return release_permanent_ai_failure(
-                &ctx,
+    let Prepared {
+        mut task,
+        models: chain,
+        requests,
+    } = match pinned::resolve(&ctx, &claimed, &opts).await {
+        Ok(Resolution::Pinned(prepared)) => prepared,
+        Ok(Resolution::Blocked(reason)) => {
+            return match ctx
+                .ai_result_repo
+                .hold_input(&claimed, &owner, reason)
+                .await
+            {
+                Ok(true) => blocked(&claimed, reason),
+                Ok(false) => {
+                    release_not_applied(&emitter, &claimed, "hold", NotApplied::LeaseLost).await
+                }
+                Err(error) => {
+                    release_not_applied(&emitter, &claimed, "hold", NotApplied::Storage(&error))
+                        .await
+                }
+            };
+        }
+        Err(error) => {
+            return release_not_applied(
                 &emitter,
-                &owner,
                 &claimed,
-                &message,
-                "article_missing",
-                (ctx.clock)(),
+                "load_input",
+                NotApplied::Storage(&error),
             )
             .await;
         }
-        // A transient read error (pool timeout, busy, serialization failure)
-        // says nothing about the task: it goes back through the budgeted
-        // retryable release like a 5xx. Only non-retryable errors are final.
-        // Either way the run's own database failed (R2-S5): the outcome is
-        // flagged so the run reports it, while the release state stays as
-        // it landed.
-        Err(error) => {
-            let message = error.display_user();
-            let kind = error.error_kind().to_string();
-            let now = (ctx.clock)();
-            let mut outcome = if error.is_retryable() {
-                release_retryable_ai_failure(
-                    &ctx,
-                    &emitter,
-                    &owner,
-                    &claimed,
-                    &message,
-                    &kind,
-                    opts.max_attempts,
-                    now,
-                )
-                .await
-            } else {
-                release_permanent_ai_failure(&ctx, &emitter, &owner, &claimed, &message, &kind, now)
-                    .await
-            };
-            outcome.storage_failed = true;
-            return outcome;
-        }
+        Ok(Resolution::Live) => match prepare_live(&ctx, &emitter, &owner, &claimed, &opts).await {
+            Ok(input) => input,
+            Err(outcome) => return outcome,
+        },
     };
-
-    // W14-A：模型链 = [主模型(claimed.model_id 行身份), ...fallback]，去重。主模型锚定
-    // claimed.model_id（幂等键）而非 opts.model_id —— pending 行可能由旧配置创建，重试须
-    // 沿用其身份模型（codex P2 BLOCKER）。一次"模型尝试" = invoke + 写 artifact + parse +
-    // outcome 整段；任一步失败且 should_fallback 即试下一个模型（内容类错误在 parse 阶段，
-    // 故循环须包住整段而非仅 invoke，codex P3 BLOCKER）。
-    let chain = build_model_chain(&claimed.model_id, &opts.fallback_models);
     let mut attempts: Vec<serde_json::Value> = Vec::with_capacity(chain.len());
     let mut last_error: Option<AiError> = None;
 
-    let mut body_text = article.body_text;
-    truncate_chars(&mut body_text, opts.max_input_chars as usize);
-    let mut task = AiTask {
-        article_ai_result_id: claimed.id,
-        article_id: claimed.article_id,
-        title: article.title,
-        body_text,
-        category_key: opts.category_key.clone(),
-        prompt_template: opts.prompt_template.clone(),
-        model_id: String::new(),
-        max_tokens: opts.max_tokens,
-        temperature: opts.temperature,
-        reasoning_effort: opts.reasoning_effort,
-    };
-
     for (attempt_index, model) in chain.iter().enumerate() {
         task.model_id.clone_from(model);
-        match run_model_attempt(&ctx, &task, attempt_index, metrics.as_deref()).await {
+        if let Some(request_sha256) = requests.get(attempt_index) {
+            let attempt = Attempt {
+                model_index: attempt_index as i64,
+                model_id: model,
+                request_sha256,
+                min_importance_score: i32::from(opts.min_importance_score.get()),
+            };
+            match ctx
+                .ai_result_repo
+                .begin_attempt(&claimed, &owner, &attempt)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    return release_not_applied(
+                        &emitter,
+                        &claimed,
+                        "begin_attempt",
+                        NotApplied::LeaseLost,
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    return release_not_applied(
+                        &emitter,
+                        &claimed,
+                        "begin_attempt",
+                        NotApplied::Storage(&error),
+                    )
+                    .await;
+                }
+            }
+        }
+        let result = run_model_attempt(&ctx, &task, attempt_index, metrics.as_deref()).await;
+        if !requests.is_empty() {
+            let status = match &result {
+                Ok(a) if a.keep => "succeeded",
+                Ok(_) => "filtered",
+                Err(AiError::HttpTimeout { .. } | AiError::ConnectionFailed(_)) => "unknown",
+                Err(error) => error.error_kind(),
+            };
+            if let Err(error) = ctx
+                .ai_result_repo
+                .finish_attempt(&claimed, attempt_index as i64, status)
+                .await
+            {
+                return release_not_applied(
+                    &emitter,
+                    &claimed,
+                    "finish_attempt",
+                    NotApplied::Storage(&error),
+                )
+                .await;
+            }
+        }
+        match result {
             Ok(attempt) => {
                 return finish_ai_success(
                     &ctx, &emitter, &owner, &claimed, &opts, attempt, model, &chain[0], &attempts,
@@ -137,10 +176,91 @@ pub(super) async fn process_one(
     .await
 }
 
+async fn prepare_live(
+    ctx: &AiDeps,
+    emitter: &RunEventEmitter<'_>,
+    owner: &str,
+    claimed: &ClaimedAiResult,
+    opts: &AiRunOptions,
+) -> Result<Prepared, AiTaskOutcome> {
+    let article = match ctx.article_repo.find_by_id(claimed.article_id).await {
+        Ok(Some(article)) => article,
+        Ok(None) => {
+            let message = format!("article {} not found", claimed.article_id);
+            return Err(release_permanent_ai_failure(
+                ctx,
+                emitter,
+                owner,
+                claimed,
+                &message,
+                "article_missing",
+                (ctx.clock)(),
+            )
+            .await);
+        }
+        // A transient read error (pool timeout, busy, serialization failure)
+        // says nothing about the task: it goes back through the budgeted
+        // retryable release like a 5xx. Only non-retryable errors are final.
+        // Either way the run's own database failed (R2-S5): the outcome is
+        // flagged so the run reports it, while the release state stays as
+        // it landed.
+        Err(error) => {
+            let message = error.display_user();
+            let kind = error.error_kind().to_string();
+            let now = (ctx.clock)();
+            let mut outcome = if error.is_retryable() {
+                release_retryable_ai_failure(
+                    ctx,
+                    emitter,
+                    owner,
+                    claimed,
+                    &message,
+                    &kind,
+                    opts.max_attempts,
+                    now,
+                )
+                .await
+            } else {
+                release_permanent_ai_failure(ctx, emitter, owner, claimed, &message, &kind, now)
+                    .await
+            };
+            outcome.storage_failed = true;
+            return Err(outcome);
+        }
+    };
+
+    // W14-A：模型链 = [主模型(claimed.model_id 行身份), ...fallback]，去重。主模型锚定
+    // claimed.model_id（幂等键）而非 opts.model_id —— pending 行可能由旧配置创建，重试须
+    // 沿用其身份模型（codex P2 BLOCKER）。一次"模型尝试" = invoke + 写 artifact + parse +
+    // outcome 整段；任一步失败且 should_fallback 即试下一个模型（内容类错误在 parse 阶段，
+    // 故循环须包住整段而非仅 invoke，codex P3 BLOCKER）。
+    let chain = build_model_chain(&claimed.model_id, &opts.fallback_models);
+    let mut body_text = article.body_text;
+    truncate_chars(&mut body_text, opts.max_input_chars as usize);
+    let task = AiTask {
+        article_ai_result_id: claimed.id,
+        article_id: claimed.article_id,
+        title: article.title,
+        body_text,
+        category_key: opts.category_key.clone(),
+        prompt_template: opts.prompt_template.clone(),
+        model_id: String::new(),
+        max_tokens: opts.max_tokens,
+        temperature: opts.temperature,
+        reasoning_effort: opts.reasoning_effort,
+    };
+
+    Ok(Prepared {
+        task,
+        models: chain,
+        requests: Vec::new(),
+    })
+}
+
 /// W14-A：构造模型尝试链 `[主模型, ...fallback]`，主模型恒在首位，其余 trim / 去空白 /
 /// 去主模型 / 链内去重。effective 层已规范化 fallback，但主模型此处取 `claimed.model_id`
 /// （行身份，可能与当前配置主模型不同），故仍在此去重一次。
-fn build_model_chain(primary: &str, fallback_models: &[String]) -> Vec<String> {
+pub(super) fn build_model_chain(primary: &str, fallback_models: &[String]) -> Vec<String> {
     let mut chain = vec![primary.to_string()];
     for model in fallback_models {
         let model = model.trim();

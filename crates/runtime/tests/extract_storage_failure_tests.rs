@@ -130,9 +130,17 @@ impl ArticleRepository for FlakyArticleRepo {
         date_to: Option<OffsetDateTime>,
         batch_size: u32,
         after_id: i64,
+        projection: rss_ai_news_storage::repo::article::BackfillProjection<'_>,
     ) -> Result<Vec<BackfillArticleCandidate>, StorageError> {
         self.inner
-            .list_in_window_for_backfill(category_key, date_from, date_to, batch_size, after_id)
+            .list_in_window_for_backfill(
+                category_key,
+                date_from,
+                date_to,
+                batch_size,
+                after_id,
+                projection,
+            )
             .await
     }
     async fn list_for_content_hash_reindex(

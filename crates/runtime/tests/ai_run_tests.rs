@@ -810,9 +810,17 @@ impl rss_ai_news_storage::ArticleRepository for FlakyArticleRepo {
         date_to: Option<OffsetDateTime>,
         batch_size: u32,
         after_id: i64,
+        projection: rss_ai_news_storage::repo::article::BackfillProjection<'_>,
     ) -> Result<Vec<rss_ai_news_storage::BackfillArticleCandidate>, StorageError> {
         self.inner
-            .list_in_window_for_backfill(category_key, date_from, date_to, batch_size, after_id)
+            .list_in_window_for_backfill(
+                category_key,
+                date_from,
+                date_to,
+                batch_size,
+                after_id,
+                projection,
+            )
             .await
     }
     async fn list_for_content_hash_reindex(
@@ -1125,8 +1133,8 @@ async fn seed_identity_row(
 ) {
     sqlx::query(
         "INSERT INTO article_ai_results (article_id, prompt_version, output_schema_version, \
-         model_id, state, importance_score, keep_decision, summary, tags_json) \
-         VALUES (?, 1, 1, 'test-model', ?, ?, ?, 'summary', '[\"ai\"]')",
+         model_id, input_origin, state, importance_score, keep_decision, summary, tags_json) \
+         VALUES (?, 1, 1, 'test-model', 'live', ?, ?, ?, 'summary', '[\"ai\"]')",
     )
     .bind(article_id)
     .bind(state)
@@ -1220,7 +1228,12 @@ async fn backfilled_persisted_article_becomes_publishable_after_ai_success() {
             date_to: None,
             batch_size: 1,
             new_prompt_version_tag: "backfill-e2e".to_string(),
-            new_prompt_version_sha256: "sha-backfill-e2e".to_string(),
+            input: rss_ai_news_runtime::flows::backfill::BackfillInputOptions {
+                template: "{title} {body_text}".into(),
+                max_tokens: 128,
+                max_input_chars: 1024,
+                ..Default::default()
+            },
             new_prompt_version_description: "test".to_string(),
             model_id: "test-model".to_string(),
             output_schema_version: 1,

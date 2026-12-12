@@ -65,8 +65,21 @@ pub struct ArticleAiTaskCandidate {
     pub in_window: bool,
 }
 
-#[derive(Debug, Clone)]
+/// Bound both the body projection and the exact experiment tuple used
+/// to detect already-enqueued articles in the same read.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BackfillProjection<'a> {
+    pub max_input_chars: u32,
+    pub prompt_version: i64,
+    pub schema: i64,
+    pub model: &'a str,
+}
+
+#[derive(Debug, Clone, FromRow)]
 pub struct BackfillArticleCandidate {
+    pub already_enqueued: bool,
+    pub title: String,
+    pub body_text: String,
     pub article_id: i64,
     pub state: String,
 }
@@ -160,6 +173,7 @@ pub trait ArticleRepository: Send + Sync {
         date_to: Option<OffsetDateTime>,
         batch_size: u32,
         after_id: i64,
+        projection: BackfillProjection<'_>,
     ) -> Result<Vec<BackfillArticleCandidate>, StorageError>;
     async fn list_for_content_hash_reindex(
         &self,
@@ -419,37 +433,43 @@ ORDER BY source_at ASC, article_id ASC
 LIMIT $4
 "#;
 
-/// DR-S7: `$5` is the category; articles map to it through their origin
-/// entry's source, as in the AI claim.
-const LIST_ARTICLES_IN_WINDOW_FOR_BACKFILL_SQL: &str = r#"
-SELECT a.id AS article_id, a.state
+// Do not skip the transactional conflict reconciliation for persisted
+// articles. For the others, an existing tuple needs no writes or rendering.
+// If another writer wins after the read, INSERT ON CONFLICT still arbitrates.
+macro_rules! backfill_candidates {
+    ($window:expr,$body:literal) => {
+        concat!(
+            r#"
+SELECT a.id AS article_id, a.state, prior.id IS NOT NULL AS already_enqueued,
+       CASE WHEN prior.id IS NULL THEN a.title ELSE '' END AS title,
+       CASE WHEN prior.id IS NULL THEN "#,
+            $body,
+            r#" ELSE '' END AS body_text
 FROM articles a
 JOIN feed_entries fe ON fe.id = a.origin_feed_entry_id
 JOIN feed_sources fs ON fs.id = fe.source_id
-WHERE a.state <> 'retired'
-  AND a.id > $1
-  AND ($2 IS NULL OR a.created_at >= $2)
-  AND ($3 IS NULL OR a.created_at < $3)
+LEFT JOIN article_ai_results prior ON a.state <> 'persisted' AND prior.article_id=a.id
+    AND prior.prompt_version=$7 AND prior.output_schema_version=$8 AND prior.model_id=$9
+WHERE a.state <> 'retired' AND a.id > $1 AND "#,
+            $window,
+            r#"
   AND fs.category_key = $5
 ORDER BY a.id ASC
 LIMIT $4
-"#;
-
-// SQLite TEXT `created_at`: compare normalised UTC text, see `feed_entry_sql.rs`
-// and `super::sqlite_utc_seconds`. PostgreSQL keeps the shared SQL.
-const LIST_ARTICLES_IN_WINDOW_FOR_BACKFILL_SQLITE_SQL: &str = r#"
-SELECT a.id AS article_id, a.state
-FROM articles a
-JOIN feed_entries fe ON fe.id = a.origin_feed_entry_id
-JOIN feed_sources fs ON fs.id = fe.source_id
-WHERE a.state <> 'retired'
-  AND a.id > $1
-  AND ($2 IS NULL OR replace(substr(a.created_at, 1, 19), 'T', ' ') >= $2)
-  AND ($3 IS NULL OR replace(substr(a.created_at, 1, 19), 'T', ' ') < $3)
-  AND fs.category_key = $5
-ORDER BY a.id ASC
-LIMIT $4
-"#;
+"#
+        )
+    };
+}
+const LIST_ARTICLES_IN_WINDOW_FOR_BACKFILL_SQL: &str = backfill_candidates!(
+    "($2::timestamptz IS NULL OR a.created_at >= $2) AND ($3::timestamptz IS NULL OR a.created_at < $3)",
+    "substr(a.body_text,1,$6::integer)"
+);
+// SQLite substr(TEXT) stops at NUL. Preserve such values for the Rust
+// character truncation used for live requests.
+const LIST_ARTICLES_IN_WINDOW_FOR_BACKFILL_SQLITE_SQL: &str = backfill_candidates!(
+    sqlite_backfill_window!("a.created_at", "$2", "$3"),
+    "CASE WHEN instr(a.body_text,char(0))>0 THEN a.body_text ELSE substr(a.body_text,1,$6) END"
+);
 
 const LIST_ARTICLES_FOR_CONTENT_HASH_REINDEX_SQL: &str = r#"
 SELECT id, body_text, content_hash
@@ -576,6 +596,7 @@ impl ArticleRepository for ArticleRepo {
         date_to: Option<OffsetDateTime>,
         batch_size: u32,
         after_id: i64,
+        projection: BackfillProjection<'_>,
     ) -> Result<Vec<BackfillArticleCandidate>, StorageError> {
         match &self.pool {
             StoragePool::Sqlite(p) => {
@@ -586,6 +607,7 @@ impl ArticleRepository for ArticleRepo {
                     date_to,
                     batch_size,
                     after_id,
+                    projection,
                 )
                 .await
             }
@@ -597,6 +619,7 @@ impl ArticleRepository for ArticleRepo {
                     date_to,
                     batch_size,
                     after_id,
+                    projection,
                 )
                 .await
             }
@@ -876,23 +899,21 @@ async fn sqlite_list_in_window_for_backfill(
     date_to: Option<OffsetDateTime>,
     batch_size: u32,
     after_id: i64,
+    projection: BackfillProjection<'_>,
 ) -> Result<Vec<BackfillArticleCandidate>, StorageError> {
-    sqlx::query_as::<_, BackfillArticleCandidateRow>(
-        LIST_ARTICLES_IN_WINDOW_FOR_BACKFILL_SQLITE_SQL,
-    )
-    .bind(after_id)
-    .bind(date_from.map(super::sqlite_utc_seconds))
-    .bind(date_to.map(super::sqlite_utc_seconds))
-    .bind(i64::from(batch_size))
-    .bind(category_key)
-    .fetch_all(pool)
-    .await
-    .map(|rows| {
-        rows.into_iter()
-            .map(BackfillArticleCandidate::from)
-            .collect()
-    })
-    .map_err(StorageError::from)
+    sqlx::query_as::<_, BackfillArticleCandidate>(LIST_ARTICLES_IN_WINDOW_FOR_BACKFILL_SQLITE_SQL)
+        .bind(after_id)
+        .bind(date_from.map(super::sqlite_utc_seconds))
+        .bind(date_to.map(super::sqlite_utc_seconds))
+        .bind(i64::from(batch_size))
+        .bind(category_key)
+        .bind(i32::try_from(projection.max_input_chars).unwrap_or(i32::MAX))
+        .bind(projection.prompt_version)
+        .bind(projection.schema)
+        .bind(projection.model)
+        .fetch_all(pool)
+        .await
+        .map_err(StorageError::from)
 }
 
 async fn sqlite_list_for_content_hash_reindex(
@@ -1109,20 +1130,20 @@ async fn pg_list_in_window_for_backfill(
     date_to: Option<OffsetDateTime>,
     batch_size: u32,
     after_id: i64,
+    projection: BackfillProjection<'_>,
 ) -> Result<Vec<BackfillArticleCandidate>, StorageError> {
-    sqlx::query_as::<_, BackfillArticleCandidateRow>(LIST_ARTICLES_IN_WINDOW_FOR_BACKFILL_SQL)
+    sqlx::query_as::<_, BackfillArticleCandidate>(LIST_ARTICLES_IN_WINDOW_FOR_BACKFILL_SQL)
         .bind(after_id)
         .bind(date_from)
         .bind(date_to)
         .bind(i64::from(batch_size))
         .bind(category_key)
+        .bind(i32::try_from(projection.max_input_chars).unwrap_or(i32::MAX))
+        .bind(projection.prompt_version)
+        .bind(projection.schema)
+        .bind(projection.model)
         .fetch_all(pool)
         .await
-        .map(|rows| {
-            rows.into_iter()
-                .map(BackfillArticleCandidate::from)
-                .collect()
-        })
         .map_err(StorageError::from)
 }
 
@@ -1206,21 +1227,6 @@ struct ArticleRow {
     state: String,
     created_at: OffsetDateTime,
     updated_at: OffsetDateTime,
-}
-
-#[derive(Debug, FromRow)]
-struct BackfillArticleCandidateRow {
-    article_id: i64,
-    state: String,
-}
-
-impl From<BackfillArticleCandidateRow> for BackfillArticleCandidate {
-    fn from(row: BackfillArticleCandidateRow) -> Self {
-        Self {
-            article_id: row.article_id,
-            state: row.state,
-        }
-    }
 }
 
 impl TryFrom<ArticleRow> for Article {

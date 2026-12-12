@@ -39,6 +39,13 @@ pub struct TokenUsage {
 
 #[async_trait]
 pub trait AiClient: Send + Sync {
+    /// No endpoint for in-process clients.
+    fn endpoint(&self) -> Option<&str> {
+        None
+    }
+    fn timeout(&self) -> Option<Duration> {
+        None
+    }
     async fn invoke(&self, task: &AiTask) -> Result<AiResponse, AiError>;
 }
 
@@ -99,6 +106,9 @@ impl OpenAiCompatClient {
 
         let chat_completions_url = chat_completions_url(&cfg.api_base)?;
         let http_client = reqwest::Client::builder()
+            // The configured completions URL is the only delivery target.
+            // Following a 307/308 would POST the body again outside the journal.
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(cfg.request_timeout)
             .build()
             .map_err(|err| AiError::InvalidConfig(err.to_string()))?;
@@ -116,37 +126,49 @@ impl OpenAiCompatClient {
     }
 }
 
+/// Single renderer for the bytes fingerprinted at enqueue and sent on each invocation.
+pub fn request_body(task: &AiTask) -> serde_json::Value {
+    let prompt = render_prompt(
+        &task.prompt_template,
+        &PromptInput {
+            title: &task.title,
+            body_text: &task.body_text,
+            category_key: &task.category_key,
+        },
+        &PromptRenderConfig {
+            max_input_chars: task.body_text.chars().count(),
+        },
+    );
+
+    let mut request_body = json!({
+        "model": task.model_id,
+        "messages": [
+            { "role": "system", "content": SYSTEM_MESSAGE },
+            { "role": "user", "content": prompt }
+        ],
+        "max_tokens": task.max_tokens,
+        "temperature": task.temperature,
+    });
+    // Opt-in: without a configured level the key stays absent, so the
+    // body matches what non-reasoning endpoints have always received.
+    if let Some(effort) = task.reasoning_effort {
+        request_body["reasoning_effort"] = json!(effort.as_str());
+    }
+
+    request_body
+}
+
 #[async_trait]
 impl AiClient for OpenAiCompatClient {
+    fn endpoint(&self) -> Option<&str> {
+        Some(self.chat_completions_url.as_str())
+    }
+    fn timeout(&self) -> Option<Duration> {
+        Some(self.request_timeout)
+    }
     async fn invoke(&self, task: &AiTask) -> Result<AiResponse, AiError> {
         let start = Instant::now();
-        let prompt = render_prompt(
-            &task.prompt_template,
-            &PromptInput {
-                title: &task.title,
-                body_text: &task.body_text,
-                category_key: &task.category_key,
-            },
-            &PromptRenderConfig {
-                max_input_chars: task.body_text.chars().count(),
-            },
-        );
-
-        let mut request_body = json!({
-            "model": task.model_id,
-            "messages": [
-                { "role": "system", "content": SYSTEM_MESSAGE },
-                { "role": "user", "content": prompt }
-            ],
-            "max_tokens": task.max_tokens,
-            "temperature": task.temperature,
-        });
-        // Opt-in: without a configured level the key stays absent, so the
-        // body matches what non-reasoning endpoints have always received.
-        if let Some(effort) = task.reasoning_effort {
-            request_body["reasoning_effort"] = json!(effort.as_str());
-        }
-
+        let request_body = request_body(task);
         let request = self
             .http_client
             .post(self.chat_completions_url.clone())
@@ -155,7 +177,6 @@ impl AiClient for OpenAiCompatClient {
         // RequestBuilder owns the serialized bytes; release intermediate copies
         // before waiting for the network response.
         drop(request_body);
-        drop(prompt);
         let response = request
             .send()
             .await
@@ -242,8 +263,7 @@ fn classify_error_response(
     retry_after_seconds: Option<u64>,
     api_key: &str,
 ) -> AiError {
-    let parsed = serde_json::from_str::<serde_json::Value>(&body).ok();
-    let Some(parsed) = parsed else {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&body) else {
         let mut error =
             classify_http_status(code, body.replace(api_key, "***"), retry_after_seconds);
         // Preserve status/body-based classification, but never retain an error
@@ -330,7 +350,7 @@ fn map_reqwest_error(err: reqwest::Error, timeout: Duration) -> AiError {
     AiError::ConnectionFailed(err.to_string())
 }
 
-fn chat_completions_url(api_base: &str) -> Result<Url, AiError> {
+pub fn chat_completions_url(api_base: &str) -> Result<Url, AiError> {
     let mut url = Url::parse(api_base)
         .map_err(|err| AiError::InvalidConfig(format!("api_base invalid: {err}")))?;
     let base_path = url.path().trim_end_matches('/');

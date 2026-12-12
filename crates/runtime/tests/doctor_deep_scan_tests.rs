@@ -171,6 +171,26 @@ async fn i9_ai_violation_counts_only_exhausted_pending() {
 }
 
 #[tokio::test]
+async fn i9_ai_excludes_held_inputs_until_they_can_be_claimed_again() {
+    let pool = make_pool().await;
+    let article = insert_article(&pool, "ai_pending").await;
+    let id = insert_ai_result(&pool, article, "pending", None, None).await;
+    let db = StoragePool::Sqlite(pool.clone());
+    for (reason, expected) in [(Some("missing input"), 0), (None, 1)] {
+        sqlx::query(
+            "UPDATE article_ai_results SET attempt_count=3, input_block_reason=? WHERE id=?",
+        )
+        .bind(reason)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let report = run(&db, &retry_config()).await.unwrap();
+        assert_eq!(violations(&report, InvariantId::I9Ai), expected);
+    }
+}
+
+#[tokio::test]
 async fn deep_scan_reports_all_violations_and_at_most_fifty_samples() {
     let pool = make_pool().await;
     let seed = insert_feed_entry(&pool).await;

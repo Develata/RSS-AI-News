@@ -32,6 +32,8 @@ pub struct NewAiResult {
 
 #[derive(Debug, Clone, FromRow)]
 pub struct ClaimedAiResult {
+    pub input_origin: String,
+    pub attempt_count: i64,
     pub id: i64,
     pub article_id: i64,
     pub prompt_version: i64,
@@ -108,7 +110,7 @@ pub struct ReleaseSuccessOutcome {
 }
 
 #[async_trait]
-pub trait ArticleAiResultRepository: Send + Sync {
+pub trait ArticleAiResultRepository: Send + Sync + super::ai_input::AiInputRepository {
     async fn insert_pending(&self, item: &NewAiResult) -> Result<Option<i64>, StorageError>;
     async fn claim_pending(
         &self,
@@ -209,6 +211,7 @@ pub trait ArticleAiResultRepository: Send + Sync {
     /// 时。已推进的 article（`ai_done`、`published` 等）保持不变，插入照常保留。
     async fn insert_backfill_pending(
         &self,
+        input: &super::ai_input::HashedInput,
         item: &NewAiResult,
         now: OffsetDateTime,
     ) -> Result<InsertPendingOutcome, StorageError>;

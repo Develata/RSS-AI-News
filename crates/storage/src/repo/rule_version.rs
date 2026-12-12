@@ -20,6 +20,10 @@ pub struct RuleVersion {
     pub created_at: OffsetDateTime,
 }
 
+pub(super) fn is_builtin_prompt(kind: &str, tag: &str, description: &str, sha: &str) -> bool {
+    (kind, tag, description, sha) == ("prompt", "default", "default prompt version", "0")
+}
+
 #[async_trait]
 pub trait RuleVersionRepository: Send + Sync {
     async fn get_or_create(
@@ -35,6 +39,29 @@ pub trait RuleVersionRepository: Send + Sync {
     /// `superseded`）。partial unique index `uq_rule_versions_kind_active`
     /// 保证至多返回一行；多 active 在 DB 层就被拒绝写入。
     async fn active_rule(&self, kind: &str) -> Result<Option<RuleVersion>, StorageError>;
+
+    /// Before 0014 the first backfill could become the active prompt, even
+    /// occupying the default tag. Never change that historical row in place.
+    async fn live_prompt_version(&self) -> Result<i64, StorageError> {
+        let mut active = self.active_rule("prompt").await?;
+        if active.is_none() {
+            self.get_or_create("prompt", "default", "default prompt version", "0")
+                .await?;
+            active = self.active_rule("prompt").await?;
+        }
+        if let Some(rule) = active
+            && is_builtin_prompt(
+                &rule.kind,
+                &rule.version_tag,
+                &rule.description,
+                &rule.payload_sha256,
+            )
+        {
+            return Ok(rule.id);
+        }
+        self.active_rule_or_register("live_prompt", "default", "default prompt version", "0")
+            .await
+    }
 
     /// 以 `status='pending'` 插入一行（**不**冲突 partial unique
     /// `uq_rule_versions_kind_active`）。reindex 启动时的入口；完成后由

@@ -18,6 +18,7 @@ use crate::events::RunEventEmitter;
 use crate::flows::maintenance::{emit_maintenance_outcome, purge_expired_artifacts};
 
 mod dto;
+pub(crate) mod pinned;
 mod process;
 mod release;
 
@@ -298,6 +299,37 @@ impl AiRunFlow {
         }
     }
 
+    /// Recheck quarantined rows before claiming, without spending their retry budget.
+    async fn review_held(
+        &self,
+        opts: &AiRunOptions,
+        summary: &mut AiProcessSummary,
+    ) -> Result<(), rss_ai_news_storage::StorageError> {
+        let repo = &self.ctx.ai_result_repo;
+        let mut after = 0;
+        loop {
+            let held = repo.held_inputs(&opts.category_key, after).await?;
+            if held.is_empty() {
+                return Ok(());
+            }
+            for held_row in held {
+                let row = held_row.task;
+                after = row.id;
+                let reason = match pinned::classify(&self.ctx, &row, opts, held_row.input) {
+                    pinned::Resolution::Blocked(reason) => {
+                        summary.record(process::blocked(&row, reason));
+                        Some(reason)
+                    }
+                    _ => None,
+                };
+                if reason != Some(held_row.input_block_reason.as_str()) {
+                    repo.change_hold(&row, &held_row.input_block_reason, reason)
+                        .await?;
+                }
+            }
+        }
+    }
+
     /// Claims one batch, shared between in-window ("fresh") pending tasks and
     /// the rest (C9, plan/03 §5.2), as one storage transaction (R2-B2): a
     /// failing side rolls the whole batch back instead of stranding claimed
@@ -357,6 +389,10 @@ impl AiRunFlow {
 
         let owner = build_owner_id();
         let mut summary = AiProcessSummary::default();
+        if let Err(error) = self.review_held(&opts, &mut summary).await {
+            tracing::error!("AI input review failed: {error}");
+            summary.claim_error = Some(error.error_kind().into());
+        }
         // F6-3: 0 = 不限。Option<u32> 表达"无上限"，命中上限主动 break + INFO。
         let cap: Option<u32> = if opts.max_batches == 0 {
             None
@@ -422,7 +458,9 @@ impl AiRunFlow {
                 break;
             }
 
-            summary.claimed += claimed.len() as u32;
+            let batch_len = claimed.len() as u32;
+            let held_before = summary.input_blocked;
+            summary.claimed += batch_len;
             summary.batches_executed += 1;
             let retryable_before = summary.retryable_failed;
 
@@ -437,11 +475,11 @@ impl AiRunFlow {
                     let owner = owner.clone();
                     let opts = Arc::clone(&opts);
                     join_set.spawn(process::process_one(
-                        self.metrics.clone(),
                         ctx,
                         owner,
                         task,
                         opts,
+                        self.metrics.clone(),
                     ));
                 }
                 let Some(result) = join_set.join_next().await else {
@@ -456,6 +494,14 @@ impl AiRunFlow {
                 }
             }
 
+            let held = summary.input_blocked - held_before;
+            summary.claimed -= held;
+            if held == batch_len {
+                // All held rows are now excluded from claim. Give the next
+                // eligible article its normal batch and provider budget.
+                summary.batches_executed -= 1;
+                continue;
+            }
             // F6-3: 同 ExtractFlow 路径，本批次产生 retryable 失败 ⇒ 这些
             // 任务已回到 pending 且 lease 释放，下次 claim 会立即捞回形成
             // retry-loop。主动终止，留待下一次 run 重试。
@@ -487,6 +533,7 @@ impl AiRunFlow {
                     "filtered": summary.filtered,
                     "retryable_failed": summary.retryable_failed,
                     "permanent_failed": summary.permanent_failed,
+                    "input_blocked":summary.input_blocked,
                     "lease_lost": summary.lease_lost,
                     "release_failed": summary.release_failed,
                     "tasks_panicked": summary.tasks_panicked,
@@ -558,6 +605,16 @@ impl AiProcessSummary {
             AiTaskStatus::PermanentFailed => self.permanent_failed += 1,
             AiTaskStatus::LeaseLost => self.lease_lost += 1,
             AiTaskStatus::ReleaseFailed => self.release_failed += 1,
+            AiTaskStatus::InputBlocked => {
+                self.input_blocked += 1;
+                if self.blocked_samples.len() < 32 {
+                    self.blocked_samples.push((
+                        outcome.article_ai_result_id,
+                        outcome.error_kind.unwrap_or_default(),
+                    ));
+                }
+                return;
+            }
         }
         if !matches!(
             outcome.status,
