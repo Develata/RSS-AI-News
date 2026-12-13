@@ -30,6 +30,10 @@ pub(super) struct Pass<'a> {
     fingerprint: String,
 }
 impl ScreeningPlan {
+    pub(super) fn ranks_candidates(&self) -> bool {
+        self.policy.routes.iter().any(|r| r.action == Action::TopK)
+    }
+
     pub(super) fn start(&self, batch: u32) -> Pass<'_> {
         let key = &self.category.identity;
         Pass {

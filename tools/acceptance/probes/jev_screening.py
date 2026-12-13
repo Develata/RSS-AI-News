@@ -71,7 +71,8 @@ def populate(db):
     db.commit()
 
 
-def run(binary, cwd, server, name, expected, *, mode=None, dispatch=False, status=200, approval=False):
+def run(binary, cwd, server, name, expected, *, mode=None, dispatch=False, status=200, approval=False,
+        top_k=False, backlog=()):
     server.jev, server.llm, server.jev_status = [], [], status
     url = f"http://127.0.0.1:{server.server_port}"
     env = {"PATH": os.defpath, "OPENAI_API_KEY": FIXTURE_KEY, "OPENAI_BASE_URL": url}
@@ -108,14 +109,16 @@ instructions = "Rate?"
 levels = ["A", "B", "C", "D", "E"]
 """)
         if mode:
-            config.write('[category.screening]\nworkflow = "jev_gate"\n')
+            workflow = "jev_routed" if top_k else "jev_gate"
+            config.write(f'[category.screening]\nworkflow = "{workflow}"\n')
             if mode != "default":
                 config.write(f'mode = "{mode}"\n')
             if dispatch:
                 config.write('on_unsure = "dispatch"\n')
             if approval:
                 config.write('[category.screening.approval]\npolicy_version = "' + "a" * 64 + '"\n')
-            config.write('[[category.screening.routes]]\nname = "gate"\nsources = ["sample"]\naction = "gate"\n')
+            config.write('[[category.screening.routes]]\nname = "sample"\nsources = ["sample"]\n')
+            config.write('action = "top_k"\nk = 1\n' if top_k else 'action = "gate"\n')
 
     def invoke(*args):
         p = subprocess.run([binary, "-o", "json", "-C", "alpha", *args], env=env, cwd=cwd,
@@ -128,6 +131,10 @@ levels = ["A", "B", "C", "D", "E"]
     invoke("migrate", "run")
     with closing(sqlite3.connect(cwd / "data/rss-ai-news.db")) as db:
         populate(db)
+        if backlog:
+            db.executemany("UPDATE feed_entries SET discovered_at='2001-01-01T00:00:00Z' WHERE id=?",
+                           [(i,) for i in backlog])
+            db.commit()
         shadow = name in ("shadow", "changed_inputs")
         if shadow:
             invoke("decision-run")
@@ -149,7 +156,12 @@ levels = ["A", "B", "C", "D", "E"]
         if mode:
             check(len(outcomes) == 5 and outcomes[-1][2:] == ("pass", "route_llm", 1), outcomes)
             check([row[0] for row in outcomes if row[-1]] == expected, outcomes)
-            if name == "changed_inputs":
+            if top_k:
+                winner = 3 if 4 in backlog and 3 not in backlog else 4
+                reasons = ["in_quota" if i == winner else "below_quota" for i in range(1, 5)]
+                check([r[3] for r in outcomes[:4]] == reasons, (name, outcomes))
+                check(all(r[1] == mode for r in outcomes), outcomes)
+            elif name == "changed_inputs":
                 check([r[3] for r in outcomes[:4]] == ["missing_input", "input_mismatch", "uncertain", "valuable"],
                       outcomes)
             elif approval:
@@ -179,7 +191,7 @@ levels = ["A", "B", "C", "D", "E"]
         invoke("publish", "--local-only")
         delivered = [r[0] for r in db.execute("""SELECT i.article_id FROM publish_items i
             JOIN publish_records p ON p.id=i.publish_record_id WHERE p.state='published_local' ORDER BY 1""")]
-        check(delivered == [i for i in expected if BATCH[i][1]], (name, delivered))
+        check(delivered == [i for i in expected if BATCH[i][1] and i not in backlog], (name, delivered))
         return dict(case=name, llm_ids=sorted(server.llm), jev_ids=sorted(server.jev), jev_http=status if server.jev else None,
                     jev_reported_input_tokens=tokens if status == 200 else None, delivered=delivered, screening=outcomes)
 
@@ -207,7 +219,17 @@ def compare(binary):
                     rows.append(row)
                     row["llm_saved"] = len(rows[0]["llm_ids"]) - len(row["llm_ids"])
                     row["missed_vs_baseline"] = sorted(set(rows[0]["delivered"]) - set(row["delivered"]))
-            return dict(synthetic=True, binary_sha256=binary_digest(binary), cases=rows)
+            ranking = []
+            for name, mode, backlog, expected in [
+                ("all_fresh", "enforce", (), [4, 5]),
+                ("one_backlog", "enforce", (5,), [4, 5]),
+                ("two_sides", "enforce", (4, 5), [3, 5]),
+                ("observe_quota", "observe", (), list(BATCH)),
+            ]:
+                with TemporaryDirectory() as tmp:
+                    ranking.append(run(binary, Path(tmp), server, name, expected, mode=mode,
+                                       top_k=True, backlog=backlog))
+            return dict(synthetic=True, binary_sha256=binary_digest(binary), cases=rows, top_k=ranking)
         finally:
             server.shutdown()
             thread.join()

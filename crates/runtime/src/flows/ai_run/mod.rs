@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use rss_ai_news_domain::error::ClassifiedError;
 use rss_ai_news_storage::{
-    ClaimRequest, ClaimedAiResult, FreshWindow, NewAiResult, ShareMark, ShareSide, ShareStage,
-    build_owner_id, lease_expires_at,
+    ArticleAiTaskCandidate, ClaimRequest, ClaimedAiResult, FreshWindow, NewAiResult, ShareMark,
+    ShareSide, ShareStage, StorageError, build_owner_id, lease_expires_at,
 };
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
@@ -93,6 +93,13 @@ impl AiRunFlow {
         let mut summary = TaskGenSummary::default();
         let mut pass = TaskGenPass {
             screening: self.screening.as_ref().map(|s| s.start(page_size)),
+            identity: NewAiResult {
+                article_id: 0,
+                prompt_version: opts.prompt_version,
+                output_schema_version: opts.output_schema_version,
+                model_id: opts.model_id.clone(),
+            },
+            backlog_page: None,
             page_size,
             window,
             backlog_cursor: 0,
@@ -122,7 +129,28 @@ impl AiRunFlow {
         } else {
             [TaskGenSide::Backlog, TaskGenSide::Fresh]
         };
-        let first_quota = page_size.div_ceil(2);
+        let mut first_quota = page_size.div_ceil(2);
+        // Top-k consumes a rolling quota at commit time. Reserve only the
+        // backlog slots actually listed, so fresh candidates for this batch
+        // compete together before anyone can spend that quota.
+        if page_size > 1
+            && self
+                .screening
+                .as_ref()
+                .is_some_and(|s| s.ranks_candidates())
+        {
+            match pass.list_backlog(&self.ctx, &opts.category_key).await {
+                Ok(rows) => {
+                    first_quota = page_size - (rows.len() as u32).min(page_size / 2);
+                    pass.backlog_page = Some(rows);
+                }
+                Err(error) => {
+                    tracing::error!("failed to reserve AI backlog slots: {error}");
+                    summary.list_error = Some(error.error_kind().to_string());
+                    pass.stopped = true;
+                }
+            }
+        }
         let first = self
             .task_gen_side(order[0], first_quota, opts, &mut pass, &mut summary)
             .await;
@@ -183,12 +211,6 @@ impl AiRunFlow {
         if quota == 0 || pass.stopped {
             return outcome;
         }
-        let identity = NewAiResult {
-            article_id: 0,
-            prompt_version: opts.prompt_version,
-            output_schema_version: opts.output_schema_version,
-            model_id: opts.model_id.clone(),
-        };
         loop {
             let listed = match side {
                 TaskGenSide::Fresh => {
@@ -202,18 +224,10 @@ impl AiRunFlow {
                         )
                         .await
                 }
-                TaskGenSide::Backlog => {
-                    self.ctx
-                        .article_repo
-                        .list_backlog_for_ai_task_gen(
-                            &opts.category_key,
-                            &identity,
-                            pass.window,
-                            pass.page_size,
-                            pass.backlog_cursor,
-                        )
-                        .await
-                }
+                TaskGenSide::Backlog => match pass.backlog_page.take() {
+                    Some(page) => Ok(page),
+                    None => pass.list_backlog(&self.ctx, &opts.category_key).await,
+                },
             };
             let mut candidates = match listed {
                 Ok(candidates) => candidates,
@@ -256,7 +270,7 @@ impl AiRunFlow {
                 summary.scanned += 1;
                 let item = NewAiResult {
                     article_id: candidate.article_id,
-                    ..identity.clone()
+                    ..pass.identity.clone()
                 };
                 let min_score = i32::from(opts.min_importance_score.get());
                 let now = (self.ctx.clock)();
@@ -619,6 +633,8 @@ enum TaskGenSide {
 /// State shared by the sides of one task_gen pass.
 struct TaskGenPass<'a> {
     screening: Option<super::screening::Pass<'a>>,
+    identity: NewAiResult,
+    backlog_page: Option<Vec<ArticleAiTaskCandidate>>,
     page_size: u32,
     window: FreshWindow,
     /// C3 keyset cursor of the backlog (id-ordered) list.
@@ -628,6 +644,24 @@ struct TaskGenPass<'a> {
     fresh_cursor: i64,
     /// A storage error ended the pass.
     stopped: bool,
+}
+
+impl TaskGenPass<'_> {
+    async fn list_backlog(
+        &self,
+        ctx: &AiDeps,
+        category: &str,
+    ) -> Result<Vec<ArticleAiTaskCandidate>, StorageError> {
+        ctx.article_repo
+            .list_backlog_for_ai_task_gen(
+                category,
+                &self.identity,
+                self.window,
+                self.page_size,
+                self.backlog_cursor,
+            )
+            .await
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
