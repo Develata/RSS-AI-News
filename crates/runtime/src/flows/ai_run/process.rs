@@ -48,7 +48,7 @@ pub(super) async fn process_one(
     let Prepared {
         mut task,
         models: chain,
-        requests,
+        journal,
     } = match pinned::resolve(&ctx, &claimed, &opts).await {
         Ok(Resolution::Pinned(prepared)) => prepared,
         Ok(Resolution::Blocked(reason)) => {
@@ -86,11 +86,14 @@ pub(super) async fn process_one(
 
     for (attempt_index, model) in chain.iter().enumerate() {
         task.model_id.clone_from(model);
-        if let Some(request_sha256) = requests.get(attempt_index) {
+        if let Some(journal) = &journal {
             let attempt = Attempt {
                 model_index: attempt_index as i64,
                 model_id: model,
-                request_sha256,
+                request_sha256: &journal.requests[attempt_index],
+                proof: &journal.proof,
+                category_key: &task.category_key,
+                now: (ctx.clock)(),
                 min_importance_score: i32::from(opts.min_importance_score.get()),
             };
             match ctx
@@ -120,7 +123,7 @@ pub(super) async fn process_one(
             }
         }
         let result = run_model_attempt(&ctx, &task, attempt_index, metrics.as_deref()).await;
-        if !requests.is_empty() {
+        if journal.is_some() {
             let status = match &result {
                 Ok(a) if a.keep => "succeeded",
                 Ok(_) => "filtered",
@@ -253,7 +256,7 @@ async fn prepare_live(
     Ok(Prepared {
         task,
         models: chain,
-        requests: Vec::new(),
+        journal: None,
     })
 }
 

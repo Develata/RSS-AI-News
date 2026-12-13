@@ -207,8 +207,8 @@ rss-ai-news --category ai backfill --target ai --date-from 2026-05-01 \
 
 - `ai_backfill_definitions` 每个实验存一份定义，含分类、schema、渲染器版本、系统消息、模板、首选模型、规范化备用链、正文字符上限、生成参数以及最终请求地址的 SHA-256。定义中不保存明文服务地址或 API 密钥。
 - `article_ai_results` 的 `input_origin='pinned'` 表示回填。`input_json` 包含文章和版本 ID、定义摘要、原始标题、按字符截断后的正文，以及链上各模型请求体的 SHA-256。定义和单篇输入另有各自的摘要。运行时重算并核对身份、模板、请求字节、服务地址与租约预算。密钥可轮换。执行时的分类门槛决定状态推进。
-- 每次模型调用前，按任务 ID、领取次数和链内序号登记 `ai_backfill_attempts`，含模型、请求摘要和门槛。登记失败时不发送。应答后记录结果，超时、连接错误或丢失回执保留 `unknown`。日志写入失败按释放失败处理，原任务由过期租约回收。307 等重定向按 `http_status` 记录，客户端不会把正文再次 POST 到 Location。成功模型看 `effective_model_id`。请求摘要能复核客户端构造的字节，不能证明服务端执行、输出确定性或恰好一次投递。
-- `live` 是新普通任务。只有输入列为空且无对应实验定义时才能按现场配置执行。`legacy` 表示迁移前来源未知，只有四元组 `(kind, version_tag, description, payload_sha256)` 精确等于 `(prompt, default, default prompt version, 0)` 且无固定输入、摘要或实验定义时，才视为内置普通版本。升级不推断旧模板，缺证据的非内置任务在处理时返回 `ai_input_blocked` 并保留原尝试次数。其余旧行、缺失或不一致的输入，以及地址或预算不匹配时暂停，详见[排障](../operations/troubleshooting.md#ai_input_blocked)。
+- 每次模型调用前，按任务 ID、领取次数和链内序号登记 `ai_backfill_attempts`，含模型、请求摘要和门槛。登记和校验共用一条写入语句。每一跳都要求租约仍有效，任务、分类、模板摘要及入队时固定的输入和定义与已验证的字节一致。同一模型序号的历次模型名和请求摘要必须相同。登记失败时不发送。首选已发后若备用登记被拒，保留之前的尝试，按原租约回收，不退还这次领取。应答后记录结果，超时、连接错误或丢失回执保留 `unknown`。日志写入失败按释放失败处理，原任务由过期租约回收。307 等重定向按 `http_status` 记录，客户端不会把正文再次 POST 到 Location。成功模型看 `effective_model_id`。请求摘要能复核客户端构造的字节，不能证明服务端执行、输出确定性或恰好一次投递。
+- `live` 是新普通任务。只有输入列为空、无对应实验定义且没有回填尝试记录时才能按现场配置执行。`legacy` 表示迁移前来源未知，只有四元组 `(kind, version_tag, description, payload_sha256)` 精确等于 `(prompt, default, default prompt version, 0)` 且无固定输入、摘要、实验定义或回填尝试记录时，才视为内置普通版本。升级不推断旧模板，缺证据的非内置任务在处理时返回 `ai_input_blocked` 并保留原尝试次数。其余旧行、缺失或不一致的输入，以及地址或预算不匹配时暂停，详见[排障](../operations/troubleshooting.md#ai_input_blocked)。
 - 定义、截断正文和尝试记录随业务数据保存，会增加存储占用，不受 `raw_artifacts` 的 TTL 清理。删除任务会级联删除尝试记录。当前没有自动清理实验定义或处置无法恢复行的命令。降级会丢失证据，限制见[存储迁移](./05-storage.md)。
 
 ### 5.3 与 reindex 的边界

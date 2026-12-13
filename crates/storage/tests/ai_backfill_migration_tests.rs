@@ -1,7 +1,11 @@
 //! Migration 0014 must not let an older worker silently rerender an unfinished backfill.
 mod common;
 
-use rss_ai_news_storage::{StoragePool, applied_migration_versions, table_exists};
+use rss_ai_news_storage::{
+    ArticleAiResultRepo, ClaimedAiResult, StorageError, StoragePool, applied_migration_versions,
+    repo::ai_input::{AiInputRepository, Attempt},
+    table_exists,
+};
 use sqlx::migrate::MigrateError;
 
 async fn execute(db: &StoragePool, sql: &'static str) {
@@ -99,6 +103,75 @@ async fn assert_refused(db: &StoragePool) {
           AND a.request_sha256='request' AND a.outcome='retryable'").await, 1);
 }
 
+// Exercise the actual send guard on both databases immediately after upgrade.
+async fn verify_attempt_guard(db: &StoragePool) {
+    let repo = ArticleAiResultRepo::new_with_storage(db.clone());
+    let task = ClaimedAiResult {
+        id: 102,
+        article_id: 100,
+        prompt_version: 202,
+        output_schema_version: 100,
+        model_id: "chosen".into(),
+        input_origin: "pinned".into(),
+        attempt_count: 2,
+    };
+    execute(
+        db,
+        "UPDATE article_ai_results SET state='running',attempt_count=2,
+        lease_owner='worker',lease_expires_at='2026-10-01T01:00:00Z' WHERE id=102",
+    )
+    .await;
+    let proof = repo.stored_input(task.id).await.unwrap();
+    assert!(proof.has_attempts);
+    let mut attempt = Attempt {
+        proof: &proof,
+        category_key: "ai",
+        model_index: 0,
+        model_id: "chosen",
+        request_sha256: "request",
+        min_importance_score: 80,
+        now: time::macros::datetime!(2026-10-01 01:00 UTC),
+    };
+    assert!(!repo.begin_attempt(&task, "worker", &attempt).await.unwrap());
+    attempt.now -= time::Duration::seconds(1);
+    assert!(!repo.begin_attempt(&task, "other", &attempt).await.unwrap());
+    attempt.request_sha256 = "wrong";
+    assert!(matches!(
+        repo.begin_attempt(&task, "worker", &attempt).await,
+        Err(StorageError::Conflict { .. })
+    ));
+    attempt.request_sha256 = "request";
+    assert!(repo.begin_attempt(&task, "worker", &attempt).await.unwrap());
+    repo.finish_attempt(&task, 0, "http_status").await.unwrap();
+    attempt.model_index = 1;
+    attempt.model_id = "fallback";
+    attempt.request_sha256 = "second";
+    execute(
+        db,
+        "UPDATE ai_backfill_definitions SET definition_json='changed' WHERE prompt_version=202",
+    )
+    .await;
+    assert!(matches!(
+        repo.begin_attempt(&task, "worker", &attempt).await,
+        Err(StorageError::Conflict { .. })
+    ));
+    assert_eq!(
+        count(
+            db,
+            "SELECT COUNT(*) FROM ai_backfill_attempts WHERE attempt_count=2"
+        )
+        .await,
+        1
+    );
+    execute(
+        db,
+        "UPDATE ai_backfill_definitions SET definition_json='{}' WHERE prompt_version=202",
+    )
+    .await;
+    assert!(repo.begin_attempt(&task, "worker", &attempt).await.unwrap());
+    repo.finish_attempt(&task, 1, "succeeded").await.unwrap();
+}
+
 async fn verify_0014(db: &StoragePool) {
     assert_schema(db, false).await;
     execute(db, include_str!("fixtures/v0.7.1/business.sql")).await;
@@ -132,13 +205,10 @@ async fn verify_0014(db: &StoragePool) {
     .await;
     upgrade(db).await;
     assert_refused(db).await;
-    execute(
-        db,
-        "UPDATE article_ai_results SET state='running' WHERE id=102",
-    )
-    .await;
+    verify_attempt_guard(db).await;
     assert_refused(db).await;
-    execute(db, "UPDATE article_ai_results SET state='succeeded',summary='kept',effective_model_id='fallback'
+    execute(db, "UPDATE article_ai_results SET state='succeeded',summary='kept',effective_model_id='fallback',
+        lease_owner=NULL,lease_expires_at=NULL
         WHERE id=102;
         UPDATE article_ai_results SET input_block_reason='missing template' WHERE id=101").await;
     assert_refused(db).await;

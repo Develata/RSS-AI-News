@@ -22,8 +22,8 @@ ON CONFLICT(article_id, prompt_version, output_schema_version, model_id) DO NOTH
 RETURNING id
 "#;
 
-// A task may use the live fast path only if neither its columns nor its
-// version contain experiment evidence. Keep all three claim paths identical.
+// Even a stripped task/definition may have historical attempts. Never
+// send such a row through the live fast path on any claim path.
 macro_rules! with_ai_claim_projection {
     ($claim:literal) => {
         concat!(
@@ -34,6 +34,9 @@ RETURNING id, article_id, prompt_version, output_schema_version, model_id,
              input_json IS NOT NULL OR input_sha256 IS NOT NULL OR EXISTS (
                  SELECT 1 FROM ai_backfill_definitions d
                  WHERE d.prompt_version=article_ai_results.prompt_version
+             ) OR EXISTS (
+                 SELECT 1 FROM ai_backfill_attempts h
+                 WHERE h.ai_result_id=article_ai_results.id
              )
          ) THEN 'invalid' ELSE input_origin END AS input_origin, attempt_count
 "#

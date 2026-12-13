@@ -81,6 +81,11 @@ fn encode(value: &impl Serialize) -> Result<HashedInput, RuntimeError> {
 pub(super) struct Prepared {
     pub task: AiTask,
     pub models: Vec<String>,
+    pub journal: Option<Box<Journal>>,
+}
+
+pub(super) struct Journal {
+    pub proof: StoredInput,
     pub requests: Vec<String>,
 }
 
@@ -180,6 +185,7 @@ pub(super) fn classify(
         && stored.input_json.is_none()
         && stored.input_sha256.is_none()
         && stored.definition_json.is_none()
+        && !stored.has_attempts
     {
         return Resolution::Live;
     }
@@ -203,14 +209,14 @@ fn verify(
 ) -> Result<Prepared, &'static str> {
     const MISSING: &str = "缺少原始回填输入或摘要";
     const INVALID: &str = "回填输入、模板或任务身份校验失败";
-    let definition = stored.definition_json.ok_or(MISSING)?;
-    let sha = stored.definition_sha256.ok_or(MISSING)?;
-    let json = stored.input_json.ok_or(MISSING)?;
-    if digest(&definition) != sha || digest(&json) != stored.input_sha256.ok_or(MISSING)? {
+    let definition = stored.definition_json.as_deref().ok_or(MISSING)?;
+    let sha = stored.definition_sha256.as_deref().ok_or(MISSING)?;
+    let json = stored.input_json.as_deref().ok_or(MISSING)?;
+    if digest(definition) != sha || digest(json) != stored.input_sha256.as_deref().ok_or(MISSING)? {
         return Err(INVALID);
     }
-    let def: Definition = serde_json::from_str(&definition).map_err(|_| INVALID)?;
-    let input: ArticleInput = serde_json::from_str(&json).map_err(|_| INVALID)?;
+    let def: Definition = serde_json::from_str(definition).map_err(|_| INVALID)?;
+    let input: ArticleInput = serde_json::from_str(json).map_err(|_| INVALID)?;
     if claimed.input_origin != "pinned"
         || stored.kind != "prompt"
         || def.renderer != 1
@@ -246,6 +252,9 @@ fn verify(
     Ok(Prepared {
         task,
         models,
-        requests: input.requests,
+        journal: Some(Box::new(Journal {
+            proof: stored,
+            requests: input.requests,
+        })),
     })
 }

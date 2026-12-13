@@ -11,6 +11,7 @@ pub struct HashedInput {
 
 #[derive(FromRow)]
 pub struct StoredInput {
+    pub has_attempts: bool,
     pub kind: String,
     pub version_tag: String,
     pub description: String,
@@ -23,7 +24,8 @@ pub struct StoredInput {
 
 impl StoredInput {
     pub fn is_builtin_live(&self) -> bool {
-        self.input_json.is_none()
+        !self.has_attempts
+            && self.input_json.is_none()
             && self.input_sha256.is_none()
             && self.definition_json.is_none()
             && super::rule_version::is_builtin_prompt(
@@ -45,6 +47,9 @@ pub struct HeldInput {
 }
 
 pub struct Attempt<'a> {
+    pub proof: &'a StoredInput,
+    pub category_key: &'a str,
+    pub now: time::OffsetDateTime,
     pub model_index: i64,
     pub model_id: &'a str,
     pub request_sha256: &'a str,
@@ -135,7 +140,9 @@ impl AiInputRepository for ArticleAiResultRepo {
     async fn stored_input(&self, id: i64) -> Result<StoredInput, StorageError> {
         dispatch!(self, pool, {
             Ok(sqlx::query_as("SELECT v.kind,v.version_tag,v.description,v.payload_sha256,r.input_json,r.input_sha256,
-                    d.definition_json,d.definition_sha256 FROM article_ai_results r
+                    d.definition_json,d.definition_sha256,
+                    EXISTS (SELECT 1 FROM ai_backfill_attempts h WHERE h.ai_result_id=r.id) AS has_attempts
+                    FROM article_ai_results r
                     JOIN rule_versions v ON v.id=r.prompt_version
                     LEFT JOIN ai_backfill_definitions d ON d.prompt_version=v.id WHERE r.id=$1")
                 .bind(id).fetch_one(pool).await?)
@@ -163,7 +170,8 @@ impl AiInputRepository for ArticleAiResultRepo {
     ) -> Result<Vec<HeldInput>, StorageError> {
         dispatch!(self, pool, {
             Ok(sqlx::query_as("SELECT r.id,r.article_id,r.prompt_version,r.output_schema_version,r.model_id,r.input_origin,r.attempt_count,r.input_block_reason,
-                    v.kind,v.version_tag,v.description,v.payload_sha256,r.input_json,r.input_sha256,d.definition_json,d.definition_sha256
+                    v.kind,v.version_tag,v.description,v.payload_sha256,r.input_json,r.input_sha256,d.definition_json,d.definition_sha256,
+                    EXISTS (SELECT 1 FROM ai_backfill_attempts h WHERE h.ai_result_id=r.id) AS has_attempts
                     FROM article_ai_results r JOIN rule_versions v ON v.id=r.prompt_version
                     LEFT JOIN ai_backfill_definitions d ON d.prompt_version=v.id
                     JOIN articles a ON a.id=r.article_id
@@ -200,13 +208,73 @@ impl AiInputRepository for ArticleAiResultRepo {
         owner: &str,
         attempt: &Attempt<'_>,
     ) -> Result<bool, StorageError> {
-        dispatch!(self, pool, {
-            Ok(sqlx::query("INSERT INTO ai_backfill_attempts (ai_result_id,attempt_count,model_index,model_id,request_sha256,min_importance_score)
-                    SELECT id,attempt_count,$1,$2,$3,$4 FROM article_ai_results
-                    WHERE id=$5 AND state='running' AND lease_owner=$6 AND attempt_count=$7")
-                .bind(attempt.model_index).bind(attempt.model_id).bind(attempt.request_sha256).bind(i64::from(attempt.min_importance_score))
-                .bind(task.id).bind(owner).bind(task.attempt_count).execute(pool).await?.rows_affected()==1)
-        })
+        // The admission point is the durable "unknown" receipt. Compare the
+        // exact bytes verified before rendering, including on fallback. No
+        // transaction or database lock spans the HTTP exchange.
+        macro_rules! admit {
+            ($pool:expr, $expiry:literal, $now:expr, $lock:literal) => {{
+                let proof = attempt.proof;
+                let inserted = sqlx::query(concat!(
+                    "INSERT INTO ai_backfill_attempts
+                       (ai_result_id,attempt_count,model_index,model_id,request_sha256,min_importance_score)
+                     SELECT r.id,r.attempt_count,$1,$2,$3,$4 FROM article_ai_results r
+                     JOIN rule_versions v ON v.id=r.prompt_version
+                     JOIN ai_backfill_definitions d ON d.prompt_version=v.id
+                     JOIN articles a ON a.id=r.article_id
+                     JOIN feed_entries fe ON fe.id=a.origin_feed_entry_id
+                     JOIN feed_sources fs ON fs.id=fe.source_id
+                     WHERE r.id=$5 AND r.state='running' AND r.lease_owner=$6 AND r.attempt_count=$7
+                       AND ", $expiry, "
+                       AND r.input_origin='pinned' AND r.input_block_reason IS NULL
+                       AND r.article_id=$9 AND r.prompt_version=$10 AND r.output_schema_version=$11
+                       AND r.model_id=$12 AND r.input_json=$13 AND r.input_sha256=$14
+                       AND d.definition_json=$15 AND d.definition_sha256=$16
+                       AND v.kind='prompt' AND v.payload_sha256=$17 AND fs.category_key=$18
+                       AND NOT EXISTS (SELECT 1 FROM ai_backfill_attempts h
+                           WHERE h.ai_result_id=r.id AND h.model_index=$1
+                             AND (h.model_id<>$2 OR h.request_sha256<>$3))",
+                    $lock
+                ))
+                .bind(attempt.model_index).bind(attempt.model_id).bind(attempt.request_sha256)
+                .bind(i64::from(attempt.min_importance_score))
+                .bind(task.id).bind(owner).bind(task.attempt_count).bind($now)
+                .bind(task.article_id).bind(task.prompt_version).bind(task.output_schema_version)
+                .bind(&task.model_id).bind(proof.input_json.as_deref()).bind(proof.input_sha256.as_deref())
+                .bind(proof.definition_json.as_deref()).bind(proof.definition_sha256.as_deref())
+                .bind(&proof.payload_sha256).bind(attempt.category_key)
+                .execute($pool).await?.rows_affected();
+                if inserted == 1 {
+                    return Ok(true);
+                }
+                // Diagnosis only. A failed guard never authorizes a send.
+                let deadline = sqlx::query_scalar::<_,time::OffsetDateTime>(
+                    "SELECT lease_expires_at FROM article_ai_results
+                     WHERE id=$1 AND state='running' AND lease_owner=$2 AND attempt_count=$3
+                       AND lease_expires_at IS NOT NULL"
+                ).bind(task.id).bind(owner).bind(task.attempt_count).fetch_optional($pool).await?;
+                if deadline.is_some_and(|end| end > attempt.now) {
+                    return Err(StorageError::Conflict {
+                        table: "article_ai_results".into(),
+                        key: format!("{} 的回填输入或请求身份已变更", task.id),
+                    });
+                }
+                Ok(false)
+            }};
+        }
+        match &self.pool {
+            StoragePool::Sqlite(pool) => admit!(
+                pool,
+                "julianday(r.lease_expires_at)>julianday($8)",
+                super::sqlite_instant_cutoff(attempt.now),
+                ""
+            ),
+            StoragePool::Postgres(pool) => admit!(
+                pool,
+                "r.lease_expires_at>$8",
+                attempt.now,
+                " FOR SHARE OF r,v,d,a,fe,fs"
+            ),
+        }
     }
 
     async fn finish_attempt(

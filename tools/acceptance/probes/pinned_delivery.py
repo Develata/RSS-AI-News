@@ -13,12 +13,25 @@ from threading import Thread
 from ai_backfill import A1, B, ROOT, FIXTURE_KEY, binary_digest, check, configure, seed
 
 
+# Mutate the task after the primary response and before fallback admission.
+# The journal-only case changes between claims instead.
+FAULTS = {
+    "input": "UPDATE article_ai_results SET input_json='{}'",
+    "definition": "UPDATE ai_backfill_definitions SET definition_sha256='damaged'",
+    "model": "UPDATE article_ai_results SET model_id='different'",
+    "lease": "UPDATE article_ai_results SET lease_expires_at='2001-01-01T00:00:00Z'",
+    "journal_only": """DELETE FROM ai_backfill_definitions;
+        UPDATE article_ai_results SET input_origin='live',input_json=NULL,input_sha256=NULL""",
+}
+
+
 class Receiver(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
     def do_POST(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.received.append(request["model"])
         self.server.paths.append(self.path)
         if self.server.redirect and self.path == "/v1/chat/completions":
             self.send_response(307)
@@ -27,21 +40,22 @@ class Receiver(BaseHTTPRequestHandler):
             return
         answer = dict(importance_score=90, keep_decision=True, summary="OK", tags=[])
         raw = json.dumps({"choices": [{"message": {"content": json.dumps(answer)}}]}).encode()
-        self.send_response(200)
+        self.send_response(503 if self.server.reject_once and len(self.server.paths) == 1 else 200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
 
 
-def exercise(binary, cwd, server):
+def exercise(binary, cwd, server, fault=None):
     (cwd / "configs/categories").mkdir(parents=True)
     (cwd / "data").mkdir()
     (cwd / "configs/app.toml").write_bytes((ROOT / "configs/app.toml.example").read_bytes())
-    configure(cwd, "alpha", A1, "alpha-model")
+    fallback = ["spare"] if fault and fault != "journal_only" else []
+    configure(cwd, "alpha", A1, "alpha-model", fallback=fallback)
     configure(cwd, "beta", B, "beta-model")
     url = f"http://127.0.0.1:{server.server_port}"
-    server.paths, server.redirect = [], False
+    server.paths, server.received, server.redirect, server.reject_once = [], [], False, bool(fault)
 
     def invoke(*args, base=url):
         env = dict(PATH=os.defpath, OPENAI_BASE_URL=base, OPENAI_API_KEY=FIXTURE_KEY)
@@ -64,8 +78,30 @@ def exercise(binary, cwd, server):
                                      FROM ai_backfill_attempts ORDER BY attempt_count,model_index""").fetchall()
             state = db.execute("SELECT state,attempt_count FROM article_ai_results").fetchone()
             results.append(dict(case=case, exit=code, paths=server.paths[before:], attempts=attempts,
-                                state=state, errors=[e["kind"] for e in receipt["errors"]]))
+                                state=state, lease_lost=receipt["summary"]["process_lease_lost"],
+                                errors=[e["kind"] for e in receipt["errors"]]))
             return results[-1]
+
+        if fault:
+            if fault == "journal_only":
+                first = step("primary_failed", *run)
+                db.executescript(FAULTS[fault])
+                for label in ("reclaim", "review_hold"):
+                    row = step(label, *run)
+                    check(row["errors"] == ["ai_input_blocked"] and row["state"] == ("pending", 1)
+                          and row["attempts"] == first["attempts"] and not row["paths"], row)
+            else:
+                db.executescript(f"""CREATE TRIGGER drift AFTER UPDATE ON ai_backfill_attempts
+                                     WHEN NEW.model_index=0 BEGIN {FAULTS[fault]}; END;""")
+                row = step(fault, *run)
+                check(row["state"] == ("running", 1), row)
+                if fault == "lease":
+                    check(row["lease_lost"] == 1 and not row["errors"], row)
+                else:
+                    check(row["exit"] == 1 and row["errors"] == ["ai_release_failed"], row)
+            check(server.received == ["alpha-model"], (fault, server.received))
+            check([a[:4] for a in row["attempts"]] == [(1, 0, "alpha-model", "http_status")], row)
+            return dict(received=server.received, steps=results)
 
         change = step("route_change", *run, base=url + "/changed")
         check(change["errors"] == ["ai_input_blocked"] and change["state"] == ("pending", 0)
@@ -98,7 +134,10 @@ if __name__ == "__main__":
         thread = Thread(target=http.serve_forever, daemon=True)
         thread.start()
         try:
-            print(json.dumps(exercise(parser.parse_args().binary.resolve(strict=True), Path(tmp), http), indent=2))
+            binary = parser.parse_args().binary.resolve(strict=True)
+            report = exercise(binary, Path(tmp), http)
+            report["faults"] = {key: exercise(binary, Path(tmp) / key, http, key) for key in FAULTS}
+            print(json.dumps(report, indent=2))
         finally:
             http.shutdown()
             thread.join()
