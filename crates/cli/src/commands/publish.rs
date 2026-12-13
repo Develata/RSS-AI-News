@@ -253,7 +253,7 @@ async fn run_one(
     // the pending local renames.
     flow.run_maintenance().await;
     if args.date.is_none() && from_record.is_none() && !args.force {
-        retire_for_schedule(&flow, &loaded, category).await;
+        retire_for_schedule(&flow, &loaded, category, &date).await;
     }
     let mode = if args.local_only || ctx.publish_target_remote.is_none() {
         "local"
@@ -624,13 +624,19 @@ pub(super) async fn retire_for_schedule(
     flow: &PublishFlow,
     loaded: &config::LoadedConfig,
     category: &CategoryConfig,
+    report_date: &str,
 ) {
     let Some(hours) = loaded.app.publish.stale_snapshot_hours else {
         return;
     };
     let key = &category.category.key;
     match flow
-        .retire_stale_snapshots(key, &loaded.app.publish.target_timezone, hours)
+        .retire_stale_snapshots(
+            key,
+            &loaded.app.publish.target_timezone,
+            hours,
+            Some(report_date),
+        )
         .await
     {
         Ok(ids) if !ids.is_empty() => {

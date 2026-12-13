@@ -145,6 +145,7 @@ pub(super) async fn run_with_metrics(
                     &category.category.key,
                     &loaded.app.publish.target_timezone,
                     hours,
+                    None,
                 )
                 .await?,
             );

@@ -113,14 +113,18 @@ impl PublishFlow {
         category: &str,
         timezone: &str,
         hours: std::num::NonZeroU32,
+        scheduled_date: Option<&str>,
     ) -> Result<Vec<i64>, crate::RuntimeError> {
         let now = OffsetDateTime::now_utc();
         let today = default_report_date(now, timezone)?;
+        // Preflight fixes a report day for the entire run. If maintenance
+        // crosses midnight, that day still belongs to this publication.
+        let before = scheduled_date.map_or(today.as_str(), |date| date.min(today.as_str()));
         let cutoff = now.saturating_sub(time::Duration::hours(i64::from(hours.get())));
         let ids = self
             .ctx
             .publish_record_repo
-            .retire_stale_snapshots(category, timezone, &today, cutoff, now)
+            .retire_stale_snapshots(category, timezone, before, cutoff, now)
             .await?;
         if !ids.is_empty() {
             let emitter = RunEventEmitter {

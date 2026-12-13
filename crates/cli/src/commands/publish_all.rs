@@ -225,7 +225,7 @@ pub(crate) async fn run_loaded(
     // remote batch below.
     for category in &categories {
         if args.date.is_none() && !args.force {
-            super::publish::retire_for_schedule(&flow, loaded, category).await;
+            super::publish::retire_for_schedule(&flow, loaded, category, &date).await;
         }
         let mut stages = Vec::new();
         let (freeze, render) =
@@ -415,5 +415,83 @@ fn category_summary(
         commit_sha,
         remote_target,
         stages,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[tokio::test]
+    async fn crossing_midnight_does_not_retire_the_preflight_report_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("categories")).unwrap();
+        fs::write(
+            root.join("app.toml"),
+            include_str!("../../../../configs/app.toml.example"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("categories/ai.toml"),
+            include_str!("../../../../configs/categories/ai.toml.example"),
+        )
+        .unwrap();
+        let mut loaded = config::load_skip_env_checks(root, None, Default::default()).unwrap();
+        loaded.app.publish.local_output_dir = root.join("reports");
+        loaded.app.publish.stale_snapshot_hours = std::num::NonZeroU32::new(1);
+        let timezone = "Asia/Shanghai";
+        loaded.app.publish.target_timezone = timezone.into();
+        let sqlite = rss_ai_news_storage::build_sqlite_pool(&root.join("test.db"), 1, 5000)
+            .await
+            .unwrap();
+        let pool = StoragePool::Sqlite(sqlite.clone());
+        rss_ai_news_storage::run_migrations(&pool).await.unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../../storage/tests/fixtures/v0.7.1/business.sql"
+        ))
+        .execute(&sqlite)
+        .await
+        .unwrap();
+
+        // Preflight selected yesterday before midnight. Maintenance runs after midnight.
+        let now = OffsetDateTime::now_utc();
+        let earlier = now - time::Duration::days(1);
+        let date = default_report_date(earlier, timezone).unwrap();
+        sqlx::query(
+            "UPDATE publish_records SET target_timezone=?,report_date=?,
+                     snapshot_frozen_at=?,updated_at=? WHERE id=100",
+        )
+        .bind(timezone)
+        .bind(&date)
+        .bind(earlier)
+        .bind(earlier)
+        .execute(&sqlite)
+        .await
+        .unwrap();
+        let args = PublishArgs {
+            local_only: true,
+            ..Default::default()
+        };
+        let state = || {
+            sqlx::query_scalar::<_, String>("SELECT state FROM publish_records WHERE id=100")
+                .fetch_one(&sqlite)
+        };
+        run_loaded(&loaded, &pool, &args, &date, None)
+            .await
+            .unwrap();
+        assert_eq!(state().await.unwrap(), "snapshot_frozen");
+        let next = default_report_date(now, timezone).unwrap();
+        run_loaded(&loaded, &pool, &args, &next, None)
+            .await
+            .unwrap();
+        assert_eq!(state().await.unwrap(), "failed");
+        let reason: String =
+            sqlx::query_scalar("SELECT last_error_kind FROM publish_records WHERE id=100")
+                .fetch_one(&sqlite)
+                .await
+                .unwrap();
+        assert_eq!(reason, "stale_snapshot");
     }
 }

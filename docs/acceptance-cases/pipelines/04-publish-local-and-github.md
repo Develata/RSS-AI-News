@@ -446,4 +446,4 @@
 
 ## 过期与归属
 
-[J-65、J-68](../../operations/user-journeys.md) 要求维护只处理明确处于交付前的过期记录。`screening::scheduled_retirement_keeps_history_and_allows_exactly_one_new_delivery` 另用真实 CLI 中断 force、排除显式日期、过期后重新选稿、检查历史、正文和再次发布。
+[J-65、J-68](../../operations/user-journeys.md) 要求维护只处理明确处于交付前的过期记录。`screening::scheduled_retirement_keeps_history_and_allows_exactly_one_new_delivery` 另用真实 CLI 中断 force、排除显式日期、过期后重新选稿、检查历史、正文和再次发布。跨午夜回归 `crossing_midnight_does_not_retire_the_preflight_report_date` 通过 `publish-all` 的预检后入口验证本次报告日受保护，到下个报告日才可写入 `failed / stale_snapshot`。
