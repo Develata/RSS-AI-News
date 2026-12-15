@@ -315,6 +315,50 @@ async fn approval_drift_observes_and_corrupt_answers_never_rank() {
     }
 }
 #[test]
+fn missing_jev_credentials_block_online_enforcement_before_storage() {
+    for (mode, action, exit) in [
+        ("enforce", "gate", 78),
+        ("enforce", "top_k", 78),
+        ("observe", "gate", 0),
+        ("enforce", "llm", 0),
+    ] {
+        let site = Site::new("http://127.0.0.1:1");
+        configure(&site, mode, action, "");
+        for (file, from, to) in [
+            (
+                "app.toml",
+                SETTINGS.to_owned(),
+                SETTINGS.replace("OPENAI_API_KEY", "MISSING_JEV"),
+            ),
+            (
+                "categories/ai.toml",
+                "jev_max_requests=0".into(),
+                "jev_max_requests=1".into(),
+            ),
+        ] {
+            let path = site.path().join("configs").join(file);
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(text.contains(&from));
+            fs::write(path, text.replace(&from, &to)).unwrap();
+        }
+        let args = ["-C", "ai", "ai-run"];
+        let out = site
+            .command()
+            .env("OPENAI_API_KEY", "fixture-key")
+            .env_remove("MISSING_JEV")
+            .args(args)
+            .output()
+            .unwrap();
+        super::assert_exit(&out, exit, &args);
+        assert_eq!(site.path().join("data/rss-ai-news.db").exists(), exit == 0);
+        if exit == 78 {
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains("screening") && !err.contains("fixture-key"));
+        }
+    }
+}
+
+#[test]
 fn invalid_routes_fail_before_opening_storage() {
     let site = Site::new("http://127.0.0.1:1");
     configure(&site, "enforce", "gate", "");

@@ -269,7 +269,9 @@ pub(super) async fn run_with_metrics(
     // exit 78 before any storage is opened, migrated or written.
     if let [category] = categories.as_slice() {
         loaded.ai_credentials_for_category(&category.category.key)?;
-        super::screening::prepare(&loaded, category)?;
+        let screening = super::screening::online(&loaded, category)?;
+        let pool = open_write_storage(&loaded).await?;
+        return run_prepared(&loaded, &pool, category, args, metrics, screening).await;
     }
     let pool = open_write_storage(&loaded).await?;
     run_categories(&loaded, &pool, &categories, args, metrics).await
@@ -301,12 +303,10 @@ pub(crate) async fn run_categories(
     args: &AiRunArgs,
     metrics: Option<rss_ai_news_observability::SharedMetrics>,
 ) -> Result<AiRunCommandSummary, CliError> {
-    let started = Instant::now();
     if let [category] = categories {
-        let mut summary = run_category(loaded, pool, category, args, metrics.clone()).await?;
-        summary.duration_seconds = started.elapsed().as_secs_f64();
-        return Ok(summary);
+        return run_category(loaded, pool, category, args, metrics).await;
     }
+    let started = Instant::now();
     let mut total = AiRunCommandSummary::default();
     for category in categories {
         let key = &category.category.key;
@@ -334,11 +334,23 @@ async fn run_category(
     args: &AiRunArgs,
     metrics: Option<rss_ai_news_observability::SharedMetrics>,
 ) -> Result<AiRunCommandSummary, CliError> {
+    let screening = super::screening::online(loaded, category)?;
+    run_prepared(loaded, pool, category, args, metrics, screening).await
+}
+
+async fn run_prepared(
+    loaded: &LoadedConfig,
+    pool: &StoragePool,
+    category: &CategoryConfig,
+    args: &AiRunArgs,
+    metrics: Option<rss_ai_news_observability::SharedMetrics>,
+    screening: Option<super::screening::Prepared>,
+) -> Result<AiRunCommandSummary, CliError> {
+    let started = Instant::now();
     // W14-B：按选定板块解析有效凭证（override 非空 > 全局 env），缺失即
     // fail-fast（错误只含 env 变量名），单 client 静态装配。
     let ai_credentials = loaded.ai_credentials_for_category(&category.category.key)?;
-    let screening =
-        super::screening::prepare(loaded, category)?.map(|s| s.build(loaded, pool, true));
+    let screening = screening.map(|s| s.build(pool));
     let ctx = build_ai_deps(loaded, pool, ai_credentials)?;
     let rule_version_repo = rss_ai_news_storage::RuleVersionRepo::new_with_storage(pool.clone());
 
@@ -456,7 +468,7 @@ async fn run_category(
         task_gen_error: summary.task_gen.list_error,
         process_claim_error: summary.process.claim_error,
         category_failures: Vec::new(),
-        duration_seconds: 0.0,
+        duration_seconds: started.elapsed().as_secs_f64(),
     })
 }
 

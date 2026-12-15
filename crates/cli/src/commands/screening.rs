@@ -2,10 +2,10 @@ use super::decision_run::{config_error, issues_error, settings};
 use crate::{context_factory::build_decision_run_deps, error::CliError};
 use rss_ai_news_config::{CategoryConfig, LoadedConfig, validate::ConfigWarning};
 use rss_ai_news_decision::{
-    DecisionSettings, Provider, canonical_policy, execution_key, policy_version,
+    DecisionSettings, Provider, SystemOneClient, canonical_policy, execution_key, policy_version,
     provider::validate_questions,
     questions_from_section,
-    screening::{Mode, Screening, Workflow},
+    screening::{Action, Mode, Screening, Workflow},
 };
 use rss_ai_news_runtime::{CategoryPlan, flows::screening::ScreeningPlan};
 use rss_ai_news_storage::{
@@ -18,6 +18,7 @@ pub(super) struct Prepared {
     category: CategoryPlan,
     settings: DecisionSettings,
     model: String,
+    client: Option<SystemOneClient>,
 }
 impl Prepared {
     pub fn warning(&self) -> Option<ConfigWarning> {
@@ -42,45 +43,71 @@ impl Prepared {
             category: Some(self.category.identity.category_key.clone()),
         })
     }
-    pub fn build(self, loaded: &LoadedConfig, pool: &StoragePool, live: bool) -> ScreeningPlan {
+    pub fn build(self, pool: &StoragePool) -> ScreeningPlan {
         if let Some(w) = self.warning() {
             tracing::warn!(code=w.code,category=?w.category,"{}",w.message);
         }
-        let mut policy = self.policy;
-        // Historical enqueue never initiates network traffic.
-        if !live {
-            policy.jev_max_requests = Some(0);
-        }
-        let client = if policy.jev_max_requests == Some(0) {
-            None
-        } else {
-            match self.settings.build_client(|n| loaded.env.resolve_secret(n)) {
-                Ok(Some(client)) => Some(build_decision_run_deps(
-                    pool,
-                    Arc::new(client),
-                    &self.settings,
-                    DecisionExecution {
-                        provider: "jev".into(),
-                        requested_model: self.model,
-                        laya_max_len: None,
-                    },
-                )),
-                Ok(None) | Err(_) => {
-                    tracing::warn!(
-                        "Jev client unavailable; applying the configured uncertainty policy"
-                    );
-                    None
-                }
-            }
-        };
+        let client = self.client.map(|client| {
+            build_decision_run_deps(
+                pool,
+                Arc::new(client),
+                &self.settings,
+                DecisionExecution {
+                    provider: "jev".into(),
+                    requested_model: self.model,
+                    laya_max_len: None,
+                },
+            )
+        });
         ScreeningPlan {
             max_state_chars: self.settings.max_state_chars,
-            policy,
+            policy: self.policy,
             category: Arc::new(self.category),
             repo: ScreeningRepo(pool.clone()),
             client,
         }
     }
+}
+
+pub(super) fn online(
+    loaded: &LoadedConfig,
+    c: &CategoryConfig,
+) -> Result<Option<Prepared>, CliError> {
+    let Some(mut prepared) = prepare(loaded, c)? else {
+        return Ok(None);
+    };
+    let policy = &prepared.policy;
+    if policy.jev_max_requests != Some(0) && policy.routes.iter().any(|r| r.action != Action::Llm) {
+        prepared.client = match prepared
+            .settings
+            .build_client(|n| loaded.env.resolve_secret(n))
+        {
+            Ok(Some(client)) => Some(client),
+            _ if policy.mode == Mode::Enforce => {
+                return Err(config_error(
+                    &c.category.key,
+                    "category.screening",
+                    "online enforcement requires a usable Jev client; check decision settings and credentials",
+                ));
+            }
+            _ => {
+                tracing::warn!("Jev client unavailable; screening will only observe");
+                None
+            }
+        };
+    }
+    Ok(Some(prepared))
+}
+
+/// Historical enqueue never initiates network traffic.
+pub(super) fn offline(
+    loaded: &LoadedConfig,
+    c: &CategoryConfig,
+) -> Result<Option<Prepared>, CliError> {
+    Ok(prepare(loaded, c)?.map(|mut prepared| {
+        prepared.policy.jev_max_requests = Some(0);
+        prepared
+    }))
 }
 
 pub(super) fn prepare(
@@ -137,5 +164,6 @@ pub(super) fn prepare(
         category,
         settings,
         model,
+        client: None,
     }))
 }

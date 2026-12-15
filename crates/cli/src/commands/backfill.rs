@@ -273,14 +273,12 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
             let screening = if args.rescreened_only {
                 None
             } else {
-                super::screening::prepare(&loaded, category)?
+                super::screening::offline(&loaded, category)?
             };
             let pool = open_write_storage(&loaded).await?;
             let ctx = build_backfill_deps(&loaded, &pool)?;
-            let flow = BackfillFlow::new(ctx.clone()).with_screening(
-                screening.map(|s| s.build(&loaded, &pool, false)),
-                args.rescreened_only,
-            );
+            let flow = BackfillFlow::new(ctx.clone())
+                .with_screening(screening.map(|s| s.build(&pool)), args.rescreened_only);
             // F15-3: 同 ai_run，走 active_rule_or_register 读路径
             let output_schema_version = ctx
                 .rule_version_repo
