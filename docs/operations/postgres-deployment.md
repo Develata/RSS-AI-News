@@ -15,6 +15,8 @@
 
 ### 1. 准备 PG 实例
 
+本版使用 PostgreSQL 16 验收。启用旧快照自动终结时需 PostgreSQL 16 或更高版本，以便用 `pg_input_is_valid` 校验历史报告日期。
+
 最小可用：
 
 ```bash
@@ -62,6 +64,8 @@ busy_timeout_ms = 5000
 
 ### 4. 跑 migrate
 
+以下示例用于新库。已有部署先按[从 v0.11.0 升级与回滚](./upgrade-0.12.md)核对数据库身份、备份和旧任务。
+
 本地：
 
 ```bash
@@ -74,7 +78,7 @@ cargo run -- migrate run
 docker run --rm --env-file .env \
   -v "$(pwd)/configs:/app/configs:ro" \
   -v "$(pwd)/data:/app/data" \
-  ghcr.io/develata/rss-ai-news:0.11.0 \
+  ghcr.io/develata/rss-ai-news:0.12.0 \
   --config-dir /app/configs migrate run
 ```
 

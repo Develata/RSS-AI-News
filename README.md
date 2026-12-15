@@ -1,6 +1,8 @@
 # RSS-AI-News
 
-当前版本：`v0.11.0`。
+当前版本：`v0.12.0`。
+
+已有部署请先看[从 v0.11.0 升级与回滚](docs/operations/upgrade-0.12.md)。本版包含迁移 0012 至 0016。跟随最新镜像的调度服务请先暂停自动更新，核查旧 AI 队列后再切换。
 
 RSS-AI-News 是一个一次性运行的 RSS 新闻处理 CLI。它按外部调度触发，完成：
 
@@ -337,14 +339,14 @@ rss-ai-news \
 cargo acceptance list
 
 # credential-free pre-tag matrix：static / workspace / SQLite+CLI / release identity
-cargo acceptance run --profile local --expected-version 0.11.0
+cargo acceptance run --profile local --expected-version 0.12.0
 
 # 包含 PostgreSQL 与 Docker；缺 prerequisite 直接失败
 DATABASE_URL='postgres://...' \
-  cargo acceptance run --profile full --expected-version 0.11.0
+  cargo acceptance run --profile full --expected-version 0.12.0
 
 # 机器可读 evidence；不执行命令、不创建 smoke resources
-cargo acceptance --format json run --profile full --expected-version 0.11.0 --dry-run
+cargo acceptance --format json run --profile full --expected-version 0.12.0 --dry-run
 ```
 
 完整 lane contract、cleanup 与 exit semantics 见 [`docs/operations/acceptance-matrix.md`](docs/operations/acceptance-matrix.md)。
@@ -706,7 +708,7 @@ docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
 docker run --rm --env-file .env \
   -v "$(pwd)/configs:/app/configs:ro" \
   -v "$(pwd)/data:/app/data" \
-  ghcr.io/develata/rss-ai-news:0.11.0 \
+  ghcr.io/develata/rss-ai-news:0.12.0 \
   --config-dir /app/configs migrate run
 ```
 
@@ -732,7 +734,7 @@ output/AI_ML/2026/20260103.md
 注意：
 
 - **raw artifact 全部走数据库 inline（SQLite BLOB / PG BYTEA）**，不落本地文件；`inline_threshold_bytes` / `file_storage_dir` 为尚未实现的保留字段。`replay` 直接从 `raw_artifacts` 表读取仍在保留期内的内容。
-- `rebuild-report` 从数据库 `publish_record` / `publish_item` 表重渲染，不需要本地 snapshot 文件；删 `output/<category>/<date>.md` 不会影响重渲，只是看不到旧产物对比。
+- 新版发布记录在数据库保留渲染输入及首次成功的 Markdown。删除本地输出不会删除数据库中的材料。旧记录不会自动补齐历史输入。
 - Docker 部署时挂 `data/`（含 db + 未来 artifact 外置存储）+ `output/` 两个 volume 即可。
 
 ## 全局参数
@@ -793,7 +795,7 @@ rss-ai-news [global flags] <command>
 | `reindex` | 重算派生字段或规则版本 |
 | `database-identity` | 只读报告服务会打开的数据库（一行身份标记），供运维核对 |
 | `recent-entries` | 严格只读导出最近发现的 entries 与 source health；publication cutoff 默认关闭 |
-| `decision-run` | typed-decision 影子运行：只记录答案，不在 `run` 中（见 `docs/plan/18-typed-decision.md` §8） |
+| `decision-run` | 独立记录判断，可为正式筛稿预取证据。需要单独调度。见[筛稿约定](docs/plan/18-typed-decision.md#9-正式筛稿) |
 
 查看完整参数：
 
@@ -901,19 +903,20 @@ rss-ai-news --config-dir configs publish --date 2026-05-18 --force
 rss-ai-news --config-dir configs validate-config
 ```
 
-## 当前版本状态（v0.11.0）
+## 当前版本状态（v0.12.0）
 
 - production graph：12 个 library crates + 1 个 single-shot binary；SQLite / PostgreSQL 双方言。
-- typed-decision（Jev / Laya，ADR 0010 / 0011）：默认关闭；启用后由独立的 `decision-run` 子命令对近期文章提问，只把答案写入 `decision_results`，不影响 ingest / ai-run / publish，也不在 `run` 中（需单独调度）。
+- 仅配置 `[decision]` 保持影子判断。另行启用[分类筛稿](docs/plan/18-typed-decision.md#9-正式筛稿)后，`observe` 记录模拟结果，`enforce` 才拦截。零补判预算需单独调度 `decision-run`。遇到 `ScreeningPending`，先完成判断和 AI 处理，再重试原报告日。
+- AI 回填固定输入与模型链，逐次记录投递结果。发布支持[按原记录精确续跑](docs/plan/04-publish.md#按原记录精确续跑)。[旧快照自动终结](docs/adr/0014-stale-snapshots.md)默认关闭。
 - extract：可重试失败（超时 / 5xx / 连接失败）按 10 / 20 / 40 / 80 min（上限 2 h）冷却后重试，不再中止整轮；同一 run 不重试已失败的条目。
 - publish（ADR 0012）：重试预算按阶段计；一篇文章同一时刻至多属于一份活动快照；结果未知的远端写入先登记、只读核对，不盲目重写，由 settle 或运维（`publish-audit`）判定；本地报告先提交后改名（`publish-maintenance`）；默认报告日期按目标时区。运维入口只按记录 id：`publish --from-record`、`rebuild-report --publish-id --to-registered-path`；`database-identity` 报告服务会打开的数据库。
 - CLI：17 个顶层子命令；阶段失败经 summary 反映到退出码（JSON 恰好一个文档）；`run` / `ai-run` 逐分类执行 AI。
 - config：`validate-config` 对保留字段、缺 `{body_text}` / `{title}` 的分类 prompt 输出非致命 warning；分类未写 prompt 时使用含占位符的内置默认模板。
 - development tooling：独立 Rust acceptance matrix，覆盖 6 lanes、local/full profiles 与 JSON evidence；step 有界输出与超时。
 - CI：`test`（static + workspace lanes）、`test-pg`（postgres + sqlite + release lanes，共用一次 release build）与 Docker job；3 个并行。
-- release：`verify-test` / `verify-release` 两个 job（合起来即 local profile + tag 版本）通过后才推 runtime + scheduler GHCR images。
+- 发布前，工作区、双库、版本及依赖审计四项检查须通过。发布流程随后推送 runtime 和 scheduler 镜像并核对 GitHub Release。
 
-完整发布快照见 [`docs/reports/releases/v0.11.0.md`](docs/reports/releases/v0.11.0.md)。
+完整发布快照见 [`docs/reports/releases/v0.12.0.md`](docs/reports/releases/v0.12.0.md)。
 
 ## 更多文档
 

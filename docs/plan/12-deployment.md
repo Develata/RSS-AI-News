@@ -146,6 +146,8 @@ crontab 语法可用 supercronic 自带的 `-test`（只解析、不执行 job�
 - 只读命令（`doctor`、`recent-entries`、`replay`、`rebuild-report`、`reindex --dry-run`）不 migrate；遇到 pending migration 时
   `doctor` 跳过 deep scan，其余报错退出。
 
+跨越 0014 时还会检查旧任务，自动和显式迁移都可能在执行前停止。v0.11.0 升级按[专用清单](../operations/upgrade-0.12.md)执行。
+
 推荐做法：首次启动前与**每次升级镜像前**，用一次性 runtime 容器显式跑 `migrate run`（必要时再跑 `migrate check`），
 让 schema 变更只在一处、带可见输出地发生，而不是混在某个 cron job 的日志里；`migrate run` 在仍有活动 reindex job 时
 会拒绝执行（写命令遇到待应用迁移时同样拒绝，见上）。
@@ -171,7 +173,7 @@ docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
 docker run --rm --env-file .env \
   -v "$(pwd)/configs:/app/configs:ro" \
   -v "$(pwd)/data:/app/data" \
-  ghcr.io/develata/rss-ai-news:0.11.0 \
+  ghcr.io/develata/rss-ai-news:0.12.0 \
   --config-dir /app/configs migrate run
 ```
 

@@ -6,8 +6,8 @@ CI release workflow（push tag `v*` 触发）同时发布两套镜像：
 
 | 镜像 | tag 示例 | 入口 | 用途 |
 |---|---|---|---|
-| runtime | `ghcr.io/develata/rss-ai-news:0.11.0` | `rss-ai-news` 二进制直跑 | 一次性命令（migrate / ingest / doctor 等） |
-| scheduler | `ghcr.io/develata/rss-ai-news:0.11.0-scheduler` | `scheduler-entrypoint.sh` + supercronic | 常驻容器按 cron 触发 |
+| runtime | `ghcr.io/develata/rss-ai-news:0.12.0` | `rss-ai-news` 二进制直跑 | 一次性命令（migrate / ingest / doctor 等） |
+| scheduler | `ghcr.io/develata/rss-ai-news:0.12.0-scheduler` | `scheduler-entrypoint.sh` + supercronic | 常驻容器按 cron 触发 |
 
 GHCR 只发布 `linux/amd64`。Dockerfile 里的 cargo-chef / supercronic 同时固定了 amd64 与 arm64 的 SHA-256，
 arm64 主机可本地构建（`docker build -f docker/Dockerfile --target runtime .`），或用 `--platform linux/amd64` 仿真运行。
@@ -49,7 +49,7 @@ docker compose run --rm rss-ai-news --config-dir /app/configs doctor
 ## 常驻 scheduler compose（容器内置 cron）
 
 文件：[`docker/docker-compose.scheduler.yml`](../../docker/docker-compose.scheduler.yml)。镜像版本由 `RSS_AI_NEWS_VERSION`
-选择（`.env` 中设置；缺省为该文件随附的 release，当前 `0.11.0`）。
+选择（`.env` 中设置；缺省为该文件随附的 release，当前 `0.12.0`）。
 
 凭据：compose 的 `environment` 段优先于 `env_file`，所以它显式列出的变量以插值结果为准。GitHub 发布令牌写成
 `GITHUB_TOKEN=${GH_PUBLISH_TOKEN:-${GITHUB_TOKEN:-}}`：`.env` 里只填 README / `.env.example` 所说的 `GITHUB_TOKEN`
@@ -103,6 +103,8 @@ entrypoint 拼一行 `<RSS_CRON_SCHEDULE> /usr/local/bin/rss-ai-news --config-di
 
 ## 首次 migrate 与升级
 
+**v0.11.0 升 v0.12.0 请按[新版清单](./upgrade-0.12.md)执行。** 旧版任务的输入无法确认时，迁移 0014 前的检查会阻止自动升级。先暂停自动替换、停写、验证备份并只读核对旧队列。下面的 `migrate run` 示例不能替代这项检查。
+
 迁移行为（以代码为准，见 `crates/cli/src/context_factory.rs` 的 `open_write_storage`）：
 - scheduler entrypoint 自身**不** migrate；
 - 任何**写命令**（`ingest`、`ai-run`、`publish`、`publish-all`、`run`、`backfill`、`reindex`（非 dry-run）、`decision-run`）打开数据库时都会先
@@ -137,11 +139,13 @@ docker compose -f docker-compose.scheduler.yml run --rm --no-deps \
 docker run --rm --env-file .env \
   -v "$(pwd)/configs:/app/configs:ro" \
   -v "$(pwd)/data:/app/data" \
-  ghcr.io/develata/rss-ai-news:0.11.0 \
+  ghcr.io/develata/rss-ai-news:0.12.0 \
   --config-dir /app/configs migrate run
 ```
 
 ### 升级顺序：先停写者，单进程迁移（DR-S2）
+
+以下步骤仅保留给历史版本。升级到 v0.12.0 请使用[新版清单](./upgrade-0.12.md)。
 
 升到 v0.11.0 的起点只支持 v0.10.4；v0.10.0–v0.10.3 先按 v0.10.4 自己的发布说明升到 v0.10.4，回滚也只回到 v0.10.4
 （[./troubleshooting.md](./troubleshooting.md) §升级 / 回滚清单，DR-R12-4）。

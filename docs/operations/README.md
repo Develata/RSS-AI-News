@@ -15,6 +15,7 @@
 | [ci-and-release.md](./ci-and-release.md) | GitHub Actions workflow + GHCR + 版本流程 |
 | [acceptance-matrix.md](./acceptance-matrix.md) | Rust CLI 化 local/full 验收矩阵 + JSON evidence |
 | [user-journeys.md](./user-journeys.md) | 用户操作、失败反馈、持久化副作用与逐行自动化凭据 |
+| [upgrade-0.12.md](./upgrade-0.12.md) | 从 v0.11.0 升级、旧 AI 队列预检及回退 |
 | [troubleshooting.md](./troubleshooting.md) | doctor 用法 + 常见故障定位 |
 
 ## 与其它目录的关系
