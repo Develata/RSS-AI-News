@@ -231,7 +231,7 @@ async fn ai_fallback_metrics_match_the_provider_calls_and_final_article() {
         reply(socket, "200 OK", "Content-Type: application/json", &body).await;
         let receipt = job.finish().await;
         assert_eq!(receipt["summary"]["ai_run"]["process_succeeded"], 1, "{receipt}");
-        let report = site.path().join("output/ai/2026/20260123.md");
+        let report = site.path().join(super::run_publication(&receipt, "ai")["local_path"].as_str().unwrap());
         assert!(std::fs::read_to_string(report).unwrap().contains("Recovered via standby"));
         feeds.verify().await;
     }).await.expect("timed out waiting for the provider or CLI");

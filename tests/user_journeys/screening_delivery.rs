@@ -68,6 +68,7 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 fn worker(site: &Site, args: &[&str]) -> std::process::Child {
     site.command()
         .env("OPENAI_API_KEY", "fixture-key")
+        .args(["-o", "json"])
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -178,8 +179,8 @@ enabled=true"#
     assert_eq!(ids(&db, "SELECT article_id FROM publish_items").await, [3]);
     let held = ids(&db, "SELECT id FROM publish_records WHERE category_key='ai' AND state='pending' AND lease_owner IS NULL AND attempt_count=0 AND stage_attempt_count=0").await;
     assert_eq!(held.len(), 1, "{doc}");
-    let file = site.path().join("output/ai/2026/20260123.md");
-    assert!(!file.exists());
+    assert!(crate::run_publication(&doc, "ai")["local_path"].is_null());
+    assert!(!site.path().join("output/AI").exists());
     // A completed judgment alone is still not a scored article. Standalone
     // publish must see the hold too, even in a fresh process.
     waiting(&site, &publish);
@@ -192,7 +193,15 @@ enabled=true"#
     ready.recv_timeout(TIMEOUT).unwrap();
     waiting(&site, &publish);
     send.send(()).unwrap();
-    assert_exit(&retry.wait_with_output().unwrap(), 0, &run);
+    let output = retry.wait_with_output().unwrap();
+    assert_exit(&output, 0, &run);
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let publication = crate::run_publication(&receipt, "ai");
+    assert_eq!(publication["publish_record_id"], held[0]);
+    let file = site
+        .path()
+        .join(publication["local_path"].as_str().unwrap());
+    assert!(file.ends_with("AI/2026/20260123.md"), "{file:?}");
     let content = fs::read_to_string(&file).unwrap();
     for id in 1..=2 {
         assert!(
@@ -201,7 +210,7 @@ enabled=true"#
         );
     }
     site.json("run", &run, 0, true);
-    assert_eq!(fs::read_to_string(file).unwrap(), content);
+    assert_eq!(fs::read_to_string(&file).unwrap(), content);
     assert_eq!(
         ids(
             &db,
@@ -245,8 +254,5 @@ enabled=true"#
         .unwrap();
     waiting(&site, &next);
     site.json("publish", &publish, 0, false);
-    assert_eq!(
-        fs::read_to_string(site.path().join("output/ai/2026/20260123.md")).unwrap(),
-        content
-    );
+    assert_eq!(fs::read_to_string(file).unwrap(), content);
 }

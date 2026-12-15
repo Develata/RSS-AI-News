@@ -199,6 +199,13 @@ async fn postgres_site_database() -> (
     )
 }
 
+fn run_publication<'a>(receipt: &'a Value, category: &str) -> &'a Value {
+    receipt["summary"]["publish"]["categories"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["category"] == category))
+        .unwrap_or_else(|| panic!("missing publish result for {category}: {receipt}"))
+}
+
 fn assert_exit(output: &Output, exit: i32, args: &[&str]) {
     assert_eq!(
         output.status.code(),
