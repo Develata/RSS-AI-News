@@ -52,11 +52,22 @@ pub struct Attempt<'a> {
     /// Read again after waiting for storage. A pre-lock timestamp alone
     /// cannot establish permission to send.
     pub clock: &'a (dyn Fn() -> time::OffsetDateTime + Sync),
+    /// Minimum time for this hop, including the caller's receipt allowance.
+    pub required_lease: std::time::Duration,
     pub model_index: i64,
     pub model_id: &'a str,
     pub request_sha256: &'a str,
     pub min_importance_score: i32,
 }
+
+impl Attempt<'_> {
+    pub fn has_time(&self, end: time::OffsetDateTime, now: time::OffsetDateTime) -> bool {
+        end > now && end - now >= self.required_lease
+    }
+}
+
+const FINISH_ATTEMPT: &str = "UPDATE ai_backfill_attempts SET outcome=$1
+    WHERE ai_result_id=$2 AND attempt_count=$3 AND model_index=$4 AND outcome='unknown'";
 
 #[async_trait]
 pub trait AiInputRepository {
@@ -266,6 +277,18 @@ impl AiInputRepository for ArticleAiResultRepo {
                         key: format!("{} 的回填输入或请求身份已变更", task.id),
                     });
                 }
+                if deadline.is_some_and(|end| !attempt.has_time(end, now)) {
+                    // Valid ownership but insufficient time. Keep the verified
+                    // request identity without exposing an ambiguous receipt.
+                    let updated = sqlx::query(FINISH_ATTEMPT)
+                        .bind("not_sent").bind(task.id).bind(task.attempt_count)
+                        .bind(attempt.model_index).execute(&mut *tx).await?;
+                    if updated.rows_affected()!=1 {
+                        return Err(StorageError::Corruption("AI attempt receipt missing".into()));
+                    }
+                    tx.commit().await?;
+                    return Ok(None);
+                }
                 tx.commit().await?;
                 Ok(deadline)
             }};
@@ -293,10 +316,19 @@ impl AiInputRepository for ArticleAiResultRepo {
         outcome: &str,
     ) -> Result<(), StorageError> {
         dispatch!(self, pool, {
-            if sqlx::query("UPDATE ai_backfill_attempts SET outcome=$1
-                    WHERE ai_result_id=$2 AND attempt_count=$3 AND model_index=$4 AND outcome='unknown'")
-                .bind(outcome).bind(task.id).bind(task.attempt_count).bind(index).execute(pool).await?.rows_affected()!=1 {
-                return Err(StorageError::Corruption("AI attempt receipt missing".into()))
+            if sqlx::query(FINISH_ATTEMPT)
+                .bind(outcome)
+                .bind(task.id)
+                .bind(task.attempt_count)
+                .bind(index)
+                .execute(pool)
+                .await?
+                .rows_affected()
+                != 1
+            {
+                return Err(StorageError::Corruption(
+                    "AI attempt receipt missing".into(),
+                ));
             }
             Ok(())
         })

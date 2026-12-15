@@ -131,6 +131,7 @@ async fn verify_attempt_guard(db: &StoragePool) {
         request_sha256: "request",
         min_importance_score: 80,
         clock: &|| time::macros::datetime!(2026-10-01 01:00 UTC),
+        required_lease: std::time::Duration::from_secs(1),
     };
     assert!(
         repo.begin_attempt(&task, "worker", &attempt)
@@ -216,6 +217,27 @@ async fn verify_attempt_guard(db: &StoragePool) {
             .is_some()
     );
     repo.finish_attempt(&task, 1, "succeeded").await.unwrap();
+    // At 1 s the above attempts were admitted. One nanosecond less
+    // must preserve a non-ambiguous receipt without calling the client.
+    attempt.clock = &|| time::macros::datetime!(2026-10-01 00:59:59.000000001 UTC);
+    attempt.model_index = 2;
+    attempt.model_id = "next";
+    attempt.request_sha256 = "third";
+    assert!(
+        repo.begin_attempt(&task, "worker", &attempt)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        count(
+            db,
+            "SELECT COUNT(*) FROM ai_backfill_attempts WHERE ai_result_id=102
+        AND attempt_count=2 AND model_index=2 AND outcome='not_sent' AND request_sha256='third'"
+        )
+        .await,
+        1
+    );
 }
 
 async fn verify_0014(db: &StoragePool) {

@@ -91,16 +91,22 @@ def exercise(binary, cwd, server, fault=None):
                     check(row["errors"] == ["ai_input_blocked"] and row["state"] == ("pending", 1)
                           and row["attempts"] == first["attempts"] and not row["paths"], row)
             else:
+                change = ("UPDATE article_ai_results SET lease_expires_at="
+                          "strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 seconds')"
+                          if fault == "short_lease" else FAULTS[fault])
                 db.executescript(f"""CREATE TRIGGER drift AFTER UPDATE ON ai_backfill_attempts
-                                     WHEN NEW.model_index=0 BEGIN {FAULTS[fault]}; END;""")
+                                     WHEN NEW.model_index=0 BEGIN {change}; END;""")
                 row = step(fault, *run)
                 check(row["state"] == ("running", 1), row)
-                if fault == "lease":
+                if fault in ("lease", "short_lease"):
                     check(row["lease_lost"] == 1 and not row["errors"], row)
                 else:
                     check(row["exit"] == 1 and row["errors"] == ["ai_release_failed"], row)
             check(server.received == ["alpha-model"], (fault, server.received))
-            check([a[:4] for a in row["attempts"]] == [(1, 0, "alpha-model", "http_status")], row)
+            expected = [(1, 0, "alpha-model", "http_status")]
+            if fault == "short_lease":
+                expected.append((1, 1, "spare", "not_sent"))
+            check([a[:4] for a in row["attempts"]] == expected, row)
             return dict(received=server.received, steps=results)
 
         change = step("route_change", *run, base=url + "/changed")
@@ -136,7 +142,8 @@ if __name__ == "__main__":
         try:
             binary = parser.parse_args().binary.resolve(strict=True)
             report = exercise(binary, Path(tmp), http)
-            report["faults"] = {key: exercise(binary, Path(tmp) / key, http, key) for key in FAULTS}
+            report["faults"] = {key: exercise(binary, Path(tmp) / key, http, key)
+                                for key in (*FAULTS, "short_lease")}
             print(json.dumps(report, indent=2))
         finally:
             http.shutdown()

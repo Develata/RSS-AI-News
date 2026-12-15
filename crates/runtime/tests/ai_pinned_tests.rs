@@ -183,15 +183,19 @@ async fn held_backfill_yields_to_live_tasks_then_recovers_after_route_budget_and
         (1, 1, 1)
     );
     assert_eq!(wrong.calls.lock().unwrap()[0]["model"], "other");
-    let slow = Arc::new(Recorder {
-        endpoint: Some(ENDPOINT),
-        timeout: 20,
-        ..Default::default()
-    });
-    let held = flow(&pool, slow.clone()).run(live()).await;
-    assert_eq!(held.process.input_blocked, 1);
-    assert!(held.process.blocked_samples[0].1.contains("lease"));
-    assert!(slow.calls.lock().unwrap().is_empty());
+    // Also reject exact saturation: two 15s hops in a 30s lease leave
+    // no time for receipts. Held tasks must remain recoverable.
+    for timeout in [20, 15] {
+        let slow = Arc::new(Recorder {
+            endpoint: Some(ENDPOINT),
+            timeout,
+            ..Default::default()
+        });
+        let held = flow(&pool, slow.clone()).run(live()).await;
+        assert_eq!(held.process.input_blocked, 1);
+        assert!(held.process.blocked_samples[0].1.contains("lease"));
+        assert!(slow.calls.lock().unwrap().is_empty());
+    }
     let fast = Arc::new(Recorder {
         endpoint: Some(ENDPOINT),
         timeout: 10,
@@ -402,6 +406,7 @@ async fn expiry_while_waiting_for_the_sqlite_writer_cancels_registration() {
         proof: &proof,
         category_key: "ai",
         clock: &clock,
+        required_lease: Duration::from_secs(1),
         model_index: 1,
         model_id: "spare",
         request_sha256: input["requests"][1].as_str().unwrap(),

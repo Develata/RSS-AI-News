@@ -94,6 +94,11 @@ pub(super) async fn process_one(
                 proof: &journal.proof,
                 category_key: &task.category_key,
                 clock: ctx.clock.as_ref(),
+                required_lease: ctx
+                    .ai_client
+                    .timeout()
+                    .unwrap_or_default()
+                    .saturating_add(pinned::RECEIPT_ALLOWANCE),
                 min_importance_score: i32::from(opts.min_importance_score.get()),
             };
             match ctx
@@ -101,7 +106,7 @@ pub(super) async fn process_one(
                 .begin_attempt(&claimed, &owner, &attempt)
                 .await
             {
-                Ok(Some(deadline)) if (ctx.clock)() < deadline => {}
+                Ok(Some(deadline)) if attempt.has_time(deadline, (ctx.clock)()) => {}
                 Ok(admission) => {
                     // Commit itself can outlive the lease. This hop has not
                     // entered the client, so a committed receipt is not ambiguous.

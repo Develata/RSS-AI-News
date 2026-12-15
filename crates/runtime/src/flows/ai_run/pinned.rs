@@ -16,6 +16,9 @@ use std::sync::Arc;
 use super::{AiRunOptions, ai_lease_budget_seconds, process::build_model_chain};
 use crate::{AiDeps, BackfillAiOptions, RuntimeError};
 
+// The HTTP timeout excludes queueing and durable receipt handling.
+pub(super) const RECEIPT_ALLOWANCE: std::time::Duration = std::time::Duration::from_millis(500);
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct BackfillInputOptions {
@@ -236,12 +239,14 @@ fn verify(
     }
     let models = def.models();
     if let Some(timeout) = ctx.ai_client.timeout()
-        && ai_lease_budget_seconds(
+        && std::time::Duration::from_secs(ai_lease_budget_seconds(
             opts.process_batch_size,
             ctx.http.concurrent_fetches,
             timeout.as_secs(),
             models.len() - 1,
-        ) > ctx.lease.ai_duration_seconds
+        ))
+        .saturating_add(RECEIPT_ALLOWANCE)
+            > std::time::Duration::from_secs(ctx.lease.ai_duration_seconds)
     {
         return Err("原模型链所需租约过长，请减小 --batch-size 或增加 lease.ai_duration_seconds");
     }
