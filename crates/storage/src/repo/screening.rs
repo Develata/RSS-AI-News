@@ -38,6 +38,8 @@ pub struct Verdict {
     pub route: String,
     pub pass: bool,
     pub reason: &'static str,
+    pub evidence_reason: &'static str,
+    pub approval_status: &'static str,
     pub score: Option<f64>,
     pub keep: Option<f64>,
     pub importance: Option<f64>,
@@ -82,8 +84,9 @@ RETURNING id,article_id,policy_version,execution_key,attempt_count"#;
 const SAVE: &str = r#"
 INSERT INTO screening_outcomes(article_id,category_key,source_key,route_name,action,workflow,mode,verdict,reason,
     decision_result_id,answers_sha256,policy_version,execution_key,reported_model,
-    score,keep_probability,importance_expected,rule_fingerprint,ai_result_id,created_at)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)"#;
+    score,keep_probability,importance_expected,rule_fingerprint,ai_result_id,created_at,
+    evidence_reason,approval_status,quota_status)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)"#;
 
 impl ScreeningRepo {
     pub async fn evidence(
@@ -212,6 +215,12 @@ impl ScreeningRepo {
                         reason = "below_quota";
                     }
                 }
+                let quota_status = match (v.quota, v.pass, pass) {
+                    (None, _, _) => "not_applicable",
+                    (Some(_), false, _) => "not_considered",
+                    (Some(_), true, true) => "in_quota",
+                    (Some(_), true, false) => "below_quota",
+                };
                 let blocked = !pass && v.mode == "enforce";
                 let task: Option<i64> = if blocked {
                     None
@@ -259,6 +268,9 @@ impl ScreeningRepo {
                     .bind(&v.fingerprint)
                     .bind(task)
                     .bind(now)
+                    .bind(v.evidence_reason)
+                    .bind(v.approval_status)
+                    .bind(quota_status)
                     .execute(&mut *tx)
                     .await?;
                 let changed = sqlx::query(

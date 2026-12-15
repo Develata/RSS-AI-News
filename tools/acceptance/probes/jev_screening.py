@@ -115,6 +115,8 @@ levels = ["A", "B", "C", "D", "E"]
                 config.write(f'mode = "{mode}"\n')
             if dispatch:
                 config.write('on_unsure = "dispatch"\n')
+            if name == "combined":
+                config.write('jev_max_requests = 0\n')
             if approval:
                 config.write('[category.screening.approval]\npolicy_version = "' + "a" * 64 + '"\n')
             config.write('[[category.screening.routes]]\nname = "sample"\nsources = ["sample"]\n')
@@ -156,7 +158,16 @@ levels = ["A", "B", "C", "D", "E"]
         if mode:
             check(len(outcomes) == 5 and outcomes[-1][2:] == ("pass", "route_llm", 1), outcomes)
             check([row[0] for row in outcomes if row[-1]] == expected, outcomes)
-            if top_k:
+            if name == "combined":
+                # All four are missing evidence, unapproved AND subject to k=1.
+                # No single reason can express those overlapping populations.
+                sql = Path(__file__).with_name("jev-observe.sql").read_text().strip().rstrip(";")
+                report = db.execute("SELECT observed_n, skip_n, budget_n, approval_drift_n FROM (" + sql + ")").fetchall()
+                check(report == [(4, 3, 4, 4)], report)
+                check(db.execute("""SELECT count(*) FROM screening_outcomes
+                      WHERE evidence_reason='budget' AND approval_status='not_approved_policy'
+                      AND quota_status='below_quota'""").fetchone() == (3,), outcomes)
+            elif top_k:
                 winner = 3 if 4 in backlog and 3 not in backlog else 4
                 reasons = ["in_quota" if i == winner else "below_quota" for i in range(1, 5)]
                 check([r[3] for r in outcomes[:4]] == reasons, (name, outcomes))
@@ -175,7 +186,9 @@ levels = ["A", "B", "C", "D", "E"]
             else:
                 reason = "rate_limited" if status == 429 else "failed"
                 check(all(r[3] == reason for r in outcomes[:4]), outcomes)
-            if shadow:
+            if name == "combined":
+                check(not server.jev, server.jev)
+            elif shadow:
                 check(sorted(server.jev) == list(BATCH), server.jev)
             elif status in (429, 503):
                 check(len(server.jev) == 1 and 5 not in server.jev, server.jev)
@@ -209,6 +222,7 @@ def compare(binary):
                 ("enforce", [4, 5], dict(mode="enforce")),
                 ("dispatch", [3, 4, 5], dict(mode="enforce", dispatch=True)),
                 ("approval_drift", list(BATCH), dict(mode="enforce", approval=True)),
+                ("combined", list(BATCH), dict(mode="enforce", approval=True, top_k=True, dispatch=True)),
                 ("rate_limited", [5], dict(mode="enforce", status=429)),
                 ("unavailable", [5], dict(mode="enforce", status=503)),
                 ("unavailable_dispatch", list(BATCH), dict(mode="enforce", status=503, dispatch=True)),

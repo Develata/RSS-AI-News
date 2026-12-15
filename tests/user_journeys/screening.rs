@@ -214,6 +214,7 @@ async fn check_quota(url: Option<String>) {
     article(&db, 3, Some(1.)).await;
     assert_eq!(backfill(&site, "ranking", false)["ai_tasks_inserted"], 0);
     assert_eq!(ids(&db,"SELECT article_id FROM screening_outcomes WHERE reason='below_quota' ORDER BY article_id").await,[1,3]);
+    assert_eq!(ids(&db,"SELECT article_id FROM screening_outcomes WHERE evidence_reason='scored' AND approval_status='not_required' AND quota_status='below_quota' ORDER BY article_id").await,[1,3]);
     sqlx::query("UPDATE screening_outcomes SET created_at='2001-01-01T00:00:00Z'")
         .execute(&db)
         .await

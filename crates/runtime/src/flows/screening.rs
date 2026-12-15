@@ -206,10 +206,17 @@ impl Pass<'_> {
             (Action::TopK, Some(_), _) => (true, "in_quota"),
             _ => (unsure, reason),
         };
+        let evidence_reason = if action == Action::TopK && scores.is_some() {
+            "scored"
+        } else {
+            why
+        };
         let mut enforce = config.mode == Mode::Enforce;
-        if action != Action::Llm
-            && !config.approved(&key.policy_version, ev.reported_model.as_deref())
-        {
+        let approval_status = if action == Action::Llm || config.approval.is_none() {
+            "not_required"
+        } else if config.approved(&key.policy_version, ev.reported_model.as_deref()) {
+            "approved"
+        } else {
             enforce = false;
             why = if config
                 .approval
@@ -217,15 +224,18 @@ impl Pass<'_> {
                 .is_some_and(|a| a.policy_version != key.policy_version)
             {
                 "not_approved_policy"
+            } else if ev.reported_model.is_none() {
+                "model_unknown"
             } else {
                 "model_not_approved"
             };
             tracing::warn!(
                 article_id = id,
                 reason = why,
-                "screening approval mismatch; observing"
+                "screening approval unavailable or mismatched; observing"
             );
-        }
+            why
+        };
         Ok(Some(Verdict {
             answers_sha256: ev
                 .answers_json
@@ -234,6 +244,8 @@ impl Pass<'_> {
             evidence: ev,
             pass,
             reason: why,
+            evidence_reason,
+            approval_status,
             mode: if enforce { "enforce" } else { "observe" },
             route: route.map_or_else(|| "".into(), |r| r.name.clone()),
             action: match action {

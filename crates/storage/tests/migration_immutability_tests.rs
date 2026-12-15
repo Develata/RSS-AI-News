@@ -138,6 +138,14 @@ const PINNED_UP_MIGRATIONS: &[(&str, &str)] = &[
         "migrations/postgres/0015_screening_outcomes.up.sql",
         "7a75b87e0777773f7d26f23078231caa11e9aaacc45c18f5511acdb266a96f74",
     ),
+    (
+        "migrations/sqlite/0016_screening_causes.up.sql",
+        "001bf2abde4c1d5156b38b819592078bcf61c5ef8cdb8b0c6a9ba8f816900e09",
+    ),
+    (
+        "migrations/postgres/0016_screening_causes.up.sql",
+        "001bf2abde4c1d5156b38b819592078bcf61c5ef8cdb8b0c6a9ba8f816900e09",
+    ),
 ];
 
 fn repo_root() -> std::path::PathBuf {

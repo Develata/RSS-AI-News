@@ -68,7 +68,8 @@ def run(cwd, binary):
           and gate["skip_kept_n"] == 0, gate)
     expected = dict(action="top_k", observed_n=32, unscored_n=1, skip_n=4, skip_unknown_n=1,
                     skip_kept_n=2, skip_delivered_n=1, top10_n=10, top10_pass_n=9, top30_n=30,
-                    top30_pass_n=28, budget_n=1, missing_n=1, provider_error_n=2, invalid_n=2)
+                    top30_pass_n=28, budget_n=1, missing_n=1, provider_error_n=2, invalid_n=2,
+                    partial_history_n=32, model_unknown_n=0, below_quota_n=0)
     for k, v in expected.items():
         check(top[k] == v, (k, v, top))
     return dict(sql_sha256=sha256(sql).hexdigest(),

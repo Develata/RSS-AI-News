@@ -1,4 +1,5 @@
--- Read-only daily counts, migration 0015. Use UTC and ISO dates in the PG session.
+-- Read-only daily counts, migration 0016. Use UTC and ISO dates in the PG session.
+-- Cause counts overlap. Pre-0016 rows can only contribute their known final reason.
 -- SQLite timestamps here are written by the application in UTC.
 -- Compare completed days only. Unknown outcomes have their own counters.
 WITH delivered AS (
@@ -8,7 +9,10 @@ WITH delivered AS (
 ), observed AS (
     SELECT substr(CAST(o.created_at AS TEXT), 1, 10) AS utc_day,
            o.category_key, o.route_name, o.action, o.rule_fingerprint, o.policy_version,
-           o.article_id, o.verdict, o.reason,
+           o.article_id, o.verdict, COALESCE(o.evidence_reason, o.reason) AS reason,
+           COALESCE(o.approval_status, o.reason) AS approval_status,
+           COALESCE(o.quota_status, o.reason) AS quota_status,
+           CASE WHEN o.evidence_reason IS NULL THEN 1 END AS partial_history,
            CASE WHEN r.state IN ('succeeded', 'filtered') THEN r.keep_decision END AS kept,
            CASE WHEN r.state IN ('succeeded', 'filtered') THEN r.importance_score END AS importance,
            d.article_id AS delivered_id
@@ -38,7 +42,10 @@ SELECT utc_day, category_key, route_name, action, rule_fingerprint, policy_versi
        COUNT(CASE WHEN reason = 'missing' THEN 1 END) AS missing_n,
        COUNT(CASE WHEN reason IN ('failed', 'rate_limited') THEN 1 END) AS provider_error_n,
        COUNT(CASE WHEN reason IN ('malformed', 'identity_mismatch', 'missing_input', 'input_mismatch') THEN 1 END) AS invalid_n,
-       COUNT(CASE WHEN reason IN ('not_approved_policy', 'model_not_approved') THEN 1 END) AS approval_drift_n
+       COUNT(CASE WHEN approval_status IN ('not_approved_policy', 'model_not_approved') THEN 1 END) AS approval_drift_n,
+       COUNT(CASE WHEN approval_status = 'model_unknown' THEN 1 END) AS model_unknown_n,
+       COUNT(CASE WHEN quota_status = 'below_quota' THEN 1 END) AS below_quota_n,
+       COUNT(partial_history) AS partial_history_n
 FROM ranked
 GROUP BY utc_day, category_key, route_name, action, rule_fingerprint, policy_version
 ORDER BY utc_day, category_key, route_name, action, rule_fingerprint, policy_version;

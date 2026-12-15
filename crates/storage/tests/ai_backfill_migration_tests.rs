@@ -364,6 +364,10 @@ async fn verify_screening_retention(db: &StoragePool) {
         workflow,mode,verdict,reason,policy_version,execution_key,rule_fingerprint,created_at)
         VALUES(100,'ai','source','papers','gate','jev_gate','enforce','skip','rejectable','fixture',
         'jev:fixture','0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',CURRENT_TIMESTAMP)").await;
+    // A 0015 installation may already contain decisions. Preserve the sole
+    // known reason without guessing causes that were overwritten.
+    rss_ai_news_storage::run_migrations(db).await.unwrap();
+    assert_eq!(count(db,"SELECT COUNT(*) FROM screening_outcomes WHERE evidence_reason IS NULL AND approval_status IS NULL AND quota_status IS NULL AND reason='rejectable'").await,1);
     let error = screening_down(db).await.unwrap_err();
     assert!(
         matches!(error, MigrateError::ExecuteMigration(_, 15)),
@@ -385,6 +389,15 @@ async fn verify_screening_retention(db: &StoragePool) {
         .await,
         1
     );
+    rss_ai_news_storage::run_migrations(db).await.unwrap();
+    // Exercise the 0016 guard with a fully populated row in this isolated fixture.
+    execute(db,"UPDATE screening_outcomes SET evidence_reason='rejectable', approval_status='approved', quota_status='not_applicable' WHERE article_id=100").await;
+    let err = screening_down(db).await.unwrap_err();
+    assert!(
+        matches!(err, MigrateError::ExecuteMigration(_, 16)),
+        "{err:?}"
+    );
+    assert_eq!(count(db,"SELECT COUNT(*) FROM screening_outcomes WHERE evidence_reason='rejectable' AND approval_status='approved' AND quota_status='not_applicable'").await,1);
 }
 #[tokio::test]
 async fn sqlite_0015_preserves_first_screen_evidence_on_downgrade() {

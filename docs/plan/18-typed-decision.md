@@ -275,4 +275,6 @@ period_hours = 24
 
 `screening_outcomes` 按文章存储证据。观察模式可用 `ai_result_id` 关联实际生成结果。统计时按 `category_key, route_name, rule_fingerprint, mode, reason` 分组，并分别计算 `score` 与 `importance_expected` 的排名。账本只记录首次判定。关停及显式放行见[历史回填](./10-replay-and-backfill.md#筛稿后的回填)。
 
+0016 之后，`reason` 仍给出最终理由。`evidence_reason` 保存原判定原因，配额路由有有效分数时记 `scored`。`approval_status` 区分未要求、已批准、版本不符、模型不符和模型未知。`quota_status` 区分不适用、不参加竞争、额度内和超额。各项可重叠。例如三篇都超出补判预算且策略不匹配，dispatch、k=1 时观察报表同时计入三篇预算耗尽、三篇策略漂移和两篇低于配额。缺少回答时不能据此断言模型不符，单列 `model_unknown_n`。老数据的分项字段为空，只能按保留的理由统计，另报 `partial_history_n`。启用评估需单独复核这部分数据。离线回填也用同一滚动配额，旧稿可能挤占当日新稿名额。
+
 用[只读查询](../../tools/acceptance/probes/jev-observe.sql)按 UTC 完整日检查观察结果。分别统计未评分、拟跳过中未知、被 LLM 保留、实际交付、预算耗尽、服务故障、失效证据和批准漂移。查询只纳入关联到普通 AI 任务的门限与限额路由。交付以文章与分类关联历史成功报告并去重。报告窗口边界需人工复核。按 [ADR 0013](../adr/0013-jev-first-llm-gate.md) 分组评估真实召回，再决定是否显式启用。合成样本的 token 来自夹具，不能估算供应商账单。
