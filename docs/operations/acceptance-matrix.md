@@ -59,15 +59,15 @@ python3 -B tools/acceptance/full.py "$(mktemp -d)/evidence"
 
 ### 历史 AI 回填
 
-[用户旅程表](./user-journeys.md)已有 68 条旅程，引用 180 个不同测试名。J-60 至 J-68 验证 Jev 筛稿、放行、诊断和过期快照归属。J-51 至 J-59 覆盖标签重入、输入缺失、重试、回退、租约、0014 与 0015 升降级、完整表清单和深度检查。每个通道只从自己的成功测试进程取证。
+[用户旅程表](./user-journeys.md)已有 70 条旅程，引用 183 个不同测试名。J-69 与 J-70 覆盖逐条终结旧任务。J-60 至 J-68 验证 Jev 筛稿、放行、诊断和过期快照归属。J-51 至 J-59 覆盖标签重入、输入缺失、重试、回退、租约、0014 至 0016 升降级、完整表清单和深度检查。每个通道只从自己的成功测试进程取证。
 
 | 可独立执行的通道 | 验证内容 |
 |---|---|
-| `sqlite` | `sqlite-journey-tests` 从旅程表生成去重排序后的 `--exact` 列表，运行 12 条旅程的 24 个测试。`ai-backfill-blocked` 另用发布版 CLI 和临时库，检查地址漂移、误标普通任务、重启、请求重建和定义损坏。另有 `jev-observe-query` 检查只读统计的分母与去重，`stale-snapshot-batch` 检查分类限额和目标时区跨日。均无需监听端口。 |
+| `sqlite` | `sqlite-journey-tests` 从旅程表生成去重排序后的 `--exact` 列表，运行 13 条旅程的 27 个测试。`ai-backfill-blocked` 另用发布版 CLI 和临时库，检查地址漂移、误标普通任务、重启、请求重建和定义损坏。另有 `jev-observe-query` 检查只读统计的分母与去重，`stale-snapshot-batch` 检查分类限额和目标时区跨日。均无需监听端口。 |
 | `workspace` | 全工作区测试照常执行。`ai-backfill-probe` 用临时 SQLite 和环回 HTTP 接收实际发送的请求，核对两轮请求体与版本、队列及逐次尝试摘要，验证另一分类的普通任务与旧任务阻断。`ai-delivery-probe` 对照尝试日志故障与实际收件，覆盖 307、首选应答后证据或租约变化、仅余发送记录的重试。`jev-screening-probe` 在同批合成文章上对照 Jev、LLM、数据库和本地成稿，含在线 top_k 的两侧份额和观察模式。模拟传输不能替代实际收件。 |
-| `postgres` | `postgres-storage-tests` 独立核对 J-58 的 0014 与 0015 升级、保护性拒绝降级、可降级场景与再升级。`postgres-journey-tests` 为实际 CLI 在 PG16 上运行的旅程取证。 |
+| `postgres` | `postgres-storage-tests` 独立核对 J-58 的 0014 至 0016 升级、保护性拒绝降级、可降级场景与再升级。`postgres-journey-tests` 为实际 CLI 在 PG16 上运行的旅程取证。 |
 
-六通道当前共 156 步，含 68 条用户旅程。独立核对时，用同一构建目录执行以下脚本。保留 JSON 时将标准输出写到仓库外的独立文件。随机端口的环回 HTTP 不涉及付费模型。
+六通道当前共 158 步，含 70 条用户旅程。独立核对时，用同一构建目录执行以下脚本。保留 JSON 时将标准输出写到仓库外的独立文件。随机端口的环回 HTTP 不涉及付费模型。
 
 ```sh
 cargo build --release --locked --bin rss-ai-news
