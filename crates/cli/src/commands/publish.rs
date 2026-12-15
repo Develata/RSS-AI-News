@@ -10,6 +10,7 @@ use rss_ai_news_runtime::{
     flows::publish::{
         ForceRenderTrace, PublishRuleVersions, bootstrap_publish_rule_versions, default_report_date,
     },
+    flows::screening::ScreeningPlan,
 };
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -71,9 +72,9 @@ impl StageVerdict {
             PublishFreezeStatus::SnapshotEmpty
             | PublishFreezeStatus::NothingToClaim
             | PublishFreezeStatus::Conflicted => Self::Skipped,
-            PublishFreezeStatus::ArticleConflict { .. } | PublishFreezeStatus::Failed { .. } => {
-                Self::Failed
-            }
+            PublishFreezeStatus::ScreeningPending
+            | PublishFreezeStatus::ArticleConflict { .. }
+            | PublishFreezeStatus::Failed { .. } => Self::Failed,
         }
     }
 
@@ -324,6 +325,7 @@ async fn run_one(
         &state,
         freeze,
         render.clone(),
+        || super::screening::for_publish(&loaded, category, &pool),
         &mut stages,
     )
     .await;
@@ -504,6 +506,7 @@ pub(crate) async fn run_local_stages(
     state: &str,
     freeze: PublishFreezeOptions,
     render: PublishRenderOptions,
+    screening: impl FnOnce() -> Result<Option<ScreeningPlan>, CliError>,
     stages: &mut Vec<PublishStageOutcome>,
 ) -> LocalStages {
     let mut outcome = LocalStages {
@@ -512,7 +515,28 @@ pub(crate) async fn run_local_stages(
         completed: false,
     };
     if state == "pending" {
-        let freeze = flow.freeze_record(publish_record_id, freeze).await;
+        let plan = if freeze.ai_enabled {
+            match screening() {
+                Ok(plan) => plan,
+                Err(error) => {
+                    stages.push(stage(
+                        "freeze",
+                        &format!("screening: {error}"),
+                        StageVerdict::Failed,
+                    ));
+                    return outcome;
+                }
+            }
+        } else {
+            None
+        };
+        let freeze = match plan {
+            Some(plan) => {
+                flow.freeze_screened_record(publish_record_id, freeze, &plan)
+                    .await
+            }
+            None => flow.freeze_record(publish_record_id, freeze).await,
+        };
         stages.push(stage(
             "freeze",
             &format!("{:?}", freeze.status),

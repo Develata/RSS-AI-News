@@ -99,6 +99,16 @@ pub(super) fn online(
     Ok(Some(prepared))
 }
 
+/// Publication reads the online policy and evidence, without constructing
+/// a provider client or imposing credential checks on a local publish.
+pub(super) fn for_publish(
+    loaded: &LoadedConfig,
+    category: &CategoryConfig,
+    pool: &StoragePool,
+) -> Result<Option<ScreeningPlan>, CliError> {
+    Ok(prepare(loaded, category)?.map(|p| p.build(pool)))
+}
+
 /// Historical enqueue never initiates network traffic.
 pub(super) fn offline(
     loaded: &LoadedConfig,

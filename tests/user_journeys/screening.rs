@@ -4,6 +4,9 @@ use serde_json::{Value, json};
 use sqlx::AnyPool;
 use std::fs;
 
+#[path = "screening_delivery.rs"]
+mod delivery;
+
 fn add(site: &Site, file: &str, suffix: &str) {
     let path = site.path().join("configs").join(file);
     let mut text = fs::read_to_string(&path).unwrap();
@@ -213,14 +216,7 @@ async fn check_prefetch(url: Option<String>) {
     let server = MockServer::start().await;
     site.provider_url = server.uri();
     configure(&site, "enforce", "gate", "");
-    let app = site.path().join("configs/app.toml");
-    fs::write(
-        &app,
-        fs::read_to_string(&app)
-            .unwrap()
-            .replace("http://127.0.0.1:1", &server.uri()),
-    )
-    .unwrap();
+    set_jev_url(&site, &server.uri());
     let prefetch = || site.json("decision-run", &["-C", "ai", "decision-run"], 0, true);
     let run = || site.json("ai-run", &["-C", "ai", "ai-run"], 0, true);
     seed(&db).await;
@@ -245,6 +241,7 @@ async fn check_prefetch(url: Option<String>) {
                 .await,
                 [1]
             );
+            server.verify().await;
             server.reset().await;
         }
         let result = run();
@@ -265,16 +262,11 @@ async fn check_prefetch(url: Option<String>) {
                 .is_empty()
         );
         assert!(server.received_requests().await.unwrap().is_empty());
+        delivery::waiting(&site, &["-C", "ai", "publish", "--local-only"]);
     }
     Mock::given(method("POST"))
         .and(path("/v1/systemone"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "model":"jev-1.14.0", "usage":{"input_tokens":17}, "answers":{
-                "q_keep":{"type":"noul","noul":0.95},
-                "q_importance":{"type":"score","score":2,"confidence":1,
-                    "probabilities":{"0":0,"1":0,"2":1,"3":0,"4":0}}
-            }
-        })))
+        .respond_with(valuable())
         .expect(1)
         .mount(&server)
         .await;
@@ -295,6 +287,50 @@ async fn check_prefetch(url: Option<String>) {
         [1]
     );
     server.verify().await;
+    server.reset().await;
+    let publish = ["-C", "ai", "publish", "--local-only"];
+    site.json("publish", &publish, 0, false);
+    site.json("publish", &publish, 0, false);
+    assert_eq!(ids(&db, "SELECT article_id FROM publish_items").await, [1]);
+
+    // Explicit dispatch still proceeds without a prefetched decision.
+    let category = site.path().join("configs/categories/ai.toml");
+    let original = fs::read_to_string(&category).unwrap();
+    fs::write(
+        &category,
+        original.replace(
+            "jev_max_requests=0",
+            "jev_max_requests=0\non_unsure=\"dispatch\"",
+        ),
+    )
+    .unwrap();
+    article(&db, 2, None).await;
+    sqlx::query("UPDATE articles SET extractor_strategy='readability',content_quality='high', canonical_link='https://example.test/dispatch' WHERE id=2")
+        .execute(&db).await.unwrap();
+    mount_llm(&server, 1).await;
+    assert_eq!(run()["summary"]["process_succeeded"], 1);
+    assert_eq!(
+        ids(
+            &db,
+            "SELECT article_id FROM screening_outcomes WHERE reason='budget' AND verdict='pass'"
+        )
+        .await,
+        [2]
+    );
+    server.verify().await;
+
+    // Offline backfill has no automatic prefetch step and retains its policy.
+    fs::write(&category, original).unwrap();
+    article(&db, 3, None).await;
+    backfill(&site, "offline", false);
+    assert_eq!(
+        ids(
+            &db,
+            "SELECT article_id FROM screening_outcomes WHERE reason='budget' AND verdict='skip'"
+        )
+        .await,
+        [3]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -309,14 +345,39 @@ async fn pg_observe_without_jev_delivers_after_expiry_but_waits_for_a_live_owner
     check_observe_expiry(Some(url)).await;
 }
 
-async fn mount_llm(server: &super::MockServer, calls: u64) {
-    use super::{Mock, ResponseTemplate, method, path};
+fn set_jev_url(site: &Site, url: &str) {
+    let app = site.path().join("configs/app.toml");
+    fs::write(
+        &app,
+        fs::read_to_string(&app)
+            .unwrap()
+            .replace("http://127.0.0.1:1", url),
+    )
+    .unwrap();
+}
+
+fn valuable() -> super::ResponseTemplate {
+    super::ResponseTemplate::new(200).set_body_json(json!({
+        "model":"jev-1.14.0", "usage":{"input_tokens":17}, "answers":{
+            "q_keep":{"type":"noul","noul":0.95},
+            "q_importance":{"type":"score","score":2,"confidence":1,
+                "probabilities":{"0":0,"1":0,"2":1,"3":0,"4":0}}
+        }
+    }))
+}
+
+fn llm_reply() -> super::ResponseTemplate {
     let answer = json!({"keep_decision":true,"summary":"Summary","importance_score":88,"tags":[]});
+    super::ResponseTemplate::new(200).set_body_json(json!({
+        "choices":[{"message":{"content":answer.to_string()}}]
+    }))
+}
+
+async fn mount_llm(server: &super::MockServer, calls: u64) {
+    use super::{Mock, method, path};
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "choices":[{"message":{"content":answer.to_string()}}]
-        })))
+        .respond_with(llm_reply())
         .expect(calls)
         .mount(server)
         .await;

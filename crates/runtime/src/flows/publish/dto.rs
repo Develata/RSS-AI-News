@@ -53,11 +53,17 @@ pub struct PublishFreezeOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublishFreezeStatus {
     Frozen,
+    /// Retry after the pending screening or its live AI task completes.
+    ScreeningPending,
     SnapshotEmpty,
     NothingToClaim,
     Conflicted,
-    ArticleConflict { article_id: i64 },
-    Failed { error_kind: String },
+    ArticleConflict {
+        article_id: i64,
+    },
+    Failed {
+        error_kind: String,
+    },
 }
 
 #[derive(Debug, Clone)]

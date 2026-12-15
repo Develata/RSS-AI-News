@@ -303,6 +303,7 @@ pub(crate) async fn run_loaded(
             &state,
             freeze,
             render.clone(),
+            || super::screening::for_publish(loaded, category, pool),
             &mut stages,
         )
         .await;

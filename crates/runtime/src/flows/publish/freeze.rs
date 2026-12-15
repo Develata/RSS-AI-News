@@ -16,12 +16,13 @@ use time::{Duration, OffsetDateTime};
 use super::PublishFlow;
 use super::dto::{PublishFreezeOptions, PublishFreezeOutcome, PublishFreezeStatus};
 use crate::events::RunEventEmitter;
+use crate::flows::screening::ScreeningPlan;
 
 const PHASE: &str = "freeze";
 
 impl PublishFlow {
     pub async fn freeze(&self, opts: PublishFreezeOptions) -> PublishFreezeOutcome {
-        self.freeze_record_inner(None, opts).await
+        self.freeze_record_inner(None, opts, None).await
     }
 
     pub async fn freeze_record(
@@ -29,7 +30,17 @@ impl PublishFlow {
         publish_record_id: i64,
         opts: PublishFreezeOptions,
     ) -> PublishFreezeOutcome {
-        self.freeze_record_inner(Some(publish_record_id), opts)
+        self.freeze_record_inner(Some(publish_record_id), opts, None)
+            .await
+    }
+
+    pub async fn freeze_screened_record(
+        &self,
+        publish_record_id: i64,
+        opts: PublishFreezeOptions,
+        screening: &ScreeningPlan,
+    ) -> PublishFreezeOutcome {
+        self.freeze_record_inner(Some(publish_record_id), opts, Some(screening))
             .await
     }
 
@@ -37,6 +48,7 @@ impl PublishFlow {
         &self,
         publish_record_id: Option<i64>,
         opts: PublishFreezeOptions,
+        screening: Option<&ScreeningPlan>,
     ) -> PublishFreezeOutcome {
         let emitter = RunEventEmitter {
             run_id: &self.ctx.run.run_id,
@@ -67,6 +79,45 @@ impl PublishFlow {
         )
         .await;
 
+        let until = OffsetDateTime::now_utc();
+        let since = published_since(until, opts.candidate_window_hours);
+        // Before claiming: a wait consumes neither a lease nor an attempt.
+        // Use the exact candidate window and keep retries of frozen records
+        // independent of changes to today's screening queue.
+        if opts.ai_enabled
+            && let (Some(plan), Some(id)) = (screening, publish_record_id)
+        {
+            let status = match plan.holds_report(&opts.category_key, since, until).await {
+                Ok(false) => None,
+                Ok(true) => Some(PublishFreezeStatus::ScreeningPending),
+                Err(error) => {
+                    tracing::error!("cannot check screening progress: {error}");
+                    Some(PublishFreezeStatus::Failed {
+                        error_kind: error.error_kind().into(),
+                    })
+                }
+            };
+            if let Some(status) = status {
+                emitter
+                    .emit(
+                        "publish_skipped",
+                        "warn",
+                        Some("publish_record"),
+                        Some(id),
+                        "screening incomplete; retry this report after decision-run and ai-run",
+                        Some(json!({
+                            "phase": PHASE, "category": opts.category_key,
+                            "status": format!("{status:?}")
+                        })),
+                    )
+                    .await;
+                return PublishFreezeOutcome {
+                    publish_record_id: id,
+                    status,
+                    item_count: 0,
+                };
+            }
+        }
         let now = OffsetDateTime::now_utc();
         let owner = build_owner_id();
         let claim = ClaimRequest {
@@ -150,8 +201,8 @@ impl PublishFlow {
             target_timezone: claimed.target_timezone.clone(),
             render_version_id: claimed.render_version,
             selection_policy_version_id: claimed.selection_policy_version,
-            published_since: published_since(now, opts.candidate_window_hours),
-            published_until: now,
+            published_since: since,
+            published_until: until,
             max_items: opts.max_items,
             min_importance_score: opts.min_importance_score,
             include_unscored: opts.include_unscored,

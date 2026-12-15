@@ -31,6 +31,40 @@ pub(super) struct Pass<'a> {
     fingerprint: String,
 }
 impl ScreeningPlan {
+    fn requires_prefetch(&self) -> bool {
+        self.policy.mode == Mode::Enforce
+            && self.policy.jev_max_requests == Some(0)
+            && self.policy.on_unsure == Unsure::Block
+    }
+
+    pub(super) async fn holds_report(
+        &self,
+        category: &str,
+        since: OffsetDateTime,
+        until: OffsetDateTime,
+    ) -> Result<bool, StorageError> {
+        let key = &self.category.identity;
+        if key.category_key != category {
+            return Err(StorageError::Conflict {
+                table: "feed_sources".into(),
+                key: category.to_owned(),
+            });
+        }
+        let sources = self
+            .policy
+            .routes
+            .iter()
+            .filter(|route| route.action != Action::Llm)
+            .flat_map(|route| route.sources.iter().map(String::as_str))
+            .collect::<Vec<_>>();
+        // Without a matching decision row, wait only where ai-run would
+        // also wait. Unknown or unapproved models degrade to observation.
+        let require = self.requires_prefetch() && self.policy.approved(&key.policy_version, None);
+        self.repo
+            .awaiting_publication(key, &sources, since, until, require)
+            .await
+    }
+
     pub(super) fn ranks_candidates(&self) -> bool {
         self.policy.routes.iter().any(|r| r.action == Action::TopK)
     }
@@ -264,9 +298,8 @@ impl Pass<'_> {
         // positive allowance, offline backfill and terminal evidence retain
         // their existing policy. Observe and dispatch can already proceed.
         if !self.offline
-            && config.jev_max_requests == Some(0)
+            && plan.requires_prefetch()
             && enforce
-            && !pass
             && evidence_reason == "budget"
             && matches!(ev.state.as_deref(), None | Some("pending"))
         {

@@ -91,7 +91,78 @@ INSERT INTO screening_outcomes(article_id,category_key,source_key,route_name,act
     evidence_reason,approval_status,quota_status)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)"#;
 
+// A prefetch may finish between ai-run and freeze. Check the article, not
+// just a transient running lease. A first live task and its verdict commit
+// together, so a concurrent handoff to the LLM cannot open a gap.
+macro_rules! unfinished {
+    ($dialect:ident, $sources:literal) => {
+        concat!(publish_entries!($dialect), r#"
+        SELECT EXISTS (
+            SELECT 1 FROM articles a
+            JOIN publish_entries fe ON fe.id=a.origin_feed_entry_id
+            JOIN feed_sources fs ON fs.id=fe.source_id
+            WHERE fs.category_key=$1 AND fe.source_time BETWEEN $2 AND $3
+              AND fs.source_key "#, $sources, r#"
+              AND (
+                (a.state='persisted'
+                 AND NOT EXISTS (SELECT 1 FROM article_ai_results r WHERE r.article_id=a.id)
+                 AND ($5 OR EXISTS (
+                    SELECT 1 FROM decision_results d
+                    WHERE d.article_id=a.id AND d.policy_version=$6 AND d.execution_key=$7
+                 )))
+                OR (a.state='ai_pending' AND EXISTS (
+                    SELECT 1 FROM screening_outcomes s
+                    JOIN article_ai_results r ON r.id=s.ai_result_id AND r.article_id=s.article_id
+                    WHERE s.article_id=a.id AND s.action IN ('gate','top_k')
+                      AND r.input_origin='live' AND r.state IN ('pending','running')
+                ))
+              )
+        )"#)
+    };
+}
+
 impl ScreeningRepo {
+    /// Same inclusive source-time bounds as AI publication. Never claim
+    /// evidence or mutate the report while checking its readiness.
+    pub async fn awaiting_publication(
+        &self,
+        key: &DecisionIdentity,
+        sources: &[&str],
+        since: OffsetDateTime,
+        until: OffsetDateTime,
+        require_prefetch: bool,
+    ) -> Result<bool, StorageError> {
+        if sources.is_empty() {
+            return Ok(false);
+        }
+        macro_rules! read {
+            ($pool:expr, $sql:expr, $start:expr, $end:expr, $keys:expr) => {
+                sqlx::query_scalar::<_, bool>($sql)
+                    .bind(&key.category_key)
+                    .bind($start)
+                    .bind($end)
+                    .bind($keys)
+                    .bind(require_prefetch)
+                    .bind(&key.policy_version)
+                    .bind(&key.execution_key)
+                    .fetch_one($pool)
+                    .await?
+            };
+        }
+        Ok(match &self.0 {
+            StoragePool::Sqlite(p) => read!(
+                p,
+                unfinished!(sqlite, "IN (SELECT value FROM json_each($4))"),
+                super::sqlite_publish_since(since),
+                super::sqlite_publish_until(until),
+                sqlx::types::Json(sources)
+            ),
+            StoragePool::Postgres(p) => {
+                read!(p, unfinished!(pg, "= ANY($4)"), since, until, sources)
+            }
+        })
+    }
+
     pub async fn evidence(
         &self,
         id: i64,
