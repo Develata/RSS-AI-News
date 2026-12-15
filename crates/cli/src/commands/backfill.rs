@@ -49,6 +49,8 @@ pub struct BackfillCommandSummary {
     pub ai_tasks_inserted: u32,
     #[serde(skip_serializing_if = "zero_screened")]
     pub screened_out: u32,
+    #[serde(skip_serializing_if = "zero_screened")]
+    pub screening_deferred: u32,
     pub ai_tasks_conflict: u32,
 }
 
@@ -110,6 +112,13 @@ impl CommandSummary for BackfillCommandSummary {
                 repair.examined,
                 repair.to_ready_for_publish,
                 repair.to_ai_done
+            )?;
+        }
+        if self.screening_deferred > 0 {
+            writeln!(
+                writer,
+                "  Screening deferred:    {}",
+                self.screening_deferred
             )?;
         }
         if self.screened_out > 0 {
@@ -208,6 +217,7 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
                 articles_scanned: 0,
                 ai_tasks_inserted: 0,
                 screened_out: 0,
+                screening_deferred: 0,
                 ai_tasks_conflict: 0,
             })
         }
@@ -256,6 +266,7 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
                     articles_scanned: 0,
                     ai_tasks_inserted: 0,
                     screened_out: 0,
+                    screening_deferred: 0,
                     ai_tasks_conflict: 0,
                 });
             }
@@ -319,6 +330,7 @@ pub async fn run(cli: &Cli, args: &BackfillArgs) -> Result<BackfillCommandSummar
                 articles_scanned: summary.articles_scanned,
                 ai_tasks_inserted: summary.ai_tasks_inserted,
                 screened_out: summary.screened_out,
+                screening_deferred: summary.screening_deferred,
                 ai_tasks_conflict: summary.ai_tasks_conflict,
             })
         }
@@ -547,6 +559,7 @@ mod tests {
             articles_scanned: 5,
             ai_tasks_inserted: 5,
             screened_out: 0,
+            screening_deferred: 0,
             ai_tasks_conflict: 0,
         };
         let mut buf = Vec::new();
@@ -575,6 +588,7 @@ mod tests {
             articles_scanned: 0,
             ai_tasks_inserted: 0,
             screened_out: 0,
+            screening_deferred: 0,
             ai_tasks_conflict: 0,
         };
         let mut buf = Vec::new();
@@ -607,6 +621,7 @@ mod tests {
             articles_scanned: 0,
             ai_tasks_inserted: 0,
             screened_out: 0,
+            screening_deferred: 0,
             ai_tasks_conflict: 0,
         };
         let mut buf = Vec::new();
@@ -635,6 +650,7 @@ mod tests {
             articles_scanned: 0,
             ai_tasks_inserted: 0,
             screened_out: 0,
+            screening_deferred: 0,
             ai_tasks_conflict: 0,
         };
         let mut buf = Vec::new();

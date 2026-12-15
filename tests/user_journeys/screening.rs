@@ -143,7 +143,12 @@ async fn check_gate(url: Option<String>) {
       VALUES (4,'ai',$1,'jev:jev-latest','jev','jev-latest','running',1,'shadow','2099-01-01T00:00:00Z'),
              (5,'ai',$1,'jev:jev-latest','jev','jev-latest','running',1,'abandoned','2000-01-01T00:00:00Z')")
         .bind(POLICY).execute(&db).await.unwrap();
-    assert_eq!(backfill(&site, "ordinary", false)["ai_tasks_inserted"], 0);
+    let held = backfill(&site, "ordinary", false);
+    assert_eq!(held["ai_tasks_inserted"], 0);
+    assert_eq!(held["screening_deferred"], 2);
+    let again = site.json("ai-run", &["-C", "ai", "ai-run"], 0, true);
+    assert_eq!(again["summary"]["screening_deferred"], 2);
+    assert_eq!(again["summary"]["task_gen_inserted"], 0);
     assert_eq!(
         ids(
             &db,
@@ -187,6 +192,84 @@ async fn check_gate(url: Option<String>) {
     assert_eq!(
         ids(&db, "SELECT id FROM articles WHERE state='published'").await,
         [3]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observe_without_jev_delivers_after_expiry_but_waits_for_a_live_owner() {
+    check_observe_expiry(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker; postgres acceptance lane"]
+async fn pg_observe_without_jev_delivers_after_expiry_but_waits_for_a_live_owner() {
+    let (_container, url) = super::postgres_site_database().await;
+    check_observe_expiry(Some(url)).await;
+}
+
+async fn check_observe_expiry(url: Option<String>) {
+    use super::{Mock, MockServer, ResponseTemplate, method, path};
+    let (mut site, db) = fixture(url).await;
+    let server = MockServer::start().await;
+    site.provider_url = server.uri();
+    let answer = json!({"keep_decision":true,"summary":"Summary","importance_score":88,"tags":[]});
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices":[{"message":{"content":answer.to_string()}}]
+        })))
+        .mount(&server)
+        .await;
+    configure(&site, "observe", "gate", "");
+    set_missing_jev(&site);
+    seed(&db).await;
+    for id in 1..=2 {
+        article(&db, id, None).await;
+    }
+    sqlx::query("INSERT INTO decision_results(article_id,category_key,policy_version,execution_key,provider,requested_model,state,attempt_count,lease_owner,lease_expires_at)
+      VALUES (1,'ai',$1,'jev:jev-latest','jev','jev-latest','running',1,'crashed','2000-01-01T00:00:00Z'),
+             (2,'ai',$1,'jev:jev-latest','jev','jev-latest','running',1,'active','2099-01-01T00:00:00Z')")
+        .bind(POLICY).execute(&db).await.unwrap();
+    let offline = backfill(&site, "offline", false);
+    assert_eq!(offline["screening_deferred"], 2);
+    assert_eq!(offline["ai_tasks_inserted"], 0);
+    assert_eq!(
+        ids(
+            &db,
+            "SELECT article_id FROM decision_results WHERE state='running' ORDER BY article_id"
+        )
+        .await,
+        [1, 2]
+    );
+    article(&db, 3, None).await;
+    sqlx::query("UPDATE articles SET extractor_strategy='readability',content_quality='high', canonical_link='https://example.test/item'")
+        .execute(&db).await.unwrap();
+    for n in [2, 0] {
+        let result = site.json(
+            "ai-run",
+            &["-C", "ai", "ai-run", "--batch-size", "5"],
+            0,
+            true,
+        );
+        let summary = &result["summary"];
+        assert_eq!(summary["process_succeeded"], n, "{result}");
+        assert_eq!(summary["screening_deferred"], 1);
+        assert_eq!(summary["task_gen_scanned"], n);
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    assert_eq!(ids(&db,"SELECT article_id FROM screening_outcomes WHERE mode='observe' AND evidence_reason='missing' ORDER BY article_id").await,[1,3]);
+    assert_eq!(ids(&db,"SELECT article_id FROM decision_results WHERE state='pending' AND lease_owner IS NULL AND lease_expires_at IS NULL AND attempt_count=1").await,[1]);
+    assert_eq!(
+        ids(
+            &db,
+            "SELECT article_id FROM decision_results WHERE state='running' AND lease_owner='active'"
+        )
+        .await,
+        [2]
+    );
+    assert_eq!(
+        ids(&db, "SELECT id FROM articles WHERE state='persisted'").await,
+        [2]
     );
 }
 
@@ -314,6 +397,26 @@ async fn approval_drift_observes_and_corrupt_answers_never_rank() {
         );
     }
 }
+fn set_missing_jev(site: &Site) {
+    for (file, from, to) in [
+        (
+            "app.toml",
+            SETTINGS.to_owned(),
+            SETTINGS.replace("OPENAI_API_KEY", "MISSING_JEV"),
+        ),
+        (
+            "categories/ai.toml",
+            "jev_max_requests=0".into(),
+            "jev_max_requests=1".into(),
+        ),
+    ] {
+        let path = site.path().join("configs").join(file);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(&from));
+        fs::write(path, text.replace(&from, &to)).unwrap();
+    }
+}
+
 #[test]
 fn missing_jev_credentials_block_online_enforcement_before_storage() {
     for (mode, action, exit) in [
@@ -324,23 +427,7 @@ fn missing_jev_credentials_block_online_enforcement_before_storage() {
     ] {
         let site = Site::new("http://127.0.0.1:1");
         configure(&site, mode, action, "");
-        for (file, from, to) in [
-            (
-                "app.toml",
-                SETTINGS.to_owned(),
-                SETTINGS.replace("OPENAI_API_KEY", "MISSING_JEV"),
-            ),
-            (
-                "categories/ai.toml",
-                "jev_max_requests=0".into(),
-                "jev_max_requests=1".into(),
-            ),
-        ] {
-            let path = site.path().join("configs").join(file);
-            let text = fs::read_to_string(&path).unwrap();
-            assert!(text.contains(&from));
-            fs::write(path, text.replace(&from, &to)).unwrap();
-        }
+        set_missing_jev(&site);
         let args = ["-C", "ai", "ai-run"];
         let out = site
             .command()

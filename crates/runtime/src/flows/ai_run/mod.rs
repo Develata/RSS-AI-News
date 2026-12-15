@@ -181,6 +181,7 @@ impl AiRunFlow {
                     "scanned": summary.scanned,
                     "inserted": summary.inserted,
                     "screened_out": summary.screened_out,
+                    "screening_deferred": summary.screening_deferred,
                     "fresh_advanced": summary.fresh_advanced,
                     "fresh_first": fresh_first,
                     "conflict_skipped": summary.conflict_skipped,
@@ -252,7 +253,10 @@ impl AiRunFlow {
                     }
                 }
                 match screening.prepare(&mut candidates, |c| c.article_id).await {
-                    Ok(page) => verdicts = page,
+                    Ok((page, deferred)) => {
+                        verdicts = page;
+                        summary.screening_deferred += deferred;
+                    }
                     Err(e) => {
                         tracing::error!("failed to prepare screening: {e}");
                         summary.list_error = Some(e.error_kind().to_string());

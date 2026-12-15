@@ -29,6 +29,9 @@ impl Evidence {
     pub fn running(&self) -> bool {
         self.state.as_deref() == Some("running")
     }
+    pub fn expired(&self, now: OffsetDateTime) -> bool {
+        self.running() && self.lease_expires_at.is_some_and(|end| end < now)
+    }
 }
 pub struct Verdict {
     pub evidence: Evidence,
@@ -196,11 +199,25 @@ impl ScreeningRepo {
                     });
                 }
                 let fresh = fresh.unwrap();
-                if fresh.source_key != ev.source_key || (v.action != "llm" && (fresh.running() || &fresh != ev)) {
+                if fresh.source_key != ev.source_key || (v.action != "llm" && &fresh != ev) {
                     return Err(StorageError::Conflict {
                         table: "decision_results".into(),
                         key: id.to_string(),
                     });
+                }
+                if v.action != "llm" && fresh.running() {
+                    // The decision row is locked and still matches the read
+                    // above. Reclaim just this expired owner atomically with
+                    // the observation and task. Never authorize a skip here.
+                    if input.is_some() || v.mode != "observe" || !fresh.expired(now)
+                        || fresh.category_key.as_deref() != Some(key.category_key.as_str()) {
+                        return Err(StorageError::Conflict {
+                            table: "decision_results".into(), key: id.to_string(),
+                        });
+                    }
+                    sqlx::query("UPDATE decision_results SET state='pending', lease_owner=NULL,
+                         lease_expires_at=NULL, updated_at=$1 WHERE id=$2 AND state='running'")
+                        .bind(now).bind(fresh.id).execute(&mut *tx).await?;
                 }
                 let mut pass = v.pass;
                 let mut reason = v.reason;

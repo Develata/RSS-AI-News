@@ -431,6 +431,7 @@ fn ai_summary() -> AiRunCommandSummary {
         task_gen_scanned: 4,
         task_gen_inserted: 3,
         task_gen_screened_out: 0,
+        screening_deferred: 0,
         task_gen_conflict_skipped: 1,
         process_claimed: 3,
         process_succeeded: 2,
@@ -573,6 +574,7 @@ fn backfill_summary() -> BackfillCommandSummary {
         articles_scanned: 3,
         ai_tasks_inserted: 3,
         screened_out: 0,
+        screening_deferred: 0,
         ai_tasks_conflict: 0,
     }
 }

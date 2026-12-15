@@ -25,6 +25,8 @@ pub struct AiRunCommandSummary {
     pub task_gen_inserted: u32,
     #[serde(skip_serializing_if = "is_zero")]
     pub task_gen_screened_out: u32,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub screening_deferred: u32,
     pub task_gen_conflict_skipped: u32,
     pub process_claimed: u32,
     pub process_succeeded: u32,
@@ -73,6 +75,7 @@ impl AiRunCommandSummary {
         self.task_gen_scanned += other.task_gen_scanned;
         self.task_gen_inserted += other.task_gen_inserted;
         self.task_gen_screened_out += other.task_gen_screened_out;
+        self.screening_deferred += other.screening_deferred;
         self.task_gen_conflict_skipped += other.task_gen_conflict_skipped;
         self.process_claimed += other.process_claimed;
         self.process_succeeded += other.process_succeeded;
@@ -193,6 +196,13 @@ impl CommandSummary for AiRunCommandSummary {
                 writer,
                 "  Blocked AI inputs:     {}",
                 self.process_input_blocked
+            )?;
+        }
+        if self.screening_deferred > 0 {
+            writeln!(
+                writer,
+                "  Screening deferred:    {}",
+                self.screening_deferred
             )?;
         }
         if self.task_gen_screened_out > 0 {
@@ -452,6 +462,7 @@ async fn run_prepared(
         task_gen_scanned: summary.task_gen.scanned,
         task_gen_inserted: summary.task_gen.inserted,
         task_gen_screened_out: summary.task_gen.screened_out,
+        screening_deferred: summary.task_gen.screening_deferred,
         task_gen_conflict_skipped: summary.task_gen.conflict_skipped,
         process_claimed: summary.process.claimed,
         process_succeeded: summary.process.succeeded,

@@ -338,6 +338,6 @@ migration 0011 从 v0.10.4 遗留数据隔离的记录（"legacy"，没有记录
 
 ## 可选的筛稿与快照收尾
 
-- `ai-run` 由[分类规则](../plan/18-typed-decision.md#9-正式筛稿)决定是否筛稿。真实拦截计入 `task_gen_screened_out`。`decision-run` 可以独立预取。
+- `ai-run` 由[分类规则](../plan/18-typed-decision.md#9-正式筛稿)决定是否筛稿。真实拦截计入 `task_gen_screened_out`。`decision-run` 可以独立预取。`ai-run` 和 `backfill --target ai` 以 `screening_deferred` 单列仍在等待判断的稿件，零时省略，不计入原扫描或跳过数。在线观察会在租约过期后继续投递，强制模式只读预取时须由预取进程恢复。
 - `backfill --target ai --rescreened-only` 只放行仍符合条件的已拦稿件。普通回填的首次拦截计入 `screened_out`。[回填与放行](../plan/10-replay-and-backfill.md#筛稿后的回填)
 - `publish-maintenance` 可按[显式闲置期](../plan/04-publish.md#旧快照自动终结)终结交付前旧记录。有变化时显示 `retired_snapshot_ids`。需要保留的旧报告应优先精确续跑。

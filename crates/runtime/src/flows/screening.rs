@@ -24,6 +24,7 @@ pub struct ScreeningPlan {
 
 pub(super) struct Pass<'a> {
     pub plan: &'a ScreeningPlan,
+    offline: bool,
     left: u32,
     deadline: Instant,
     stopped: Option<&'static str>,
@@ -34,10 +35,19 @@ impl ScreeningPlan {
         self.policy.routes.iter().any(|r| r.action == Action::TopK)
     }
 
+    pub(super) fn offline(&self) -> Pass<'_> {
+        Pass {
+            offline: true,
+            left: 0,
+            ..self.start(0)
+        }
+    }
+
     pub(super) fn start(&self, batch: u32) -> Pass<'_> {
         let key = &self.category.identity;
         Pass {
             plan: self,
+            offline: false,
             left: self.policy.jev_max_requests.unwrap_or(batch),
             deadline: Instant::now()
                 + Duration::from_secs(self.policy.jev_budget_seconds.unwrap_or(60).into()),
@@ -135,10 +145,7 @@ impl Pass<'_> {
             ev.answers_json = None;
             ev.reported_model = None;
         } else {
-            let expired = ev.running()
-                && ev
-                    .lease_expires_at
-                    .is_some_and(|end| end < OffsetDateTime::now_utc());
+            let expired = ev.expired(OffsetDateTime::now_utc());
             if expired || ev.state.as_deref().is_none_or(|s| s == "pending") {
                 if let Some(cause) = self.fetch(id, expired).await? {
                     reason = cause;
@@ -155,7 +162,22 @@ impl Pass<'_> {
                 }
             }
             if ev.running() {
-                return Ok(None);
+                // Missing model metadata while a request is outstanding is
+                // not proof of drift. Only a known policy mismatch already
+                // makes an enforce route observational without the answer.
+                let observe = config.mode == Mode::Observe
+                    || config
+                        .approval
+                        .as_ref()
+                        .is_some_and(|a| a.policy_version != key.policy_version);
+                if self.offline
+                    || !observe
+                    || !expired
+                    || !ev.expired(OffsetDateTime::now_utc())
+                    || ev.category_key.as_deref() != Some(key.category_key.as_str())
+                {
+                    return Ok(None);
+                }
             }
             if ev.id.is_some()
                 && (ev.provider.as_deref() != Some("jev")
@@ -190,7 +212,7 @@ impl Pass<'_> {
                     reason = "missing_input";
                 }
             } else if ev.state.as_deref() == Some("failed")
-                || (reason == "missing" && ev.last_error_kind.is_some())
+                || (!ev.running() && reason == "missing" && ev.last_error_kind.is_some())
             {
                 reason = "failed";
             }
@@ -272,7 +294,7 @@ impl Pass<'_> {
         &mut self,
         rows: &mut Vec<T>,
         id: impl Fn(&T) -> i64,
-    ) -> Result<HashMap<i64, Verdict>, StorageError> {
+    ) -> Result<(HashMap<i64, Verdict>, u32), StorageError> {
         let mut verdicts = HashMap::new();
         let mut deferred = HashSet::new();
         for row in rows.iter() {
@@ -304,6 +326,6 @@ impl Pass<'_> {
                 .unwrap_or(-1.)
         };
         rows.sort_by(|a, b| rank(b).total_cmp(&rank(a)));
-        Ok(verdicts)
+        Ok((verdicts, deferred.len() as u32))
     }
 }

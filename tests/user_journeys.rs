@@ -127,6 +127,7 @@ enabled = true
         for key in [
             "DATABASE_URL",
             "OPENAI_API_KEY",
+            "MISSING_JEV",
             "GITHUB_TOKEN",
             "RSSHUB_BASE_URL",
             "RSSHUB_ACCESS_KEY",

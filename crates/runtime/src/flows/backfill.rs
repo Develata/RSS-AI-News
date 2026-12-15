@@ -78,6 +78,7 @@ pub struct BackfillAiSummary {
     pub ai_tasks_inserted: u32,
     pub ai_tasks_conflict: u32,
     pub screened_out: u32,
+    pub screening_deferred: u32,
 }
 
 pub struct BackfillFlow {
@@ -255,7 +256,7 @@ impl BackfillFlow {
         let mut after_id = 0;
         // The query now projects bounded article text. Avoid buffering an unbounded CLI batch.
         let batch_size = opts.batch_size.clamp(1, 128);
-        let mut screening = self.screening.as_ref().map(|s| s.start(batch_size));
+        let mut screening = self.screening.as_ref().map(|s| s.offline());
 
         loop {
             let mut rows = self
@@ -278,10 +279,11 @@ impl BackfillFlow {
                 .await?;
             let Some(last) = rows.last() else { break };
             after_id = last.article_id;
-            let verdicts = match screening.as_mut() {
+            let (verdicts, deferred) = match screening.as_mut() {
                 Some(pass) => pass.prepare(&mut rows, |row| row.article_id).await?,
                 None => Default::default(),
             };
+            summary.screening_deferred += deferred;
             for row in rows {
                 summary.articles_scanned += 1;
                 if row.already_enqueued {
@@ -341,6 +343,7 @@ impl BackfillFlow {
                     "articles_scanned": summary.articles_scanned,
                     "ai_tasks_inserted": summary.ai_tasks_inserted,
                     "screened_out":summary.screened_out,
+                    "screening_deferred":summary.screening_deferred,
                     "ai_tasks_conflict": summary.ai_tasks_conflict,
                 })),
             )
