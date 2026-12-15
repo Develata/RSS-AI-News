@@ -111,7 +111,7 @@ async fn check_gate(url: Option<String>) {
     configure(&site, "enforce", "gate", "");
     seed(&db).await;
     article(&db, 1, Some(0.1)).await;
-    article(&db, 2, None).await;
+    article(&db, 2, Some(0.15)).await;
     article(&db, 3, Some(0.5)).await;
     let receipt = site.json(
         "ai-run",
@@ -126,7 +126,7 @@ async fn check_gate(url: Option<String>) {
             .fetch_all(&db)
             .await
             .unwrap();
-    assert_eq!(reasons, ["rejectable", "budget", "uncertain"]);
+    assert_eq!(reasons, ["rejectable", "rejectable", "uncertain"]);
     assert_eq!(
         ids(
             &db,
@@ -196,6 +196,108 @@ async fn check_gate(url: Option<String>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zero_budget_waits_for_new_and_retryable_decisions() {
+    check_prefetch(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker; postgres acceptance lane"]
+async fn pg_zero_budget_waits_for_new_and_retryable_decisions() {
+    let (_container, url) = super::postgres_site_database().await;
+    check_prefetch(Some(url)).await;
+}
+
+async fn check_prefetch(url: Option<String>) {
+    use super::{Mock, MockServer, ResponseTemplate, method, path};
+    let (mut site, db) = fixture(url).await;
+    let server = MockServer::start().await;
+    site.provider_url = server.uri();
+    configure(&site, "enforce", "gate", "");
+    let app = site.path().join("configs/app.toml");
+    fs::write(
+        &app,
+        fs::read_to_string(&app)
+            .unwrap()
+            .replace("http://127.0.0.1:1", &server.uri()),
+    )
+    .unwrap();
+    let prefetch = || site.json("decision-run", &["-C", "ai", "decision-run"], 0, true);
+    let run = || site.json("ai-run", &["-C", "ai", "ai-run"], 0, true);
+    seed(&db).await;
+    prefetch(); // A successful prefetch cannot cover later intake.
+    article(&db, 1, None).await;
+    sqlx::query("UPDATE articles SET extractor_strategy='readability',content_quality='high', canonical_link='https://example.test/new'")
+        .execute(&db).await.unwrap();
+    for failed in [false, true] {
+        if failed {
+            Mock::given(method("POST"))
+                .and(path("/v1/systemone"))
+                .respond_with(ResponseTemplate::new(503))
+                .expect(1)
+                .mount(&server)
+                .await;
+            prefetch();
+            assert_eq!(
+                ids(
+                    &db,
+                    "SELECT article_id FROM decision_results WHERE state='pending'"
+                )
+                .await,
+                [1]
+            );
+            server.reset().await;
+        }
+        let result = run();
+        assert_eq!(result["summary"]["screening_deferred"], 1, "{result}");
+        assert!(result["summary"].get("task_gen_screened_out").is_none());
+        assert_eq!(
+            ids(&db, "SELECT id FROM articles WHERE state='persisted'").await,
+            [1]
+        );
+        assert!(
+            ids(&db, "SELECT article_id FROM screening_outcomes")
+                .await
+                .is_empty()
+        );
+        assert!(
+            ids(&db, "SELECT article_id FROM article_ai_results")
+                .await
+                .is_empty()
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+    Mock::given(method("POST"))
+        .and(path("/v1/systemone"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model":"jev-1.14.0", "usage":{"input_tokens":17}, "answers":{
+                "q_keep":{"type":"noul","noul":0.95},
+                "q_importance":{"type":"score","score":2,"confidence":1,
+                    "probabilities":{"0":0,"1":0,"2":1,"3":0,"4":0}}
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    mount_llm(&server, 1).await;
+    prefetch();
+    for n in [1, 0] {
+        let result = run();
+        assert_eq!(result["summary"]["process_succeeded"], n, "{result}");
+        assert!(result["summary"].get("screening_deferred").is_none());
+    }
+    assert_eq!(ids(&db, "SELECT article_id FROM screening_outcomes WHERE mode='enforce' AND reason='valuable' AND verdict='pass'").await,[1]);
+    assert_eq!(
+        ids(
+            &db,
+            "SELECT id FROM articles WHERE state='ready_for_publish'"
+        )
+        .await,
+        [1]
+    );
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn observe_without_jev_delivers_after_expiry_but_waits_for_a_live_owner() {
     check_observe_expiry(None).await;
 }
@@ -207,19 +309,23 @@ async fn pg_observe_without_jev_delivers_after_expiry_but_waits_for_a_live_owner
     check_observe_expiry(Some(url)).await;
 }
 
-async fn check_observe_expiry(url: Option<String>) {
-    use super::{Mock, MockServer, ResponseTemplate, method, path};
-    let (mut site, db) = fixture(url).await;
-    let server = MockServer::start().await;
-    site.provider_url = server.uri();
+async fn mount_llm(server: &super::MockServer, calls: u64) {
+    use super::{Mock, ResponseTemplate, method, path};
     let answer = json!({"keep_decision":true,"summary":"Summary","importance_score":88,"tags":[]});
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "choices":[{"message":{"content":answer.to_string()}}]
         })))
-        .mount(&server)
+        .expect(calls)
+        .mount(server)
         .await;
+}
+async fn check_observe_expiry(url: Option<String>) {
+    let (mut site, db) = fixture(url).await;
+    let server = super::MockServer::start().await;
+    site.provider_url = server.uri();
+    mount_llm(&server, 2).await;
     configure(&site, "observe", "gate", "");
     set_missing_jev(&site);
     seed(&db).await;

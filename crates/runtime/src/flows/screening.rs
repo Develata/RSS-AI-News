@@ -128,7 +128,7 @@ impl Pass<'_> {
         Ok(self.stopped)
     }
 
-    /// None defers an in-flight decision, including a lost directed claim.
+    /// None leaves the article eligible for a later pass, without a first verdict.
     async fn assess(&mut self, id: i64, mut ev: Evidence) -> Result<Option<Verdict>, StorageError> {
         let plan = self.plan;
         let key = &plan.category.identity;
@@ -258,6 +258,20 @@ impl Pass<'_> {
             );
             why
         };
+        // An explicit online zero delegates evidence collection to decision-run.
+        // It may have run before intake, or returned a retryable row to pending.
+        // Don't turn that ordering into a permanent rejection. An exhausted
+        // positive allowance, offline backfill and terminal evidence retain
+        // their existing policy. Observe and dispatch can already proceed.
+        if !self.offline
+            && config.jev_max_requests == Some(0)
+            && enforce
+            && !pass
+            && evidence_reason == "budget"
+            && matches!(ev.state.as_deref(), None | Some("pending"))
+        {
+            return Ok(None);
+        }
         Ok(Some(Verdict {
             answers_sha256: ev
                 .answers_json
