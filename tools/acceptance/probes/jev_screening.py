@@ -190,7 +190,7 @@ levels = ["A", "B", "C", "D", "E"]
                 check(not server.jev, server.jev)
             elif shadow:
                 check(sorted(server.jev) == list(BATCH), server.jev)
-            elif status in (429, 503):
+            elif status in (401, 429, 503):
                 check(len(server.jev) == 1 and 5 not in server.jev, server.jev)
             else:
                 check(sorted(server.jev) == [1, 2, 3, 4], (name, server.jev))
@@ -223,6 +223,7 @@ def compare(binary):
                 ("dispatch", [3, 4, 5], dict(mode="enforce", dispatch=True)),
                 ("approval_drift", list(BATCH), dict(mode="enforce", approval=True)),
                 ("combined", list(BATCH), dict(mode="enforce", approval=True, top_k=True, dispatch=True)),
+                ("unauthorized", [5], dict(mode="enforce", status=401)),
                 ("rate_limited", [5], dict(mode="enforce", status=429)),
                 ("unavailable", [5], dict(mode="enforce", status=503)),
                 ("unavailable_dispatch", list(BATCH), dict(mode="enforce", status=503, dispatch=True)),

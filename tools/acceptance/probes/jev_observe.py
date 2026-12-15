@@ -10,7 +10,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[3]
-from ai_backfill import A1, check, configure, seed
+from ai_backfill import A1, binary_digest, check, configure, seed
 
 
 def populate(db):
@@ -72,7 +72,7 @@ def run(cwd, binary):
                     partial_history_n=32, model_unknown_n=0, below_quota_n=0)
     for k, v in expected.items():
         check(top[k] == v, (k, v, top))
-    return dict(sql_sha256=sha256(sql).hexdigest(),
+    return dict(binary_sha256=binary_digest(binary), sql_sha256=sha256(sql).hexdigest(),
                 scope="Synthetic SQLite fixture migrated by the release binary. No production data.",
                 mode="ro", input_records=36, assertions="passed", rows=rows)
 

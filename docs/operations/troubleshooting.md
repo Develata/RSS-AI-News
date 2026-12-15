@@ -84,7 +84,7 @@ LIMIT 100
 rss-ai-news -C CATEGORY -o json migrate retire-legacy --task-id ID --prompt-version VERSION --confirm
 ```
 
-保存 JSON 回执。只允许无租约、已暂停、无固定输入、无实验定义及尝试账本的非内置 legacy 任务。条件变化或重复执行退出 1。成功后原行变为 `permanent_failed`，保留原错误、尝试次数和阻断原因，原因加前缀 `operator_retired_legacy:`，记录完成时间。文章状态不变，可能仍为 `ai_pending`。命令不会把它标为已发布，也不会发出请求。此操作没有撤销命令。需要重新处理时，先复核筛稿与窗口，另建带新标签的回填。已投递的内容不能靠还原数据库撤回。
+保存 JSON 回执。只允许无租约、已暂停、无固定输入、无实验定义及尝试账本的非内置 legacy 任务。条件变化或重复执行退出 1。成功后原行变为 `permanent_failed`，保留原错误、尝试次数和阻断原因，原因加前缀 `operator_retired_legacy:`，记录完成时间。文章状态不变，可能仍为 `ai_pending`。命令不会把它标为已发布，也不会发出请求。此操作没有撤销命令。这篇文章已有历史 AI 任务，另建带新标签的回填时不会重新触发首次筛稿。需要重新处理时，先人工复核筛稿与窗口。已投递的内容不能靠还原数据库撤回。
 
 ### 4. publish 远端 422 lost-update
 
