@@ -130,18 +130,59 @@ async fn verify_attempt_guard(db: &StoragePool) {
         model_id: "chosen",
         request_sha256: "request",
         min_importance_score: 80,
-        now: time::macros::datetime!(2026-10-01 01:00 UTC),
+        clock: &|| time::macros::datetime!(2026-10-01 01:00 UTC),
     };
-    assert!(!repo.begin_attempt(&task, "worker", &attempt).await.unwrap());
-    attempt.now -= time::Duration::seconds(1);
-    assert!(!repo.begin_attempt(&task, "other", &attempt).await.unwrap());
+    assert!(
+        repo.begin_attempt(&task, "worker", &attempt)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    attempt.clock = &|| time::macros::datetime!(2026-10-01 00:59:59 UTC);
+    assert!(
+        repo.begin_attempt(&task, "other", &attempt)
+            .await
+            .unwrap()
+            .is_none()
+    );
     attempt.request_sha256 = "wrong";
     assert!(matches!(
         repo.begin_attempt(&task, "worker", &attempt).await,
         Err(StorageError::Conflict { .. })
     ));
     attempt.request_sha256 = "request";
-    assert!(repo.begin_attempt(&task, "worker", &attempt).await.unwrap());
+    // Advance the injected clock while admission is in progress. Even though
+    // the initial WHERE predicate passed, the uncommitted hop must disappear.
+    let sampled = std::sync::atomic::AtomicBool::new(false);
+    let during_wait = || {
+        if sampled.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            time::macros::datetime!(2026-10-01 01:00 UTC)
+        } else {
+            time::macros::datetime!(2026-10-01 00:59:59 UTC)
+        }
+    };
+    attempt.clock = &during_wait;
+    assert!(
+        repo.begin_attempt(&task, "worker", &attempt)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        count(
+            db,
+            "SELECT COUNT(*) FROM ai_backfill_attempts WHERE attempt_count=2"
+        )
+        .await,
+        0
+    );
+    attempt.clock = &|| time::macros::datetime!(2026-10-01 00:59:59 UTC);
+    assert!(
+        repo.begin_attempt(&task, "worker", &attempt)
+            .await
+            .unwrap()
+            .is_some()
+    );
     repo.finish_attempt(&task, 0, "http_status").await.unwrap();
     attempt.model_index = 1;
     attempt.model_id = "fallback";
@@ -168,7 +209,12 @@ async fn verify_attempt_guard(db: &StoragePool) {
         "UPDATE ai_backfill_definitions SET definition_json='{}' WHERE prompt_version=202",
     )
     .await;
-    assert!(repo.begin_attempt(&task, "worker", &attempt).await.unwrap());
+    assert!(
+        repo.begin_attempt(&task, "worker", &attempt)
+            .await
+            .unwrap()
+            .is_some()
+    );
     repo.finish_attempt(&task, 1, "succeeded").await.unwrap();
 }
 

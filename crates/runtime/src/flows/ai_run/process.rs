@@ -93,7 +93,7 @@ pub(super) async fn process_one(
                 request_sha256: &journal.requests[attempt_index],
                 proof: &journal.proof,
                 category_key: &task.category_key,
-                now: (ctx.clock)(),
+                clock: ctx.clock.as_ref(),
                 min_importance_score: i32::from(opts.min_importance_score.get()),
             };
             match ctx
@@ -101,8 +101,24 @@ pub(super) async fn process_one(
                 .begin_attempt(&claimed, &owner, &attempt)
                 .await
             {
-                Ok(true) => {}
-                Ok(false) => {
+                Ok(Some(deadline)) if (ctx.clock)() < deadline => {}
+                Ok(admission) => {
+                    // Commit itself can outlive the lease. This hop has not
+                    // entered the client, so a committed receipt is not ambiguous.
+                    if admission.is_some()
+                        && let Err(error) = ctx
+                            .ai_result_repo
+                            .finish_attempt(&claimed, attempt_index as i64, "not_sent")
+                            .await
+                    {
+                        return release_not_applied(
+                            &emitter,
+                            &claimed,
+                            "finish_attempt",
+                            NotApplied::Storage(&error),
+                        )
+                        .await;
+                    }
                     return release_not_applied(
                         &emitter,
                         &claimed,

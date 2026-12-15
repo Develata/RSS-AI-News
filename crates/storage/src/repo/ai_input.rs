@@ -49,7 +49,9 @@ pub struct HeldInput {
 pub struct Attempt<'a> {
     pub proof: &'a StoredInput,
     pub category_key: &'a str,
-    pub now: time::OffsetDateTime,
+    /// Read again after waiting for storage. A pre-lock timestamp alone
+    /// cannot establish permission to send.
+    pub clock: &'a (dyn Fn() -> time::OffsetDateTime + Sync),
     pub model_index: i64,
     pub model_id: &'a str,
     pub request_sha256: &'a str,
@@ -86,7 +88,7 @@ pub trait AiInputRepository {
         task: &ClaimedAiResult,
         owner: &str,
         attempt: &Attempt<'_>,
-    ) -> Result<bool, StorageError>;
+    ) -> Result<Option<time::OffsetDateTime>, StorageError>;
     async fn finish_attempt(
         &self,
         task: &ClaimedAiResult,
@@ -207,12 +209,14 @@ impl AiInputRepository for ArticleAiResultRepo {
         task: &ClaimedAiResult,
         owner: &str,
         attempt: &Attempt<'_>,
-    ) -> Result<bool, StorageError> {
+    ) -> Result<Option<time::OffsetDateTime>, StorageError> {
         // The admission point is the durable "unknown" receipt. Compare the
         // exact bytes verified before rendering, including on fallback. No
         // transaction or database lock spans the HTTP exchange.
+        let started = (attempt.clock)();
         macro_rules! admit {
             ($pool:expr, $expiry:literal, $now:expr, $lock:literal) => {{
+                let mut tx = $pool.begin().await?;
                 let proof = attempt.proof;
                 let inserted = sqlx::query(concat!(
                     "INSERT INTO ai_backfill_attempts
@@ -242,36 +246,41 @@ impl AiInputRepository for ArticleAiResultRepo {
                 .bind(&task.model_id).bind(proof.input_json.as_deref()).bind(proof.input_sha256.as_deref())
                 .bind(proof.definition_json.as_deref()).bind(proof.definition_sha256.as_deref())
                 .bind(&proof.payload_sha256).bind(attempt.category_key)
-                .execute($pool).await?.rows_affected();
-                if inserted == 1 {
-                    return Ok(true);
-                }
-                // Diagnosis only. A failed guard never authorizes a send.
+                .execute(&mut *tx).await?.rows_affected();
+                // On insert the PG row locks / SQLite writer lock remain held.
+                // Re-read the deadline after all waits. No attempt is exposed
+                // to a replacement worker when we already know we cannot send.
                 let deadline = sqlx::query_scalar::<_,time::OffsetDateTime>(
                     "SELECT lease_expires_at FROM article_ai_results
                      WHERE id=$1 AND state='running' AND lease_owner=$2 AND attempt_count=$3
                        AND lease_expires_at IS NOT NULL"
-                ).bind(task.id).bind(owner).bind(task.attempt_count).fetch_optional($pool).await?;
-                if deadline.is_some_and(|end| end > attempt.now) {
+                ).bind(task.id).bind(owner).bind(task.attempt_count).fetch_optional(&mut *tx).await?;
+                let now = (attempt.clock)();
+                if deadline.is_none_or(|end| end <= now || end <= started) {
+                    tx.rollback().await?;
+                    return Ok(None);
+                }
+                if inserted != 1 {
                     return Err(StorageError::Conflict {
                         table: "article_ai_results".into(),
                         key: format!("{} 的回填输入或请求身份已变更", task.id),
                     });
                 }
-                Ok(false)
+                tx.commit().await?;
+                Ok(deadline)
             }};
         }
         match &self.pool {
             StoragePool::Sqlite(pool) => admit!(
                 pool,
                 "julianday(r.lease_expires_at)>julianday($8)",
-                super::sqlite_instant_cutoff(attempt.now),
+                super::sqlite_instant_cutoff(started),
                 ""
             ),
             StoragePool::Postgres(pool) => admit!(
                 pool,
                 "r.lease_expires_at>$8",
-                attempt.now,
+                started,
                 " FOR SHARE OF r,v,d,a,fe,fs"
             ),
         }

@@ -372,3 +372,55 @@ async fn only_the_builtin_legacy_prompt_runs_alongside_hash_only_experiments() {
 
 #[path = "common/screening.rs"]
 mod screening;
+
+#[tokio::test]
+async fn expiry_while_waiting_for_the_sqlite_writer_cancels_registration() {
+    use rss_ai_news_storage::{
+        ArticleAiResultRepo, ClaimedAiResult,
+        repo::ai_input::{AiInputRepository, Attempt},
+    };
+    let (_dir, pool) = common::make_test_pool().await;
+    enqueue(&pool).await;
+    sqlx::query("UPDATE article_ai_results SET state='running',lease_owner='owner',lease_expires_at='2026-10-01T01:00:00Z',attempt_count=1")
+      .execute(&pool).await.unwrap();
+    let task=sqlx::query_as::<_,ClaimedAiResult>("SELECT id,article_id,prompt_version,output_schema_version,model_id,input_origin,attempt_count FROM article_ai_results")
+        .fetch_one(&pool).await.unwrap();
+    let repo = ArticleAiResultRepo::new(pool.clone());
+    let proof = repo.stored_input(task.id).await.unwrap();
+    let input: serde_json::Value =
+        serde_json::from_str(proof.input_json.as_ref().unwrap()).unwrap();
+    let lock = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let expired = std::sync::atomic::AtomicBool::new(false);
+    let clock = || {
+        if expired.load(std::sync::atomic::Ordering::SeqCst) {
+            time::macros::datetime!(2026-10-01 01:00 UTC)
+        } else {
+            time::macros::datetime!(2026-10-01 00:59 UTC)
+        }
+    };
+    let attempt = Attempt {
+        proof: &proof,
+        category_key: "ai",
+        clock: &clock,
+        model_index: 1,
+        model_id: "spare",
+        request_sha256: input["requests"][1].as_str().unwrap(),
+        min_importance_score: 80,
+    };
+    let (admitted, ()) = tokio::join!(biased;
+        repo.begin_attempt(&task,"owner",&attempt),
+        async {
+            tokio::task::yield_now().await;
+            expired.store(true,std::sync::atomic::Ordering::SeqCst);
+            lock.commit().await.unwrap();
+        }
+    );
+    assert!(admitted.unwrap().is_none());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM ai_backfill_attempts")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+}
