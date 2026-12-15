@@ -17,12 +17,18 @@ pub struct Evidence {
     pub source_key: String,
     pub id: Option<i64>,
     pub state: Option<String>,
+    pub lease_expires_at: Option<OffsetDateTime>,
     pub answers_json: Option<String>,
     pub reported_model: Option<String>,
     pub requested_model: Option<String>,
     pub provider: Option<String>,
     pub category_key: Option<String>,
     pub last_error_kind: Option<String>,
+}
+impl Evidence {
+    pub fn running(&self) -> bool {
+        self.state.as_deref() == Some("running")
+    }
 }
 pub struct Verdict {
     pub evidence: Evidence,
@@ -44,7 +50,7 @@ pub struct Verdict {
 pub struct ScreeningRepo(pub StoragePool);
 const EVIDENCE: &str = r#"
 SELECT fs.source_key,CAST(a.updated_at AS TEXT) AS article_updated_at,a.content_hash,
-    d.id,d.state,d.state_sha256,d.answers_json,d.reported_model,d.requested_model,
+    d.id,d.state,d.lease_expires_at,d.state_sha256,d.answers_json,d.reported_model,d.requested_model,
     d.provider,d.category_key,d.last_error_kind
 FROM articles a
 JOIN feed_entries fe ON fe.id=a.origin_feed_entry_id
@@ -159,12 +165,17 @@ impl ScreeningRepo {
         let id = item.article_id;
         let ev = &v.evidence;
         macro_rules! write {
-            ($tx:expr, $lock:literal, $since:literal, $mark:ident) => {{
+            ($tx:expr, $lock:literal, $decision_lock:literal, $since:literal, $mark:ident) => {{
                 let mut tx = $tx;
                 let state = sqlx::query_scalar::<_, String>($lock)
                     .bind(id)
                     .fetch_optional(&mut *tx)
                     .await?;
+                // A shadow worker may claim a pending row without advancing
+                // the article. Serialize that claim with our final evidence read.
+                if v.action != "llm" && let Some(decision_id) = ev.id {
+                    sqlx::query($decision_lock).bind(decision_id).execute(&mut *tx).await?;
+                }
                 let fresh = sqlx::query_as::<_, Evidence>(EVIDENCE)
                     .bind(id)
                     .bind(&key.category_key)
@@ -182,7 +193,7 @@ impl ScreeningRepo {
                     });
                 }
                 let fresh = fresh.unwrap();
-                if fresh.source_key != ev.source_key || (v.action != "llm" && &fresh != ev) {
+                if fresh.source_key != ev.source_key || (v.action != "llm" && (fresh.running() || &fresh != ev)) {
                     return Err(StorageError::Conflict {
                         table: "decision_results".into(),
                         key: id.to_string(),
@@ -284,6 +295,7 @@ impl ScreeningRepo {
             StoragePool::Sqlite(p) => write!(
                 p.begin_with("BEGIN IMMEDIATE").await?,
                 "SELECT state FROM articles WHERE id=$1",
+                "SELECT id FROM decision_results WHERE id=$1",
                 "julianday(created_at)>julianday($3)",
                 sqlite_upsert_share_side
             ),
@@ -303,6 +315,7 @@ impl ScreeningRepo {
                     tx
                 },
                 "SELECT state FROM articles WHERE id=$1 FOR UPDATE",
+                "SELECT id FROM decision_results WHERE id=$1 FOR UPDATE",
                 "created_at>$3",
                 pg_upsert_share_side
             ),

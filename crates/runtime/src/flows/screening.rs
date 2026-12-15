@@ -8,7 +8,7 @@ use rss_ai_news_storage::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -49,7 +49,11 @@ impl ScreeningPlan {
     }
 }
 impl Pass<'_> {
-    async fn fetch(&mut self, id: i64) -> Result<Option<&'static str>, StorageError> {
+    async fn fetch(
+        &mut self,
+        id: i64,
+        recover: bool,
+    ) -> Result<Option<&'static str>, StorageError> {
         if let Some(reason) = self.stopped {
             return Ok(Some(reason));
         }
@@ -67,6 +71,17 @@ impl Pass<'_> {
             .min(now + Duration::from_secs(deps.settings.lease_seconds.into()));
         let repo = &self.plan.repo;
         let result = tokio::time::timeout_at(deadline.into(), async {
+            if recover {
+                // Same identity, cutoff and retry accounting as decision-run.
+                // Only online screening may reclaim an abandoned shadow request.
+                let now = OffsetDateTime::now_utc();
+                deps.decision_repo
+                    .reclaim_expired(&plan.identity, now)
+                    .await?;
+                deps.decision_repo
+                    .terminalize_exhausted(&plan.identity, deps.settings.max_attempts, now)
+                    .await?;
+            }
             deps.decision_repo
                 .upsert_policy(
                     &plan.identity.policy_version,
@@ -103,7 +118,8 @@ impl Pass<'_> {
         Ok(self.stopped)
     }
 
-    async fn assess(&mut self, id: i64, mut ev: Evidence) -> Result<Verdict, StorageError> {
+    /// None defers an in-flight decision, including a lost directed claim.
+    async fn assess(&mut self, id: i64, mut ev: Evidence) -> Result<Option<Verdict>, StorageError> {
         let plan = self.plan;
         let key = &plan.category.identity;
         let config = &plan.policy;
@@ -119,8 +135,12 @@ impl Pass<'_> {
             ev.answers_json = None;
             ev.reported_model = None;
         } else {
-            if ev.state.as_deref().is_none_or(|s| s == "pending") {
-                if let Some(cause) = self.fetch(id).await? {
+            let expired = ev.running()
+                && ev
+                    .lease_expires_at
+                    .is_some_and(|end| end < OffsetDateTime::now_utc());
+            if expired || ev.state.as_deref().is_none_or(|s| s == "pending") {
+                if let Some(cause) = self.fetch(id, expired).await? {
                     reason = cause;
                 }
                 if let Some(new) = plan.repo.evidence(id, key).await? {
@@ -133,6 +153,9 @@ impl Pass<'_> {
                     }
                     ev = new;
                 }
+            }
+            if ev.running() {
+                return Ok(None);
             }
             if ev.id.is_some()
                 && (ev.provider.as_deref() != Some("jev")
@@ -203,7 +226,7 @@ impl Pass<'_> {
                 "screening approval mismatch; observing"
             );
         }
-        Ok(Verdict {
+        Ok(Some(Verdict {
             answers_sha256: ev
                 .answers_json
                 .as_ref()
@@ -228,17 +251,18 @@ impl Pass<'_> {
             importance: scores.map(|s| s.importance),
             quota: route.and_then(|r| r.k.map(|k| (k, r.period_hours.unwrap_or(24)))),
             fingerprint: self.fingerprint.clone(),
-        })
+        }))
     }
 
     /// Only reorder a fully consumed prefix. The caller keeps its original
     /// keyset cursor, so neither the fresh nor the backlog side can lose rows.
     pub async fn prepare<T>(
         &mut self,
-        rows: &mut [T],
+        rows: &mut Vec<T>,
         id: impl Fn(&T) -> i64,
     ) -> Result<HashMap<i64, Verdict>, StorageError> {
         let mut verdicts = HashMap::new();
+        let mut deferred = HashSet::new();
         for row in rows.iter() {
             let article = id(row);
             if let Some(ev) = self
@@ -247,9 +271,19 @@ impl Pass<'_> {
                 .evidence(article, &self.plan.category.identity)
                 .await?
             {
-                verdicts.insert(article, self.assess(article, ev).await?);
+                match self.assess(article, ev).await? {
+                    Some(v) => {
+                        verdicts.insert(article, v);
+                    }
+                    None => {
+                        deferred.insert(article);
+                    }
+                }
             }
         }
+        // Both online and offline callers otherwise insert an ordinary task
+        // when there is no verdict. Their keyset cursors already cover this page.
+        rows.retain(|row| !deferred.contains(&id(row)));
         let rank = |row: &T| {
             verdicts
                 .get(&id(row))

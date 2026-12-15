@@ -271,6 +271,8 @@ period_hours = 24
 
 只有当前问题集、来源、执行身份及模型回答都匹配时才采用分数。按 `decision-run` 的相同字符上限重建标题和正文并核对 `state_sha256`。缺摘要记 `missing_input`，输入变化记 `input_mismatch`，两者均按不确定策略处理。判断来源及文章版本在写事务中复核，冲突时中止该次写入。配置了批准绑定而策略或模型漂移时，降为观察模式。
 
+需要 Jev 的路由遇到同一判断仍在 `running` 时暂缓该稿，继续扫描其它候选。不记录首判、不消耗配额、不建任务，文章保留在 `persisted`。下一轮使用已经完成的证据。租约过期且在线补判仍有预算时，沿用 `decision-run` 按身份回收和终结耗尽的尝试，再竞争定向领取。离线回填不接管判断。写入前复核在途状态，未配置筛稿的来源仍直通。
+
 `screening_outcomes` 按文章存储证据。观察模式可用 `ai_result_id` 关联实际生成结果。统计时按 `category_key, route_name, rule_fingerprint, mode, reason` 分组，并分别计算 `score` 与 `importance_expected` 的排名。账本只记录首次判定。关停及显式放行见[历史回填](./10-replay-and-backfill.md#筛稿后的回填)。
 
 用[只读查询](../../tools/acceptance/probes/jev-observe.sql)按 UTC 完整日检查观察结果。分别统计未评分、拟跳过中未知、被 LLM 保留、实际交付、预算耗尽、服务故障、失效证据和批准漂移。查询只纳入关联到普通 AI 任务的门限与限额路由。交付以文章与分类关联历史成功报告并去重。报告窗口边界需人工复核。按 [ADR 0013](../adr/0013-jev-first-llm-gate.md) 分组评估真实召回，再决定是否显式启用。合成样本的 token 来自夹具，不能估算供应商账单。

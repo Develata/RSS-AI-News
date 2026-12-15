@@ -135,7 +135,31 @@ async fn check_gate(url: Option<String>) {
         .await,
         [1, 2, 3]
     );
+    // Offline backfill cannot claim either a live or abandoned shadow job.
+    for id in [4, 5] {
+        article(&db, id, None).await;
+    }
+    sqlx::query("INSERT INTO decision_results(article_id,category_key,policy_version,execution_key,provider,requested_model,state,attempt_count,lease_owner,lease_expires_at)
+      VALUES (4,'ai',$1,'jev:jev-latest','jev','jev-latest','running',1,'shadow','2099-01-01T00:00:00Z'),
+             (5,'ai',$1,'jev:jev-latest','jev','jev-latest','running',1,'abandoned','2000-01-01T00:00:00Z')")
+        .bind(POLICY).execute(&db).await.unwrap();
     assert_eq!(backfill(&site, "ordinary", false)["ai_tasks_inserted"], 0);
+    assert_eq!(
+        ids(
+            &db,
+            "SELECT id FROM articles WHERE state='persisted' ORDER BY id"
+        )
+        .await,
+        [4, 5]
+    );
+    assert_eq!(
+        ids(
+            &db,
+            "SELECT article_id FROM screening_outcomes ORDER BY article_id"
+        )
+        .await,
+        [1, 2, 3]
+    );
     assert!(
         ids(&db, "SELECT id FROM article_ai_results")
             .await

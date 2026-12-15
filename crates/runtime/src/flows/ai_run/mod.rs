@@ -241,8 +241,10 @@ impl AiRunFlow {
             let page_len = candidates.len();
             let failed_before = summary.insert_failed;
             let mut verdicts = std::collections::HashMap::new();
+            let mut consumed = page_len;
             if let Some(screening) = pass.screening.as_mut() {
                 candidates.truncate((quota - outcome.handled) as usize);
+                consumed = candidates.len();
                 if let Some(last) = candidates.last() {
                     match side {
                         TaskGenSide::Backlog => pass.backlog_cursor = last.article_id,
@@ -259,7 +261,6 @@ impl AiRunFlow {
                     }
                 }
             }
-            let consumed = candidates.len();
             for candidate in candidates {
                 if pass.screening.is_none() {
                     match side {

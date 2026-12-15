@@ -212,3 +212,68 @@ async fn directed_jev_shares_the_decision_lease_and_preserves_unrouted_news() {
         assert_eq!(client.calls.load(Ordering::SeqCst), 1);
     }
 }
+
+#[tokio::test]
+async fn running_jev_defers_without_spending_the_batch_and_reclaims_expired_work() {
+    for attempts in [1, 3] {
+        let (_path, pool) = common::make_test_pool().await;
+        let article = common::seed_persisted_article(&pool, "one", "one", "body").await;
+        let client = Arc::new(Jev {
+            calls: AtomicU32::new(0),
+            limited: false,
+        });
+        let p = plan(&pool, client.clone(), 1);
+        let key = &p.category.identity;
+        p.client
+            .as_ref()
+            .unwrap()
+            .decision_repo
+            .upsert_policy(
+                &key.policy_version,
+                &p.category.canonical_policy_json,
+                time::OffsetDateTime::now_utc(),
+            )
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO decision_results(article_id,category_key,policy_version,execution_key,provider,requested_model,state,attempt_count,lease_owner,lease_expires_at)
+          VALUES (?, 'ai', ?, ?, 'jev','jev-latest','running',?,'shadow','2099-01-01T00:00:00Z')")
+          .bind(article).bind(&key.policy_version).bind(&key.execution_key).bind(attempts)
+          .execute(&pool).await.unwrap();
+        let f = flow(&pool, Arc::new(Recorder::default())).with_screening(Some(p));
+        let mut opts = live();
+        opts.task_gen_batch_size = 1;
+        let s = f.task_gen(&opts).await;
+        assert_eq!((s.screened_out, s.inserted, s.insert_failed), (0, 0, 0));
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT state FROM articles")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            "persisted"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM screening_outcomes")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
+        common::seed_persisted_article(&pool, "news", "news", "body").await;
+        assert_eq!(f.task_gen(&opts).await.inserted, 1);
+        assert_eq!(client.calls.load(Ordering::SeqCst), 0);
+        sqlx::query("UPDATE decision_results SET lease_expires_at='2000-01-01T00:00:00Z'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(f.task_gen(&opts).await.screened_out, 1);
+        let row:(String,i64,String)=sqlx::query_as("SELECT d.state,d.attempt_count,s.reason FROM decision_results d JOIN screening_outcomes s ON d.id=s.decision_result_id WHERE d.lease_owner IS NULL")
+          .fetch_one(&pool).await.unwrap();
+        if attempts == 1 {
+            assert_eq!(row, ("succeeded".into(), 2, "rejectable".into()));
+            assert_eq!(client.calls.load(Ordering::SeqCst), 1);
+        } else {
+            assert_eq!(row, ("failed".into(), 3, "failed".into()));
+            assert_eq!(client.calls.load(Ordering::SeqCst), 0);
+        }
+    }
+}
