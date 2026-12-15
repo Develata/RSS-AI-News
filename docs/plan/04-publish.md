@@ -36,6 +36,13 @@ ready_for_publish (articles)
 保留历史时区偏移与纳秒精度。PostgreSQL 按 `TIMESTAMPTZ` 的微秒精度比较。
 同一次发布的 settle 用同一来源时刻投影判断未决记录中是否有窗内文章。
 
+AI 开启并使用[正式筛稿](./18-typed-decision.md#9-正式筛稿)时，`run`、`publish-all`、`publish` 在领取 `pending` 报告前检查相同分类、相同来源时间窗的 gate 和 top_k 来源。以下任一情况会返回 `freeze ScreeningPending`（退出 1），保留原记录，不领租约、不消耗发布尝试、不写条目或报告。
+
+- 文章仍是 `persisted` 且无 AI 行，已有对应问题版本和执行身份的判断。包括判断刚完成、正式筛稿尚未提交的间隙。对于在线零补判预算且会实际执行 `block` 的路由，无判断行也等待。
+- 文章处于 `ai_pending`，首次筛稿关联的在线 AI 任务仍是 `pending` 或 `running`。
+
+直送来源、单独启用影子任务、历史回填任务和窗外稿不触发此等待。已冻结或已交付的记录不重选。分类独立，其他分类可继续发布。处理预取和 AI 队列后重试相同报告日，跨日可用 `run --publish-date` 或 `publish --date`。重试时窗口随当前时间移动，分数、最大篇数和归属条件仍生效。检查后才进入系统的新稿没有本次收录保证。
+
 AI 路径每篇取最高分的合格结果，同分取最小结果 id；文章按重要性降序、创建时间降序、文章 id 升序。AI-off 路径按文章创建时间降序、文章 id 升序。
 两者均以 `max_items_per_report` 为上限。SQLite 按胜出结果 id 读取其摘要与标签，PostgreSQL 用 LATERAL 直接返回胜出行。资格、评分和同分规则由两种方言共用。[AI 胜出规则](../../crates/storage/src/repo/select_publish_ai_winner.sql) · [分类、窗口与归属](../../crates/storage/src/repo/select_publish_ai_window.sql) · [AI-off 选稿](../../crates/storage/src/repo/select_publish_direct.sql)
 

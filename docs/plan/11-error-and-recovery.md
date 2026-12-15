@@ -144,7 +144,8 @@ CLI 退出码由 [`crates/cli/src/exit_code.rs`](../../crates/cli/src/exit_code.
 
 - `publish` / `publish-all`：每个阶段带 `verdict`。`ok`；`skipped`（`SnapshotEmpty`、`NothingToClaim`、
   `Conflicted`——无可发布内容，或记录被其他 worker 持有 / 已推进，下次调度接手）→ exit 0；
-  `failed`（`Failed`、`ArticleConflict`、`MissingTarget`）→ exit 1。已知缺口：record 绑定 claim 时
+  `failed`（`Failed`、`ArticleConflict`、`MissingTarget`、`ScreeningPending`）→ exit 1。
+  [ScreeningPending](./04-publish.md#21-候选选取) 保留未冻结的记录，处理筛稿与 AI 队列后重试原报告日。已知缺口：record 绑定 claim 时
   `NothingToClaim` 也可能表示重试预算耗尽，由 sweep 转 `failed` 后下一次运行以 `PublishConflict` 报出；
   或表示记录仍在限流等待期（`next_attempt_at` 未到），等待期过后的运行照常续跑。
 - `publish-all`：分类级 init 失败或已终态 `failed` 记录（`conflict` 阶段）只记入该分类 summary（exit 1），

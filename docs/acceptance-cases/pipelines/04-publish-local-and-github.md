@@ -9,6 +9,10 @@
 
 ## 验收标准
 
+### 筛稿与新日报
+
+[J-75 和 J-76](../../operations/user-journeys.md) 的 `daily_freeze_waits_for_overlapping_prefetch` 及 PG 对应用例在真实 Jev 环回请求和后续 LLM 请求处分别等待。检查同分类已就绪的另一篇未提前入报，受影响的发布退出 1 并提示 `ScreeningPending`，原记录仍可用且未扣重试，其他分类正常交付。完成后同日重跑，核对记录 ID、文件内容和条目集合。过窗和直送来源不阻塞，已发布记录不重开。
+
 ### 命中条件（success path）
 
 - **init**：基于 `(category_key, report_date)` 幂等键创建/复用 `publish_records.Pending` 行
