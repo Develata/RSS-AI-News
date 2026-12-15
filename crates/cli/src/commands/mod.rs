@@ -112,8 +112,18 @@ pub(crate) async fn dispatch_checked(
             &recent_entries::run(&cli, args).await?,
         ),
         Command::Migrate(args) => match args.action {
-            MigrateAction::Run => writer.emit_summary("migrate", &migrate::run(&cli).await?),
+            MigrateAction::Run {
+                accept_legacy_holds,
+            } => writer.emit_summary("migrate", &migrate::run(&cli, accept_legacy_holds).await?),
             MigrateAction::Check => writer.emit_summary("migrate", &migrate::check(&cli).await?),
+            MigrateAction::RetireLegacy {
+                task_id,
+                prompt_version,
+                confirm,
+            } => writer.emit_summary(
+                "migrate",
+                &migrate::retire_legacy(&cli, task_id, prompt_version, confirm).await?,
+            ),
         },
         Command::DecisionRun(args) => {
             writer.emit_summary("decision-run", &decision_run::run(&cli, args).await?)

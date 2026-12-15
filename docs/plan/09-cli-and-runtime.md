@@ -27,7 +27,8 @@ rss-ai-news [全局 flag] <subcommand> [子命令 flag]
 ├── reindex         重算派生数据（link_hash / content_hash / categories）
 ├── recent-entries  严格只读导出 category 的最近 feed entries + source health
 ├── migrate
-│   ├── run         执行 pending migrations
+│   ├── run         执行 pending migrations，跨越 0014 前检查旧队列
+│   ├── retire-legacy  经分类、任务、版本和明确确认，逐条终结已暂停的旧任务
 │   └── check       校验 migration 状态，不执行
 ├── validate-config 校验配置 schema + effective 真值表
 └── run             一体化执行：ingest + ai-run + publish 顺序跑

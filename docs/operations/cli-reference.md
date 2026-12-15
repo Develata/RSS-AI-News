@@ -270,7 +270,8 @@ migration 0011 从 v0.10.4 遗留数据隔离的记录（"legacy"，没有记录
     again)`
 
 ### `migrate`
-- 子动作：`migrate run` / `migrate check`
+- `migrate check` 核对迁移历史，`migrate run` 应用迁移。跨越 0014 时遇到未证实的旧队列会退出 1，自动迁移执行同一检查。停写、备份并逐条复核后，`migrate run --accept-legacy-holds COUNT` 允许带暂停任务升级，COUNT 是全库核实的正整数条数。
+- `-C CATEGORY migrate retire-legacy --task-id ID --prompt-version VERSION --confirm` 永久终结一条已暂停的旧任务。缺分类或确认退出 2，任务不符退出 1。成功回执含 action、category、task_id 和 prompt_version。保留历史，不调用模型。详见[升级与处置](./troubleshooting.md#ai_input_blocked)。
 
 ### `database-identity`
 - R22（X1，Develata 2026-12-03 的决定）：报告服务会打开的数据库，供 runbook 与运维客户端看到的那一个比较（不同即停）。没有子命令

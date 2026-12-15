@@ -54,6 +54,12 @@ rss-ai-news -o json doctor      # JSON 输出便于 grep / 管道
 
 ### ai_input_blocked
 
+**跨越 0014 前**，停止全部写入和镜像自动替换，核实 `database-identity`，备份并验证可恢复。在原库的只读连接执行[旧队列检查](../../tools/acceptance/probes/legacy-preflight.sql)。它适用于已有业务表且仍低于 0014 的 SQLite 和 PostgreSQL，按分类、版本和状态报告待复核数。保留结果，检查全部分类。旧版可能把回填版本设为 active，因此普通任务也会命中，查询不能证明某行一定来自回填。若有 running，先确认进程和远端请求结果，不要并行启动两个版本。
+
+如存在未核实的 pending 或 running，自动迁移和普通 `migrate run` 都报 `legacy_review_required`，退出 1，保留原 schema。可以停在旧版核查。确需升级且接受这些任务会暂停时，保持停写，用 `migrate run --accept-legacy-holds COUNT` 显式确认全库命中条数之和，再执行 `migrate check`。数量不符会拒绝。计数不能防止等量替换，也不能代替备份和逐条核查。此参数不会授权发请求。不要把它写进调度或启动脚本。
+
+**升级后**，旧任务仍保留 legacy 身份，正常领取时才核实并暂停。先核实其历史尝试，再决定如何处置。已运行过 0014 的库直接从这一步开始。
+
 先看 `ai-run` 的 `summary.process_input_blocked` 和 `errors`。本次被阻断的任务未发送请求，不消耗这次尝试。它仍为 pending，现有已完成任务和未受影响的分类可以继续。以下只读查询适用于已升级到 0014 的两种数据库，避免将模板和文章正文写入排障记录。
 
 ```sql
@@ -63,7 +69,7 @@ FROM article_ai_results r
 JOIN articles a ON a.id = r.article_id
 JOIN feed_entries fe ON fe.id = a.origin_feed_entry_id
 JOIN feed_sources fs ON fs.id = fe.source_id
-WHERE r.input_block_reason IS NOT NULL
+WHERE r.state = 'pending' AND r.input_block_reason IS NOT NULL
 ORDER BY fs.category_key, r.id
 LIMIT 100
 ```
@@ -71,6 +77,14 @@ LIMIT 100
 - 地址不符时恢复原分类服务地址。原备用链所需租约超过预算时减小 `ai-run --batch-size` 或核对 `lease.ai_duration_seconds`。重启后先复核，满足条件的行会重新进入领取范围。
 - 若原始输入丢失或内容损坏，先核对备份。不要用当前内容补写原始摘要，也不要改成普通任务。只有模板指纹的旧实验无法还原原始输入。确认需要新实验时，用新标签和明确的分类、日期窗口重新入队。新实验不会清除旧阻断，后续运行仍可能返回 1。
 - 检查 `ai_backfill_attempts` 时，`unknown` 表示调用结局不确定。发送前登记失败没有该次尝试记录。登记后进程中断、应答丢失或回执写入失败时，记录可能仍为 unknown。核对提供方记录和过期租约后再决定恢复方式。
+
+**永久放弃一条旧任务**需要另行确认。停写并备份后，核对上表的分类、任务 ID、版本和请求历史，确认没有仍在途的结果。只在接受该稿不能靠原任务交付后才执行以下命令。用核实后的值替换占位符。
+
+```sh
+rss-ai-news -C CATEGORY -o json migrate retire-legacy --task-id ID --prompt-version VERSION --confirm
+```
+
+保存 JSON 回执。只允许无租约、已暂停、无固定输入、无实验定义及尝试账本的非内置 legacy 任务。条件变化或重复执行退出 1。成功后原行变为 `permanent_failed`，保留原错误、尝试次数和阻断原因，原因加前缀 `operator_retired_legacy:`，记录完成时间。文章状态不变，可能仍为 `ai_pending`。命令不会把它标为已发布，也不会发出请求。此操作没有撤销命令。需要重新处理时，先复核筛稿与窗口，另建带新标签的回填。已投递的内容不能靠还原数据库撤回。
 
 ### 4. publish 远端 422 lost-update
 

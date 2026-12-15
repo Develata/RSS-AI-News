@@ -281,6 +281,8 @@ major-only alias（如 `0` / `1`）。
 
 ## 发版流程
 
+包含 0014 的升级必须通过 J-53、J-54 的双库迁移和逐条处置回归。现有标签工作流通过 SQLite、PostgreSQL 两个验收任务检查它们，失败会阻止发布镜像。CI 使用隔离库。部署端另需停写、备份并执行[旧任务预检](./troubleshooting.md#ai_input_blocked)。自动迁移遇到风险会停下，调度服务也会受影响。更新镜像前确认处置安排，禁止为无人值守升级预填确认参数。
+
 ```bash
 # 1. 完成 feature/fix、将 workspace package version 对齐候选 tag（同时改 README 的当前版本、
 #    docker/docker-compose.scheduler.yml 的 RSS_AI_NEWS_VERSION 默认值，以及 docker-and-scheduler.md、

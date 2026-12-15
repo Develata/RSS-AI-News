@@ -42,6 +42,16 @@ pub enum CliError {
          (while migrations are pending, only the previous binary can); ids: {job_ids:?}"
     )]
     MigrateBlockedByRunningReindex { job_ids: Vec<i64>, count: usize },
+    #[error(
+        "migration 0014 blocked: {count} unfinished AI task(s) lack proven inputs. Stop writers, back up and review the entire queue before `migrate run --accept-legacy-holds COUNT`. See docs/operations/troubleshooting.md#ai_input_blocked"
+    )]
+    LegacyReviewRequired { count: i64 },
+    #[error("migrate retire-legacy requires -C CATEGORY and --confirm")]
+    LegacyConfirmationRequired,
+    #[error(
+        "no matching held legacy task. Check category, task id, prompt version, lease and input evidence. No task was changed"
+    )]
+    LegacyRetirementRefused,
     /// DR-S3：写命令打开库时有待应用迁移，但存在 `pending`/`running` 的
     /// reindex_jobs。与显式 `migrate run` 同一互斥：schema 不动，命令不执行。
     /// 这些 job 在新二进制上也续跑不了（`reindex --target` 走同一道门），
@@ -165,6 +175,9 @@ impl CliError {
             Self::ReindexCategoryFilterUnsupported => "reindex_category_filter_unsupported",
             Self::BackfillFlagRequiresTarget { .. } => "backfill_flag_requires_target",
             Self::MigrateBlockedByRunningReindex { .. } => "migrate_blocked_by_running_reindex",
+            Self::LegacyReviewRequired { .. } => "legacy_review_required",
+            Self::LegacyConfirmationRequired => "legacy_confirmation_required",
+            Self::LegacyRetirementRefused => "legacy_retirement_refused",
             Self::PendingMigrationsBlockedByRunningReindex { .. } => {
                 "pending_migrations_blocked_by_running_reindex"
             }
@@ -195,6 +208,7 @@ impl CliError {
             | Self::ReindexAbortDryRun
             | Self::ReindexCategoryFilterUnsupported
             | Self::BackfillFlagRequiresTarget { .. }
+            | Self::LegacyConfirmationRequired
             | Self::ReindexAbortInvalidJobId { .. }
             | Self::RecentEntriesCategoryRequired
             | Self::PublishFromRecordConflict { .. }
@@ -204,6 +218,8 @@ impl CliError {
             | Self::Io(_)
             | Self::Storage(_)
             | Self::MigrateBlockedByRunningReindex { .. }
+            | Self::LegacyReviewRequired { .. }
+            | Self::LegacyRetirementRefused
             | Self::PendingMigrationsBlockedByRunningReindex { .. }
             | Self::MigrateCheckPending { .. }
             | Self::MigrateCheckDrift { .. }
@@ -240,7 +256,10 @@ impl CliError {
             Self::ReindexCategoryFilterUnsupported
             | Self::ReindexAbortDryRun
             | Self::BackfillFlagRequiresTarget { .. } => self.to_string(),
-            Self::MigrateBlockedByRunningReindex { .. } => self.to_string(),
+            Self::MigrateBlockedByRunningReindex { .. }
+            | Self::LegacyReviewRequired { .. }
+            | Self::LegacyConfirmationRequired
+            | Self::LegacyRetirementRefused => self.to_string(),
             Self::MigrateCheckPending {
                 pending,
                 applied_count,
@@ -300,6 +319,9 @@ impl CliError {
             | Self::ReindexCategoryFilterUnsupported => "reindex",
             Self::BackfillFlagRequiresTarget { .. } => "backfill",
             Self::MigrateBlockedByRunningReindex { .. }
+            | Self::LegacyReviewRequired { .. }
+            | Self::LegacyConfirmationRequired
+            | Self::LegacyRetirementRefused
             | Self::MigrateCheckPending { .. }
             | Self::MigrateCheckDrift { .. } => "migrate",
             Self::RecentEntriesCategoryRequired

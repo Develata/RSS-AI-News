@@ -3,8 +3,8 @@ use std::io::{self, Write};
 use rss_ai_news_config as config;
 use rss_ai_news_storage::{
     MigrationHistory, ReindexJobRepo, ReindexJobRepository, StorageError, StoragePool,
-    applied_migration_versions, migration_history, pending_migration_versions, run_migrations,
-    table_exists,
+    applied_migration_versions, migration_history, pending_migration_versions, repo::legacy_ai,
+    run_migrations, table_exists,
 };
 use serde::Serialize;
 
@@ -44,7 +44,10 @@ impl CommandSummary for MigrateCommandSummary {
 // W11-P3-A-fix1.H1：`cli migrate` 是 driver=postgres 的唯一放行入口，
 // 必须走 StoragePool::build 真实路由（不再硬走 SQLite）。其它命令在
 // build_run_context 入口对 driver=postgres fail-fast。
-pub async fn run(cli: &Cli) -> Result<MigrateCommandSummary, CliError> {
+pub async fn run(
+    cli: &Cli,
+    accept_legacy_holds: Option<i64>,
+) -> Result<MigrateCommandSummary, CliError> {
     let loaded = config::load_skip_env_checks(&cli.config_dir, None, cli.to_cli_overrides())?;
     let pool = open_pool(&loaded).await?;
     // F15-11 W9-F4：cli-semantics §4.8 line 312 —— `migrate run` 与
@@ -57,8 +60,70 @@ pub async fn run(cli: &Cli) -> Result<MigrateCommandSummary, CliError> {
     // StorageError；该路径仅在"全新 DB 首次 migrate run"时触发，此时
     // 也不可能有 active reindex_job，故捕获并视为 0 active job。
     assert_no_running_reindex(&pool).await?;
+    let applied = applied_migration_versions(&pool).await?;
+    check_legacy_queue(&pool, &applied, accept_legacy_holds).await?;
     run_migrations(&pool).await?;
     summary("run", &pool).await
+}
+
+// This is a deployment check on a quiesced database. A count is not a lock:
+// never run old writers concurrently with schema changes.
+async fn check_legacy_queue(
+    pool: &StoragePool,
+    applied: &[i64],
+    accepted: Option<i64>,
+) -> Result<(), CliError> {
+    if applied.contains(&1) && !applied.contains(&14) {
+        let count = legacy_ai::unproven_count(pool).await?;
+        if count != accepted.unwrap_or(0) {
+            return Err(CliError::LegacyReviewRequired { count });
+        }
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+pub struct Retirement {
+    action: &'static str,
+    category: String,
+    task_id: i64,
+    prompt_version: i64,
+}
+
+impl CommandSummary for Retirement {
+    fn render_pretty(&self, writer: &mut dyn Write) -> io::Result<()> {
+        writeln!(
+            writer,
+            "Retired held legacy task {} in {} (prompt {}). No request sent.",
+            self.task_id, self.category, self.prompt_version
+        )
+    }
+}
+
+pub async fn retire_legacy(
+    cli: &Cli,
+    task_id: i64,
+    prompt_version: i64,
+    confirm: bool,
+) -> Result<Retirement, CliError> {
+    let category = cli
+        .category
+        .as_ref()
+        .filter(|c| confirm && !c.trim().is_empty())
+        .ok_or(CliError::LegacyConfirmationRequired)?;
+    let loaded = config::load_skip_env_checks(&cli.config_dir, None, cli.to_cli_overrides())?;
+    let pool = open_pool(&loaded).await?;
+    check_pool(&pool).await?;
+    assert_no_running_reindex(&pool).await?;
+    if !legacy_ai::retire_held(&pool, category, task_id, prompt_version).await? {
+        return Err(CliError::LegacyRetirementRefused);
+    }
+    Ok(Retirement {
+        action: "retire-legacy",
+        category: category.clone(),
+        task_id,
+        prompt_version,
+    })
 }
 
 pub async fn check(cli: &Cli) -> Result<MigrateCommandSummary, CliError> {
@@ -130,6 +195,7 @@ pub(crate) async fn migrate_for_write(pool: &StoragePool) -> Result<(), CliError
             }
             Err(other) => return Err(other),
         }
+        check_legacy_queue(pool, &applied, None).await?;
     }
     run_migrations(pool).await?;
     Ok(())

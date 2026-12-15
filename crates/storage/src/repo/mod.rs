@@ -17,6 +17,7 @@ mod feed_entry_sql;
 pub mod feed_source;
 mod feed_source_impl;
 mod feed_source_sql;
+pub mod legacy_ai;
 // The same source-time projection drives publication selection and recovery.
 macro_rules! publish_entries {
     (sqlite) => {

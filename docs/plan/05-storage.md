@@ -283,7 +283,8 @@ schema 变更只能新增迁移，且 SQLite / PostgreSQL 两个方言同时提�
 
 ### 7.2 migrate 子命令
 
-- `migrate run` — 先确认无 running / pending reindex job，再 `run_migrations`（driver=URL 必须与配置 driver 一致）
+- `migrate run` 先确认无 running / pending reindex job。跨越 0014 时，显式和自动迁移都检查旧队列。存在无法证明输入的未完成任务时，只有人工复核并明确确认条数才能继续。驱动必须与配置一致。
+- `migrate retire-legacy` 要求完整当前 schema 且无活动 reindex。存储层按分类、任务、提示词版本和阻断条件做单条条件更新。只能永久终结，无释放或批量操作。见[升级与处置](../operations/troubleshooting.md#ai_input_blocked)。
 - `migrate check` — 不执行迁移：`applied_migration_versions` 对比内嵌版本，存在 pending 即 `MigrateCheckPending`（exit 1）。
   它不是无副作用的：打开 SQLite 连接时仍会按 `pool.rs` 在路径不存在时创建数据库文件，并把 journal 设为 WAL（WAL 设置持久）
 

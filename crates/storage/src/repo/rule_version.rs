@@ -20,8 +20,11 @@ pub struct RuleVersion {
     pub created_at: OffsetDateTime,
 }
 
+pub(super) const BUILTIN_PROMPT: (&str, &str, &str, &str) =
+    ("prompt", "default", "default prompt version", "0");
+
 pub(super) fn is_builtin_prompt(kind: &str, tag: &str, description: &str, sha: &str) -> bool {
-    (kind, tag, description, sha) == ("prompt", "default", "default prompt version", "0")
+    (kind, tag, description, sha) == BUILTIN_PROMPT
 }
 
 #[async_trait]
@@ -45,8 +48,8 @@ pub trait RuleVersionRepository: Send + Sync {
     async fn live_prompt_version(&self) -> Result<i64, StorageError> {
         let mut active = self.active_rule("prompt").await?;
         if active.is_none() {
-            self.get_or_create("prompt", "default", "default prompt version", "0")
-                .await?;
+            let (kind, tag, description, sha) = BUILTIN_PROMPT;
+            self.get_or_create(kind, tag, description, sha).await?;
             active = self.active_rule("prompt").await?;
         }
         if let Some(rule) = active

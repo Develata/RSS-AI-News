@@ -503,9 +503,29 @@ async fn pg_ai_run_blocks_missing_backfill_evidence_across_restarts() {
     }
 }
 
+async fn before_provenance(site: &Site) {
+    if let Some(url) = &site.database_url {
+        let db = sqlx::PgPool::connect(url).await.unwrap();
+        sqlx::migrate!("migrations/postgres")
+            .undo(&db, 13)
+            .await
+            .unwrap();
+        db.close().await;
+    } else {
+        let opts = SqliteConnectOptions::new().filename(site.path().join("data/rss-ai-news.db"));
+        let db = sqlx::SqlitePool::connect_with(opts).await.unwrap();
+        sqlx::migrate!("migrations/sqlite")
+            .undo(&db, 13)
+            .await
+            .unwrap();
+        db.close().await;
+    }
+}
+
 async fn check_missing_evidence(url: Option<String>, legacy: bool) {
     let (site, db) = experiment_fixture(url).await;
     let task_id = if legacy {
+        before_provenance(&site).await;
         // The configured template even matches the old hash. The row cannot
         // establish what model chain and messages the earlier client intended.
         sqlx::query(
@@ -523,6 +543,40 @@ async fn check_missing_evidence(url: Option<String>, legacy: bool) {
             VALUES (7145,1,9103,9104,'category-model');
             UPDATE articles SET state='ai_pending' WHERE id=1;
         ").execute(&db).await.unwrap();
+        for args in [
+            &["-C", "ai", "ai-run"][..],
+            &["migrate", "run"],
+            &["migrate", "run", "--accept-legacy-holds", "2"],
+        ] {
+            let output = site
+                .command()
+                .env("OPENAI_API_KEY", "fixture-key")
+                .args(args)
+                .output()
+                .unwrap();
+            super::assert_exit(&output, 1, args);
+            assert!(String::from_utf8_lossy(&output.stderr).contains("--accept-legacy-holds"));
+            assert_eq!(
+                ids(&db, "SELECT MAX(version) FROM _sqlx_migrations").await,
+                [13]
+            );
+        }
+        sqlx::query("UPDATE article_ai_results SET state='running', lease_owner='old-worker'")
+            .execute(&db)
+            .await
+            .unwrap();
+        let running = site.json("migrate", &["migrate", "run"], 1, false);
+        assert_eq!(running["errors"][0]["kind"], "legacy_review_required");
+        sqlx::query("UPDATE article_ai_results SET state='pending', lease_owner=NULL")
+            .execute(&db)
+            .await
+            .unwrap();
+        site.json(
+            "migrate",
+            &["migrate", "run", "--accept-legacy-holds", "1"],
+            0,
+            false,
+        );
         7145
     } else {
         let queued = site.json("backfill", &EXPERIMENT, 0, false);
@@ -608,6 +662,87 @@ async fn check_missing_evidence(url: Option<String>, legacy: bool) {
             ids(&db, "SELECT ai_result_id FROM ai_backfill_attempts")
                 .await
                 .is_empty()
+        );
+    }
+    let version = ids(&db, "SELECT prompt_version FROM article_ai_results").await[0].to_string();
+    let id = task_id.to_string();
+    let retire = |category: &str, prompt: &str, exit| {
+        site.json(
+            "migrate",
+            &[
+                "-C",
+                category,
+                "migrate",
+                "retire-legacy",
+                "--task-id",
+                &id,
+                "--prompt-version",
+                prompt,
+                "--confirm",
+            ],
+            exit,
+            false,
+        )
+    };
+    retire("other", &version, 1);
+    retire("ai", "99999", 1);
+    if legacy {
+        let rejected = site.json(
+            "migrate",
+            &[
+                "-C",
+                "ai",
+                "migrate",
+                "retire-legacy",
+                "--task-id",
+                &id,
+                "--prompt-version",
+                &version,
+            ],
+            2,
+            false,
+        );
+        assert_eq!(
+            rejected["errors"][0]["kind"],
+            "legacy_confirmation_required"
+        );
+        sqlx::query("UPDATE article_ai_results SET lease_owner='other'")
+            .execute(&db)
+            .await
+            .unwrap();
+        retire("ai", &version, 1);
+        sqlx::query("UPDATE article_ai_results SET lease_owner=NULL")
+            .execute(&db)
+            .await
+            .unwrap();
+        let receipt = retire("ai", &version, 0);
+        assert_eq!(receipt["summary"]["task_id"], task_id);
+        retire("ai", &version, 1);
+        let summary = site.json("ai-run", &["-C", "ai", "ai-run"], 0, true);
+        assert_eq!(summary["summary"]["process_input_blocked"], 0);
+        assert_eq!(
+            ids(
+                &db,
+                "SELECT id FROM article_ai_results WHERE state='permanent_failed'
+            AND input_block_reason LIKE 'operator_retired_legacy:%' AND completed_at IS NOT NULL
+            AND attempt_count=0"
+            )
+            .await,
+            [task_id]
+        );
+        assert_eq!(
+            ids(&db, "SELECT id FROM articles WHERE state='ai_pending'").await,
+            [1]
+        );
+    } else {
+        retire("ai", &version, 1);
+        assert_eq!(
+            ids(
+                &db,
+                "SELECT id FROM article_ai_results WHERE state='pending'"
+            )
+            .await,
+            [task_id]
         );
     }
 }

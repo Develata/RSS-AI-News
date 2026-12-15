@@ -241,7 +241,12 @@ async fn args_parsing_parses_reindex_with_target_link_hash() {
 async fn args_parsing_parses_migrate_run_subcommand() {
     let cli = Cli::try_parse_from(["rss-ai-news", "migrate", "run"]).expect("parse");
     match cli.command {
-        Command::Migrate(args) => assert!(matches!(args.action, MigrateAction::Run)),
+        Command::Migrate(args) => assert!(matches!(
+            args.action,
+            MigrateAction::Run {
+                accept_legacy_holds: None
+            }
+        )),
         other => panic!("unexpected command: {other:?}"),
     }
 }

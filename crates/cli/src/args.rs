@@ -518,9 +518,23 @@ pub struct MigrateArgs {
 #[derive(Subcommand, Debug, Clone)]
 pub enum MigrateAction {
     /// 应用尚未执行的迁移（幂等）
-    Run,
+    Run {
+        /// 停写、备份并复核后确认 0014 前来源不明的未完成任务总数。不会放行发送
+        #[arg(long, value_name = "COUNT", value_parser = clap::value_parser!(i64).range(1..))]
+        accept_legacy_holds: Option<i64>,
+    },
     /// 只检查迁移是否已全部应用，不写库
     Check,
+    /// 按 -C 分类终结一条已暂停且无原始输入的旧任务。保留历史，不会重发
+    RetireLegacy {
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        task_id: i64,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        prompt_version: i64,
+        /// 确认永久终结该任务
+        #[arg(long)]
+        confirm: bool,
+    },
 }
 
 #[derive(Args, Debug, Clone, Default)]

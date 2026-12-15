@@ -445,7 +445,7 @@ async fn run_prepared(
 
     let blocked_messages=summary.process.blocked_samples.into_iter().map(|(id,reason)|{
         let category=category.key();
-        format!("{category} 任务 {id} 本次未发送请求。{reason}。请恢复已验证的原始输入，或核对旧任务后以新的 --prompt-version-tag 重建实验。新标签不会清除旧任务。")
+        format!("{category} 任务 {id} 本次未发送请求。{reason}。请恢复已验证的原始输入，或核对旧任务后以新的 --prompt-version-tag 重建实验。新标签不会清除旧任务。旧任务处置见 docs/operations/troubleshooting.md#ai_input_blocked。")
     }).collect();
     Ok(AiRunCommandSummary {
         categories: vec![category.category.key.clone()],

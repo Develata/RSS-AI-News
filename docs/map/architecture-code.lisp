@@ -417,7 +417,7 @@
       :path "crates/storage/src/repo/article_ai_result.rs"
       :kind trait
       :state active
-      :notes "repair_publish_skipped 按文章核对来源并统计返回值。SQLite 回填时间窗由 repo/backfill_window.rs 统一，提取回填和修复各在一个事务内完成，AI 入队按篇提交。迁移 0014 的定义、输入与尝试记录由 repo/ai_input.rs 和任务仓储共同维护。")
+      :notes "repair_publish_skipped 按文章核对来源并统计返回值。SQLite 回填时间窗由 repo/backfill_window.rs 统一，提取回填和修复各在一个事务内完成，AI 入队按篇提交。repo/legacy_ai.rs 负责 0014 前的旧任务预检及升级后逐条终结。迁移 0014 的定义、输入与尝试记录由 repo/ai_input.rs 和任务仓储共同维护。")
 
 (node :id repo-publish-record
       :label "PublishRecordRepository"
